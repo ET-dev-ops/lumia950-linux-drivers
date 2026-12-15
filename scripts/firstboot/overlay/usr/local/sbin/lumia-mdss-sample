@@ -1,0 +1,56 @@
+#!/usr/bin/python3
+# Read-only: sample a few MDSS status registers several times to see which stage of the display
+# pipeline still moves while frames stall. Only registers lumia-mdss-dump already reads (MDP top,
+# CTL, SSPP, PP, INTF, DSI ctrl) - never the VBIF (0xfd9b0000) or SMMU global space (0xfd9b4000).
+# Reads run in a child process, so a bus error is only logged. No register is ever written.
+import mmap, os, sys, time
+
+N = int(sys.argv[1]) if len(sys.argv) > 1 else 8
+GAP = float(sys.argv[2]) if len(sys.argv) > 2 else 0.5
+REGS = [
+    ('MDP INTR_EN', 0xfd901010), ('MDP INTR_ST', 0xfd901014),
+    ('CTL0 FLUSH', 0xfd902018), ('CTL1 FLUSH', 0xfd902218),
+    ('RGB0 +d0', 0xfd9150d0), ('RGB0 +e0', 0xfd9150e0), ('RGB0 +70', 0xfd915070),
+    ('RGB1 +d0', 0xfd9170d0), ('RGB1 +e0', 0xfd9170e0), ('RGB1 +70', 0xfd917070),
+    ('PP0 INTCNT', 0xfd971014), ('PP0 OUTLN', 0xfd971028), ('PP0 LINECNT', 0xfd97102c),
+    ('PP1 INTCNT', 0xfd971814), ('PP1 OUTLN', 0xfd971828), ('PP1 LINECNT', 0xfd97182c),
+    ('INTF1 +b0', 0xfd96b8b0), ('INTF2 +b0', 0xfd96c0b0),
+    ('DSI0 ST0', 0xfd994008), ('DSI0 FIFO', 0xfd99400c), ('DSI0 LANE', 0xfd9940a8), ('DSI0 INTR', 0xfd994110),
+    ('DSI1 ST0', 0xfd996008), ('DSI1 FIFO', 0xfd99600c), ('DSI1 LANE', 0xfd9960a8), ('DSI1 INTR', 0xfd996110),
+]
+
+
+def sample():
+    pages = {}
+    fd = os.open('/dev/mem', os.O_RDONLY | os.O_SYNC)
+    out = []
+    for name, addr in REGS:
+        base = addr & ~0xfff
+        if base not in pages:
+            m = mmap.mmap(fd, 0x1000, mmap.MAP_SHARED, mmap.PROT_READ, offset=base)
+            pages[base] = memoryview(m).cast('I')
+        out.append(pages[base][(addr - base) // 4])
+    return out
+
+
+print('--- MDSS status samples (read-only), %d x %.1f s' % (N, GAP), flush=True)
+print('  ' + ' '.join('%-11s' % n for n, _ in REGS), flush=True)
+for i in range(N):
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        try:
+            vals = sample()
+            os.write(w, (' '.join('%08x   ' % v for v in vals)).encode())
+        finally:
+            os._exit(0)
+    os.close(w)
+    data = os.read(r, 4096).decode()
+    os.close(r)
+    _, st = os.waitpid(pid, 0)
+    if os.WIFSIGNALED(st):
+        print('  sample %d FAILED (signal %d)' % (i, os.WTERMSIG(st)), flush=True)
+        break
+    print('  ' + data, flush=True)
+    time.sleep(GAP)

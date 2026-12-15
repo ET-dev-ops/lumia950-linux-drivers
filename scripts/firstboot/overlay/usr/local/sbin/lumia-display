@@ -1,0 +1,248 @@
+#!/bin/bash
+# Display driver at boot (lumia-display.service, before SDDM).
+# With the kernel argument lumia.msm (GRUB entry "msm display driver"): removes the one-shot GRUB flag, loads
+# the patched clock, panel, ubwc and msm modules (the order display test 33 proved), waits for msm's
+# framebuffer and gives X the modesetting driver on /dev/dri/card0. Without lumia.msm, or if msm did not come
+# up, X keeps the fbdev driver on /dev/fb0 (the bootloader framebuffer, 1080x1920).
+# GPU desktop (the default since GPU desktop test 9: kernel argument lumia.gpudesk, talkman-gpu.dtb, cma=768M;
+# or a GPU test with "desktop" in D:\linux\gputest.flag): msm keeps the GPU in the display's DRM device,
+# lumia-gpu-test checks the GPU and Mesa first, and only if that passes does X get glamor (the desktop on the
+# GPU), with FD_MESA_DEBUG=sysmem and QSG_NO_DEPTH_BUFFER=1 for SDDM, X and the session. Otherwise the desktop
+# is drawn in software and the GPU's render node is removed, so no program renders on a GPU that failed its check.
+# Logs to D:\linux\logs\display-*.txt.
+set -u
+# GPU desktop settings last one boot: SDDM's X server wrapper and the session's Mesa setting go at every boot.
+rm -f /etc/sddm.conf.d/zz-lumia-gpu.conf /etc/profile.d/lumia-gpu.sh
+grep -qE '(^| )lumia\.kmstest( |$)' /proc/cmdline && exit 0     # the display test loads the modules itself
+
+L=/usr/local/lib/lumia
+T=/usr/local/share/lumia/xorg
+D=/etc/X11/xorg.conf.d
+mkdir -p $D
+use_fbdev() { rm -f $D/20-lumia-kms.conf; cp -f $T/20-lumia-fbdev.conf $D/20-lumia-fbdev.conf; echo "X: fbdev on /dev/fb0"; }
+# The display's DRM device is the card with the DSI connector (card1 when the GPU test makes the GPU its own card0).
+kms_card()  { for c in /sys/class/drm/card[0-9]*-DSI-*; do [ -e "$c" ] && { c=$(basename $c); echo /dev/dri/${c%%-*}; return; }; done; echo /dev/dri/card0; }
+use_kms()   { rm -f $D/20-lumia-fbdev.conf; k=$(kms_card); sed "s|/dev/dri/card0|$k|" $T/20-lumia-kms.conf > $D/20-lumia-kms.conf; echo "X: modesetting on $k"; }
+# GPU desktop (only after this boot's GPU and Mesa checks passed): glamor, and Mesa kept off the A418's tile
+# memory (OCMEM, not set up yet) in every process: X through SDDM's ServerPath wrapper, SDDM and the greeter
+# through the service manager's environment, the session through /etc/profile.d (Xsession sources it).
+use_gpu_desktop() {
+    k=$(kms_card)
+    sed "s|/dev/dri/card0|$k|" $T/20-lumia-kms-gpu.conf > $D/20-lumia-kms.conf
+    mkdir -p /etc/sddm.conf.d /etc/profile.d
+    printf '# Written by lumia-display for one GPU desktop boot; removed at the next boot.\n[X11]\nServerPath=/usr/local/sbin/lumia-xorg-gpu\n' \
+        > /etc/sddm.conf.d/zz-lumia-gpu.conf
+    # QSG_NO_DEPTH_BUFFER=1: with FD_MESA_DEBUG=sysmem, Mesa's A4xx driver renders without a depth buffer
+    # (fd4_emit_sysmem_prep sets up only the colour buffers; on the A418 depth lives in GMEM, which needs OCMEM).
+    # Qt Quick draws opaque items front to back and relies on the depth test to keep the ones behind hidden, so
+    # without depth the hindmost opaque item ends up on top: Plasma's wallpaper (an opaque image over an opaque black
+    # Rectangle) was black on every GPU desktop boot (wallpaper test 2026-12-15: the image alone drew, the image over
+    # a black Rectangle stayed black). Without a depth buffer Qt draws everything back to front, which is correct.
+    # Programs that use a depth buffer themselves still draw wrongly until OCMEM is set up.
+    printf '# Written by lumia-display for one GPU desktop boot; removed at the next boot.\nexport FD_MESA_DEBUG=sysmem\nexport QSG_NO_DEPTH_BUFFER=1\n' \
+        > /etc/profile.d/lumia-gpu.sh
+    systemctl set-environment FD_MESA_DEBUG=sysmem QSG_NO_DEPTH_BUFFER=1
+    echo "X: modesetting with glamor on $k (GPU desktop); FD_MESA_DEBUG=sysmem and QSG_NO_DEPTH_BUFFER=1 for SDDM, X and the session"
+    # KDE animations back on, once per user, the first time the desktop runs on the GPU (the software desktop sets
+    # AnimationDurationFactor 0). The stamp keeps a later choice of the user's from being undone.
+    if [ ! -e /var/lib/lumia/kde-gpu-animations ]; then
+        for h in /home/*; do
+            [ -f "$h/.config/kdeglobals" ] || continue
+            u=$(stat -c %U "$h")
+            runuser -u "$u" -- env HOME="$h" kwriteconfig5 --file "$h/.config/kdeglobals" --group KDE --key AnimationDurationFactor --delete
+            echo "KDE for $u: animations back on (rc=$?; $(grep -c '^AnimationDurationFactor' "$h/.config/kdeglobals") AnimationDurationFactor lines left)"
+        done
+        mkdir -p /var/lib/lumia && touch /var/lib/lumia/kde-gpu-animations
+    fi
+}
+
+# The Hall sensor ("GPIO Hall Effect Sensor", a lid switch) reads "closed" without a cover. logind already
+# ignores it (it used to suspend the phone 30 s into boot); UPower must too, or KScreen switches off the
+# built-in panel as if a laptop lid were shut (msm desktop try 2, 39 s: "Disable outputs (63)").
+U=/etc/UPower/UPower.conf
+if [ -f $U ] && ! grep -q '^IgnoreLid=true' $U; then
+    if grep -q '^IgnoreLid=' $U; then sed -i 's/^IgnoreLid=.*/IgnoreLid=true/' $U; else printf '\nIgnoreLid=true\n' >> $U; fi
+    systemctl try-restart upower.service 2>/dev/null
+fi
+hall_state() {
+    python3 - <<'PY' 2>&1
+import fcntl, glob, os
+for d in sorted(glob.glob('/sys/class/input/event*')):
+    if open(d + '/device/name').read().strip() != 'GPIO Hall Effect Sensor':
+        continue
+    fd = os.open('/dev/input/' + os.path.basename(d), os.O_RDONLY)
+    b = bytearray(8)
+    fcntl.ioctl(fd, (2 << 30) | (8 << 16) | (0x45 << 8) | 0x1b, b)   # EVIOCGSW(8)
+    v = int.from_bytes(b, 'little')
+    print('Hall sensor: SW_LID=%d SW_MACHINE_COVER=%d' % (v & 1, (v >> 16) & 1))
+PY
+}
+
+if ! grep -qE '(^| )lumia\.msm( |$)' /proc/cmdline; then
+    use_fbdev
+    exit 0
+fi
+
+B=/mnt/lumiaboot/linux
+GPUTEST=0
+GPUDESK=0
+grep -qE '(^| )lumia\.gputest( |$)' /proc/cmdline && GPUTEST=1     # GRUB entry "GPU test" (one-shot flag)
+grep -qE '(^| )lumia\.gpudesk( |$)' /proc/cmdline && GPUDESK=1     # GRUB default desktop: on the GPU if it checks out
+if [ -d $B ]; then
+    rm -f $B/msmdesktop.flag; sync
+    [ $GPUTEST = 1 ] && grep -qi desktop $B/gputest.flag 2>/dev/null && GPUDESK=1    # read before the flag goes
+    # GPU test 1 ran twice: the deletion was still only in the eMMC cache when the phone reset. fsync the
+    # directory too (FAT fsync flushes the device cache).
+    [ $GPUTEST = 1 ] && rm -f $B/gputest.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    mkdir -p $B/logs
+    LOG=$B/logs/display-$(date +%Y%m%d-%H%M%S).txt
+else
+    LOG=/var/log/lumia-display.txt
+fi
+exec > >(tee -a "$LOG") 2>&1
+t0=$(date +%s.%N)
+el() { awk -v a=$t0 -v b=$(date +%s.%N) 'BEGIN { printf "%6.2f s", b - a }'; }
+echo "lumia-display $(date +%T), uptime $(cut -d' ' -f1 /proc/uptime) s"
+echo "cmdline: $(cat /proc/cmdline)"
+# Diagnostics (GPU work, temporary). GPU test 3 reset the phone before its own log had a line, and this log
+# was lost with it (nothing synced yet). Now: this log is synced every 0.5 s while the script runs; a GPU test
+# boot also gets the kernel log from the start (lumia-kmsg-tee, fsync every 50 ms); every boot copies the
+# journal of the previous boots (lumia-prevboot).
+sleep 0.1; sync "$LOG" 2>/dev/null
+# Can this log be written? After GPU test 3 a damaged FAT made every new file in D:\linux\logs fail, unseen
+# (three boots of logs lost). Say so on the screen (kernel console) if not.
+if [ -d $B/logs ]; then
+    m=$(grep ' /mnt/lumiaboot ' /proc/mounts | cut -d' ' -f4 | cut -d, -f1)
+    if [ -s "$LOG" ]; then echo "D: logs writable (mount $m)"
+    else echo "<3>lumia-display: CANNOT WRITE D:\linux\logs (mount $m): $(dmesg | grep -i 'FAT-fs' | tail -n 2 | tr '\n' ' ')" > /dev/kmsg 2>/dev/null; fi
+fi
+( while sleep 0.5; do sync "$LOG" 2>/dev/null; done ) &
+SYNCER=$!
+trap 'kill $SYNCER 2>/dev/null; sync "$LOG" 2>/dev/null' EXIT
+if [ -d $B/logs ]; then
+    [ $GPUTEST = 1 ] && systemd-run --unit=lumia-early-kmsg --no-block timeout 240 /usr/local/sbin/lumia-kmsg-tee $B/logs/early-kmsg-$(date +%H%M%S).txt
+    systemd-run --unit=lumia-prevboot --no-block /usr/local/sbin/lumia-prevboot $B/logs
+fi
+# No PMIC reset-reason read here. Tests 3b and 3c lost their logs to FAT damage from test 3's reset (orphaned
+# clusters, later moved to FOUND.000 by Windows), not to the PON read that used to be here; the initramfs now runs
+# fsck.fat before mounting. The read was not put back: after a reset the phone goes through mass storage and a
+# second reboot, which overwrites the reset reason before Linux could read it.
+echo "before: $(cat /proc/fb | tr '\n' ';')"
+
+if lsmod | grep -q '^ubwc_config '; then rmmod ubwc_config; echo "rmmod stock ubwc_config rc=$?"; fi
+insmod $L/mmcc-msm8994.ko; rc=$?; echo "$(el) mmcc-msm8994 rc=$rc"
+sleep 1
+# Panel test (D:\linux\bltest.flag, one boot): lumia-panel-test runs once the desktop is up. Words in the flag
+# file choose what it tests: none = brightness steps and screen off/on through the backlight device; "sleep" =
+# the panel driver also sends enter/exit_sleep_mode around every pipeline off/on (sleep_cmds=1, first exercised
+# by the rotation modeset at ~40 s; the default since panel test 4); "dpms" = the test switches the screen off
+# and on with xset (the whole display pipeline goes off and on; X DPMS is on by default since test 4, the sed
+# below only matters for an older X config). Extra panel parameters from
+# D:\linux\panel-options.txt (e.g. bl_bytes=2 bl_max=1023), with the same rules as msm-options.txt.
+PANELTEST=0
+PANELMODE=
+PANELOPT=
+if [ -f $B/bltest.flag ]; then
+    PANELTEST=1
+    PANELMODE=$(tr -s ' \r\n\t' ' ' < $B/bltest.flag | grep -oE '\b(sleep|dpms|fps)\b' | tr '\n' ' ')
+    case " $PANELMODE " in *" sleep "*) PANELOPT="sleep_cmds=1" ;; esac
+    rm -f $B/bltest.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    echo "panel test armed: ${PANELMODE:-brightness and screen off/on}"
+fi
+if [ -f $B/panel-options.txt ]; then
+    PANELOPT="$PANELOPT$(tr -s ' \r\n\t' ' ' < $B/panel-options.txt | grep -oE '(^| )[a-z0-9_]+=[a-z0-9_]+' | tr -d '\n')"
+fi
+insmod $L/panel-lumia-talkman.ko $PANELOPT; rc=$?; echo "$(el) panel-lumia-talkman ${PANELOPT:+($PANELOPT) }rc=$rc"
+insmod $L/ubwc_config.ko; rc=$?; echo "$(el) ubwc_config rc=$rc"
+for m in gpu-sched drm_gpuvm ocmem drm_exec mdt_loader drm_client_lib; do
+    modprobe $m || echo "modprobe $m failed"
+done
+# MDP core clock floor 400 MHz (msm picks 240, the bootloader ran 267): more fetch headroom when memory is busy
+# (desktop try 3 froze with frame-done timeouts while Firefox started).
+# Extra msm parameters for tests, from D:\linux\msm-options.txt (e.g. lumia_autorefresh=0); only name=value
+# words of letters, digits and underscores are taken.
+MSMOPT=
+if [ -f $B/msm-options.txt ]; then
+    MSMOPT=$(tr -s ' \r\n\t' ' ' < $B/msm-options.txt | grep -oE '(^| )[a-z0-9_]+=[a-z0-9_]+' | tr -d '\n')
+fi
+# GPU test: the GPU becomes its own DRM device, so a GPU failure cannot take the display down. The GPU desktop
+# test keeps one device (display and GPU), as X with glamor and Mesa 22 need.
+[ $GPUTEST = 1 ] && [ $GPUDESK = 0 ] && MSMOPT="$MSMOPT separate_gpu_kms=1"
+[ $GPUDESK = 1 ] && echo "GPU desktop: the GPU stays in the display's DRM device"
+echo "msm options: lumia_min_core_clk=400000000 $MSMOPT"
+insmod $L/msm.ko lumia_min_core_clk=400000000 $MSMOPT; rc=$?; echo "$(el) msm rc=$rc"
+msmrc=$rc
+
+ok=0
+for i in $(seq 1 60); do
+    if grep -qE 'msm(-kms)?drmfb' /proc/fb 2>/dev/null && [ -e /dev/dri/card0 ]; then ok=1; break; fi   # msm-kmsdrmfb: GPU test
+    sleep 0.25
+done
+echo "$(el) after: $(cat /proc/fb | tr '\n' ';') dri: $(ls /dev/dri 2>&1 | tr '\n' ' ')"
+for c in /sys/class/drm/card*-*; do
+    [ -e "$c/status" ] && echo "$c: $(cat $c/status) $(cat $c/enabled) $(tr '\n' ' ' < $c/modes)"
+done
+hall_state
+echo "UPower: $(grep ^IgnoreLid= $U 2>&1)"
+# Before the GPU desktop everything was drawn by the CPU, so KWin compositing and animations cost most of the
+# desktop's speed. Switched off once per user (a stamp keeps a later re-enable from being undone). KWin
+# compositing on the GPU is a later step: it stays off on the GPU desktop for now.
+if [ $ok = 1 ] && [ ! -e /var/lib/lumia/kde-nogpu-tuned ]; then
+    for h in /home/*; do
+        [ -d "$h/.config" ] || continue
+        u=$(stat -c %U "$h")
+        runuser -u "$u" -- env HOME="$h" kwriteconfig5 --file "$h/.config/kwinrc" --group Compositing --key Enabled false
+        runuser -u "$u" -- env HOME="$h" kwriteconfig5 --file "$h/.config/kdeglobals" --group KDE --key AnimationDurationFactor 0
+        echo "KDE for $u: compositing off, animations off (rc=$?)"
+    done
+    mkdir -p /var/lib/lumia && touch /var/lib/lumia/kde-nogpu-tuned
+fi
+# KScreen saved layouts with the panel off during the tests (try 2, lid "closed"): start from its defaults
+# once more, then keep what the user sets (rotation) from now on.
+if [ $ok = 1 ] && [ ! -e /var/lib/lumia/kscreen-reset-2 ]; then
+    for k in /home/*/.local/share/kscreen; do [ -d "$k" ] && rm -rf "$k"/* && echo "cleared $k"; done
+    mkdir -p /var/lib/lumia && touch /var/lib/lumia/kscreen-reset-2
+fi
+if [ $ok = 1 ]; then use_kms; else echo "msm did not come up"; use_fbdev; fi
+# GPU test boot and GPU desktop: the Adreno 418 check (lumia-gpu-test, its own log), before the desktop starts.
+if { [ $GPUTEST = 1 ] || [ $GPUDESK = 1 ]; } && [ $msmrc = 0 ]; then
+    echo "$(el) GPU test (log: gputest-*.txt)..."
+    sync "$LOG" 2>/dev/null
+    if [ $GPUDESK = 1 ]; then
+        timeout 120 /usr/local/sbin/lumia-gpu-test $B/logs desktop; rc=$?
+        echo "$(el) GPU test rc=$rc"
+        # Every GPU buffer is one contiguous CMA block: a KDE session used up 128M (test 8). The GRUB GPU test
+        # entry asks for cma=768M; without at least 512M the desktop stays in software.
+        cma=$(awk '/^CmaTotal:/ { print int($2 / 1024) }' /proc/meminfo)
+        echo "CMA: ${cma} MiB ($(awk '/^CmaFree:/ { print int($2 / 1024) }' /proc/meminfo) MiB free); kernel at: $(grep -E 'Kernel (code|data)' /proc/iomem | tr -s ' \n' ' ')"
+        if [ "${cma:-0}" -lt 512 ]; then echo "GPU desktop: only ${cma} MiB of CMA (cma=768M missing from this boot?)"; rc=4; fi
+        if [ $rc = 0 ] && [ $ok = 1 ]; then use_gpu_desktop
+        else
+            echo "GPU desktop: the GPU or Mesa check did not pass (rc=$rc); the desktop stays on software rendering"
+            for c in /sys/class/drm/renderD*; do
+                [ -e "$c" ] && rm -f /dev/dri/$(basename $c) && echo "removed /dev/dri/$(basename $c) (no GPU for this boot)"
+            done
+            rm -f /dev/dri/by-path/*-render
+        fi
+    else
+        timeout 120 /usr/local/sbin/lumia-gpu-test $B/logs
+        echo "$(el) GPU test rc=$?"
+    fi
+fi
+# For the first desktop boots on msm: live log of the next 8 minutes (survives a freeze). Temporary.
+if [ $ok = 1 ] && [ -d $B/logs ]; then
+    systemd-run --unit=lumia-desktop-log --no-block /usr/local/sbin/lumia-desktop-log $B/logs 480
+    echo "live desktop log started (rc=$?)"
+fi
+if [ $PANELTEST = 1 ] && [ $ok = 1 ] && [ -d $B/logs ]; then
+    # DPMS test: X may switch the screen off for this boot only (the X config is written again at every boot).
+    case " $PANELMODE " in *" dpms "*)
+        sed -i 's/"DPMS" "false"/"DPMS" "true"/' $D/20-lumia-kms.conf
+        echo "panel test: X DPMS on for this boot ($(grep -c '"DPMS" "true"' $D/20-lumia-kms.conf) line)" ;;
+    esac
+    systemd-run --unit=lumia-panel-test --no-block /usr/local/sbin/lumia-panel-test $B/logs $PANELMODE
+    echo "panel test started (rc=$?): from 100 s after boot (log: paneltest-*.txt)"
+fi
+dmesg | grep -i -E 'msm|dpu|dsi|panel|talkman|mmcc|drm|fbcon|underflow|timeout' | tail -n 80
+sync "$LOG" 2>/dev/null
+exit 0

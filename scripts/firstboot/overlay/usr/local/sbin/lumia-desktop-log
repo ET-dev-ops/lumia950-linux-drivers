@@ -1,0 +1,84 @@
+#!/bin/bash
+# Live log of a desktop boot on msm (started by lumia-display as a transient unit): kernel messages as they
+# arrive (lumia-kmsg-tee), and every 5 s the load, memory, busiest processes, new journal entries and new
+# Xorg log lines, each synced, so the state just before a freeze reaches D:\linux\logs.
+# Usage: lumia-desktop-log DIR [SECONDS]
+set -u
+DIR=$1; SECS=${2:-480}
+S=$(date +%H%M%S)
+/usr/local/sbin/lumia-kmsg-tee "$DIR/desk-kmsg-$S.txt" &
+KT=$!
+# Interrupt rates and display status dumps at ~30 s and at msm frame timeouts (the register watcher
+# lumia-mdss-watch cost half a CPU core, try 5)
+/usr/local/sbin/lumia-display-watchdog "$DIR/desk-wd-$S.txt" "$SECS" &
+OUT=$DIR/desk-$S.txt
+CUR=/run/lumia-desk.cursor
+XL=0
+# GPU desktop boots: every 10 s the GPU interrupt count, the free CMA (every GPU buffer is one contiguous CMA
+# block) and each process holding a DRM device: its FD_MESA_DEBUG (it must be "sysmem" in every Mesa user while
+# OCMEM is not set up) and its resident GPU memory from the DRM fdinfo, once per DRM client. One find for the DRM
+# file descriptors (a readlink per descriptor took ~20 s a pass with Firefox open, GPU desktop test 9).
+gpu_user() {    # /proc/PID KiB
+    printf ' %s[%s]{%s}=%sM' "$(cat $1/comm 2>/dev/null)" "${1#/proc/}" \
+        "$(tr '\0' '\n' < $1/environ 2>/dev/null | sed -n 's/^FD_MESA_DEBUG=//p')" $(($2 / 1024))
+}
+gpu_line() {
+    grep -q gpu-irq /proc/interrupts || return 0
+    local f p n id cur= ids= kib=0 who=
+    for f in $(find /proc/[0-9]*/fd -mindepth 1 -maxdepth 1 -lname '/dev/dri/*' 2>/dev/null); do
+        p=${f%/fd/*}
+        if [ "$p" != "$cur" ]; then
+            [ -n "$cur" ] && who="$who$(gpu_user $cur $kib)"
+            cur=$p ids= kib=0
+        fi
+        n=$(awk '/^drm-client-id:/ { id = $2 }
+                 /^drm-resident-memory:/ { v = $2; if ($3 == "MiB") v *= 1024; else if ($3 != "KiB") v = int(v / 1024); r += v }
+                 END { print id + 0, r + 0 }' $p/fdinfo/${f##*/} 2>/dev/null)
+        case "$n" in [0-9]*' '[0-9]*) ;; *) continue ;; esac    # the process may have gone
+        id=${n%% *}
+        case " $ids " in *" $id "*) continue ;; esac
+        ids="$ids $id"; kib=$((kib + ${n##* }))
+    done
+    [ -n "$cur" ] && who="$who$(gpu_user $cur $kib)"
+    echo "GPU: interrupts $(awk '/gpu-irq/ { s = 0; for (i = 2; i <= 7; i++) s += $i; print s }' /proc/interrupts);" \
+         "CMA $(awk '/^CmaFree:/ { f = $2 } /^CmaTotal:/ { t = $2 } END { print int(f / 1024) "M free of " int(t / 1024) "M" }' /proc/meminfo);" \
+         "DRM users (resident GPU memory):$who"
+}
+# X windows and an X screenshot (half size, PPM, gzip) at about 75 s and 150 s of uptime: what X holds while
+# Plasma's wallpaper shows black on the GPU desktop (diagnostic, temporary).
+xshot() {
+    local x
+    x=$(ls /home/*/.Xauthority 2>/dev/null | head -n 1)
+    [ -x /usr/local/bin/lumia-xshot ] && [ -n "$x" ] || return 0
+    echo "X windows ($1, bottom to top):"
+    DISPLAY=:0 XAUTHORITY=$x timeout 10 /usr/local/bin/lumia-xshot tree 2>&1
+    DISPLAY=:0 XAUTHORITY=$x timeout 30 /usr/local/bin/lumia-xshot shot 2>&1 | gzip -1 > "$DIR/xshot-$S-$1.ppm.gz"
+    echo "X screenshot ($1): $(stat -c %s "$DIR/xshot-$S-$1.ppm.gz") bytes gzip"
+    sync "$DIR/xshot-$S-$1.ppm.gz"
+}
+XS=
+loops=0
+end=$(( $(date +%s) + SECS ))
+while [ "$(date +%s)" -lt $end ]; do
+    {
+        [ $((loops % 2)) = 0 ] && gpu_line
+        up=$(cut -d. -f1 /proc/uptime)
+        case "$XS" in
+            "") [ $up -ge 75 ] && { xshot a; XS=a; } ;;
+            a) [ $up -ge 150 ] && { xshot b; XS=b; } ;;
+        esac
+        loops=$((loops + 1))
+        echo "===== uptime $(cut -d' ' -f1 /proc/uptime) s, load $(cut -d' ' -f1-3 /proc/loadavg), $(awk '/^(MemAvailable|CmaFree):/ {printf "%s %d MB ", $1, $2 / 1024}' /proc/meminfo)"
+        top -b -n 1 -w 160 2>/dev/null | sed -n '7,15p'
+        echo "UPower lid: $(busctl get-property org.freedesktop.UPower /org/freedesktop/UPower org.freedesktop.UPower LidIsPresent 2>&1) present, $(busctl get-property org.freedesktop.UPower /org/freedesktop/UPower org.freedesktop.UPower LidIsClosed 2>&1) closed"
+        journalctl -b -o short-monotonic --no-pager --cursor-file=$CUR 2>/dev/null | tail -n 300
+        if [ -f /var/log/Xorg.0.log ]; then
+            n=$(wc -l < /var/log/Xorg.0.log)
+            [ "$n" -gt $XL ] && sed -n "$((XL + 1)),${n}p" /var/log/Xorg.0.log | sed 's/^/Xorg: /'
+            XL=$n
+        fi
+    } >> "$OUT" 2>&1
+    sync "$OUT"
+    sleep 5
+done
+kill $KT

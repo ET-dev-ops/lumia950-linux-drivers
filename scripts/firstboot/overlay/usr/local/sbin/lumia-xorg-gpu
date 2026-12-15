@@ -1,0 +1,6 @@
+#!/bin/sh
+# X server for a GPU desktop boot (SDDM's ServerPath, set by lumia-display only on that boot): the X server
+# and its glamor renderer get FD_MESA_DEBUG=sysmem whatever environment SDDM passes. Mesa must not use the
+# A418's tile memory (OCMEM), which is not set up yet.
+export FD_MESA_DEBUG=sysmem
+exec /usr/bin/X "$@"

@@ -1,0 +1,16 @@
+[Unit]
+Description=Lumia 950 first-boot setup (user, installer removal, Xorg fbdev driver)
+# Not ordered after pacman-init: that keyring generation takes minutes, and installing the staged
+# local package needs no keyring (LocalFileSigLevel = Optional, no .sig staged).
+After=local-fs.target mnt-lumiaboot.mount
+Wants=mnt-lumiaboot.mount
+Before=display-manager.service sddm.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/lumia-firstboot
+RemainAfterExit=yes
+TimeoutStartSec=10min
+
+[Install]
+WantedBy=multi-user.target

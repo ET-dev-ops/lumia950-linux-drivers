@@ -1,0 +1,14 @@
+[Unit]
+Description=Display (KMS) bring-up test (only with the GRUB display-test entry)
+ConditionKernelCommandLine=lumia.kmstest
+After=mnt-lumiaboot.mount lumia-dsi-dump.service lumia-mdss-dump.service systemd-modules-load.service
+RequiresMountsFor=/mnt/lumiaboot
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/lumia-kmstest
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

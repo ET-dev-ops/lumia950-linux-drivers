@@ -1,0 +1,125 @@
+#!/usr/bin/python3
+# Test 28: test 27 showed the DSI underflow does not depend on the pipes' fetch (IOMMU, address, geometry).
+# The register dumps now differ from the bootloader's only in the mixers (LM OP_MODE 0 -> 2, BLEND0_OP
+# 0x400 -> 0x100), the MDP and DSI interrupt enables and the MDP core clock source (MMPLL0/3 266.67 MHz ->
+# GPLL0). Put those back one at a time, each on top of the last, and check the DSI error bits after each:
+#   1 mixers   2 MDP interrupts off   3 MDP clock on MMPLL0/3   4 DSI interrupts off
+#   5 pipes in the bootloader's geometry (scaler on), still reading msm's buffer (its IOVA, IOMMU on)
+#   6 restart the frame stream: PP0 autorefresh off, 150 ms, then on again with one CTL0 start.
+# msm's buffer holds colour bars (written by the caller), so a frame that reaches the panel is visible.
+# Writes only MDSS registers, the MDP clock's RCG and the DSI write-1-to-clear error status.
+import mmap, os, time
+
+fd = os.open('/dev/mem', os.O_RDWR | os.O_SYNC)
+pages = {}
+
+
+def loc(addr):
+    base = addr & ~0xfff
+    if base not in pages:
+        m = mmap.mmap(fd, 0x1000, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=base)
+        pages[base] = memoryview(m).cast('I')
+    return pages[base], (addr - base) // 4
+
+
+def rd(a):
+    p, i = loc(a)
+    return p[i]
+
+
+def wr(a, v):
+    p, i = loc(a)
+    p[i] = v & 0xffffffff
+
+
+MDP = 0xfd901000
+CTL0, CTL1 = 0xfd902000, 0xfd902200
+LMS = [0xfd945000, 0xfd946000]
+PP0 = 0xfd971000
+RGB = {'RGB0': 0xfd915000, 'RGB1': 0xfd917000}
+MMCC_MDP = 0xfd8c2040                     # CMD_RCGR; CFG at +4
+DSI = [('DSI0', 0xfd994000), ('DSI1', 0xfd996000)]
+BOOT_PIPE = {   # the bootloader's values for what msm changes (address left at msm's buffer)
+    'RGB0': {0x000: 0x0780021c, 0x004: 0x07800438, 0x008: 0x00000000, 0x024: 0x000010e0, 0x030: 0x000237ff,
+             0x108: 0, 0x118: 0, 0x128: 0, 0x204: 0x00050503},
+    'RGB1': {0x000: 0x0780021c, 0x004: 0x07800438, 0x008: 0x0000021c, 0x024: 0x000010e0, 0x030: 0x000237ff,
+             0x108: 0, 0x118: 0, 0x128: 0, 0x204: 0x00050503},
+}
+
+
+def flush(c0, c1):
+    wr(CTL0 + 0x18, c0)
+    wr(CTL1 + 0x18, c1)
+
+
+def dsi_check(label, settle=3.0):
+    time.sleep(settle)
+    for _, base in DSI:                   # clear latched FIFO / PHY / timeout errors
+        for off in (0x00c, 0x068, 0x0b4, 0x0c0):
+            v = rd(base + off)
+            if v:
+                wr(base + off, v)
+    time.sleep(1.0)
+    res = []
+    for name, base in DSI:
+        fifo = rd(base + 0x00c)
+        res.append(fifo & 0x88880080)
+        print('  %-26s %s: STATUS0=%08x FIFO=%08x (%s) INTR=%08x' % (
+            label, name, rd(base + 0x008), fifo,
+            'UNDERFLOW' if fifo & 0x88880080 else 'clean', rd(base + 0x110)), flush=True)
+    return res
+
+
+def show(label):
+    print('  %s: MDP INTR_EN=%08x mdp RCG CFG=%08x LM0 %08x/%08x LM1 %08x/%08x PP0 AR=%08x RGB0 SIZE=%08x '
+          'SCALE=%08x' % (label, rd(MDP + 0x10), rd(MMCC_MDP + 4), rd(LMS[0]), rd(LMS[0] + 0x20), rd(LMS[1]),
+                          rd(LMS[1] + 0x20), rd(PP0 + 0x30), rd(RGB['RGB0']), rd(RGB['RGB0'] + 0x204)), flush=True)
+
+
+show('start')
+dsi_check('0 as msm runs', settle=0)
+
+print('--- 1: mixers as the bootloader set them (OP_MODE 0, BLEND0_OP 0x400)', flush=True)
+for lm in LMS:
+    wr(lm + 0x00, 0)
+    wr(lm + 0x20, 0x400)
+flush(0x40, 0x80)
+dsi_check('1 mixers')
+
+print('--- 2: MDP interrupts off', flush=True)
+wr(MDP + 0x10, 0)
+wr(MDP + 0x18, 0xffffffff)
+dsi_check('2 +MDP irqs off')
+
+print('--- 3: MDP core clock back on MMPLL0/3 (RCG CFG 0x105, 266.67 MHz)', flush=True)
+wr(MMCC_MDP + 4, 0x105)
+wr(MMCC_MDP, rd(MMCC_MDP) | 1)            # CMD_RCGR.UPDATE
+for _ in range(1000):
+    if not rd(MMCC_MDP) & 1:
+        break
+print('  RCG CMD=%08x CFG=%08x' % (rd(MMCC_MDP), rd(MMCC_MDP + 4)), flush=True)
+dsi_check('3 +MDP clk MMPLL0/3')
+
+print('--- 4: DSI interrupts off', flush=True)
+for _, base in DSI:
+    wr(base + 0x110, 0)
+dsi_check('4 +DSI irqs off')
+
+print('--- 5: pipes in the bootloader geometry (msm buffer)', flush=True)
+for n, b in RGB.items():
+    for off, v in BOOT_PIPE[n].items():
+        wr(b + off, v)
+flush(0x48, 0x90)
+show('5')
+dsi_check('5 +bootloader pipes')
+
+print('--- 6: restart the frame stream (PP0 autorefresh off, 150 ms, on + CTL0 start)', flush=True)
+ar = rd(PP0 + 0x30)
+wr(PP0 + 0x30, 0)
+time.sleep(0.15)
+r = dsi_check('6a autorefresh off', settle=0)
+wr(PP0 + 0x30, ar)
+wr(CTL0 + 0x1c, 1)                        # CTL_START
+show('6')
+dsi_check('6b restarted')
+print('end: state left as is (the caller holds it 30 s for the screen)', flush=True)

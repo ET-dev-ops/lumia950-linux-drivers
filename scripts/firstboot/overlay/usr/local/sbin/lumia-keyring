@@ -1,0 +1,14 @@
+#!/usr/bin/bash
+# The first boot left a half-made keyring (the image's resize-fs started one before it was blocked), so
+# pacman-init fails on "public key of ultimately trusted key ... not found". Start over, once.
+exec >>/var/log/lumia-keyring.log 2>&1
+echo "===== $(date -Is) lumia-keyring"
+[ -e /var/lib/lumia/keyring-ok ] && { echo "already done"; exit 0; }
+rm -rf /etc/pacman.d/gnupg
+if pacman-key --init && pacman-key --populate archlinuxarm manjaro manjaro-arm; then
+    mkdir -p /var/lib/lumia && touch /var/lib/lumia/keyring-ok
+    echo "keyring ready"
+else
+    echo "keyring setup failed; will retry next boot"
+    exit 1
+fi

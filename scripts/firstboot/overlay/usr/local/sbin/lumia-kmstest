@@ -1,0 +1,233 @@
+#!/bin/bash
+# Display (KMS) bring-up test. Runs only when GRUB booted the "display test" entry (lumia.kmstest on the
+# kernel command line, with talkman-display.dtb). Loads the display clock driver, the pass-through panel
+# driver and msm, and logs every step to D:\linux\logs\kmstest-*.txt with an fsync after each step.
+# The GRUB flag file is removed first, so the next boot is the normal desktop even if this one hangs.
+set -u
+grep -q 'lumia.kmstest' /proc/cmdline || exit 0
+B=/mnt/lumiaboot/linux
+rm -f $B/kmstest.flag; sync
+LOG=$B/logs/kmstest-$(date +%Y%m%d-%H%M%S).txt
+mkdir -p $B/logs
+exec > >(tee -a "$LOG") 2>&1
+step() { echo; echo "##### $(date +%T) $*"; sync "$LOG"; }
+kmsg() { dmesg | grep -i -E "$1" | tail -n "${2:-60}"; }
+
+CLOCK_KHZ=$(sed -n 's/.*lumia.clock_khz=\([0-9]*\).*/\1/p' /proc/cmdline)
+SEND_ON=$(sed -n 's/.*lumia.send_on=\([01]\).*/\1/p' /proc/cmdline)
+step "start: $(uname -r); cmdline: $(cat /proc/cmdline)"
+mount -t debugfs none /sys/kernel/debug 2>/dev/null
+lsmod | grep -E '^(msm|mmcc|panel)' || echo "(no display modules loaded yet)"
+ls -l /dev/fb* /dev/dri 2>&1
+cat /proc/fb
+
+step "insmod mmcc-msm8994 (patched: running PLLs are not reconfigured; all MDSS clocks critical, MDSS GDSC always on)"
+insmod /usr/local/lib/lumia/mmcc-msm8994.ko; echo "insmod rc=$?"
+sleep 3
+kmsg 'mmcc|mmpll|gdsc|ocmem|clk' 40
+grep -E 'mmpll|mdss|mdp_clk|byte|pclk|esc|dsi0pll|misc_ahb' /sys/kernel/debug/clk/clk_summary 2>&1 | head -60
+sync "$LOG"
+
+step "IOMMU state"
+ls /sys/class/iommu 2>&1
+kmsg 'iommu|scm|smmu' 30
+sync "$LOG"
+
+step "insmod panel-lumia-talkman clock_khz=${CLOCK_KHZ:-default} send_on=${SEND_ON:-0}"
+insmod /usr/local/lib/lumia/panel-lumia-talkman.ko ${CLOCK_KHZ:+clock_khz=$CLOCK_KHZ} ${SEND_ON:+send_on=$SEND_ON}
+echo "insmod rc=$?"
+sleep 1; sync "$LOG"
+
+L=/usr/local/lib/lumia
+step "ubwc_config with MSM8992 entries (stock has none: msm-mdss probe -EINVAL)"
+if lsmod | grep -q '^ubwc_config '; then rmmod ubwc_config; echo "rmmod stock ubwc_config rc=$?"; fi
+insmod $L/ubwc_config.ko; echo "insmod rc=$?"
+sync "$LOG"
+
+step "live kernel log to $B/logs/kmsg-live-*.txt (survives a hang)"
+/usr/local/sbin/lumia-kmsg-tee $B/logs/kmsg-live-$(date +%H%M%S).txt &
+KTEE=$!
+sleep 2; sync "$LOG"
+
+# No VBIF probe any more: test 4's read raised SIGBUS and test 5's probe hung the SoC. The patched DPU
+# leaves the VBIF alone.
+
+# Bootloader's registers before msm touches anything (RGB pipe scaler included), for comparison.
+step "registers before msm (read-only)"
+/usr/local/sbin/lumia-mdss-dump $B/logs/mdss-dump-pre-$(date +%H%M%S).txt > /dev/null 2>&1; echo "mdss dump rc=$?"
+sync "$LOG"
+
+# Test 21: what the status registers look like while the bootloader's pipeline really scans out.
+step "MDSS status samples with the bootloader pipeline running (read-only, baseline)"
+/usr/local/sbin/lumia-mdss-sample 12 0.05
+sync "$LOG"
+
+# Test 28: everything but the mixers, the interrupt enables and the MDP clock source matches the
+# bootloader, yet the DSI links underflow under msm. Timeline: which msm step starts it.
+step "register watcher (DSI underflow + config changes, every ~3 ms) from before msm loads"
+WFILE=$B/logs/mdss-watch-$(date +%H%M%S).txt
+/usr/local/sbin/lumia-mdss-watch "$WFILE" 300 &
+WATCH=$!
+sleep 3
+grep -v '^0x' "$WFILE" | head -5
+sync "$LOG"
+
+
+step "msm (patched for MSM8992: DPU catalog 1.10 for dual DSI, DSI/PHY at 0xfd994000/0xfd996000)"
+for m in gpu-sched drm_gpuvm ocmem drm_exec mdt_loader drm_client_lib; do
+    modprobe $m || echo "modprobe $m failed"
+done
+# Test 22: msm scans out its own framebuffer again (test 21's lumia_fb_phys diagnostic is off). The
+# patched mmcc now keeps MDSS_AHB/MDSS_AXI on, so the bootloader pipeline should still be live here.
+insmod $L/msm.ko; echo "insmod msm rc=$?"
+for i in 1 2 3 4 5 6; do
+    sleep 5
+    step "after $((i * 5)) s"
+    kmsg 'msm|mdp|dsi|drm|panel|talkman|iommu|fb|vblank|timeout|error|fail' 50
+    sync "$LOG"
+done
+
+step "DRM state"
+ls -l /dev/fb* /dev/dri 2>&1; cat /proc/fb
+for c in /sys/class/drm/card*-*; do echo "$c: status=$(cat $c/status 2>&1) enabled=$(cat $c/enabled 2>&1) modes=$(tr '\n' ' ' < $c/modes 2>&1)"; done
+cat /sys/kernel/debug/dri/*/state 2>&1 | head -80
+cat /sys/kernel/debug/dri/*/clients 2>&1
+grep -E 'mmpll|mdss|mdp_clk|byte|pclk|esc|dsi0pll' /sys/kernel/debug/clk/clk_summary 2>&1 | head -40
+sync "$LOG"
+
+step "registers while msm runs (read-only)"
+/usr/local/sbin/lumia-mdss-dump $B/logs/mdss-dump-msm-$(date +%H%M%S).txt > /dev/null 2>&1; echo "mdss dump rc=$?"
+sync "$LOG"
+
+# Test 8: the CTL could not even reset, so a pipe fetch is probably stuck on the bus. Look at the MDP IOMMU
+# context bank (fault status/address) and the interrupt counters, read-only.
+step "MDP IOMMU context bank and interrupt counters (read-only)"
+/usr/local/sbin/lumia-iommu-dump
+sync "$LOG"
+
+# Test 16: configuration now matches the vendor driver; see which stage still moves while stalled.
+step "MDSS status samples (read-only)"
+/usr/local/sbin/lumia-mdss-sample 8 0.5
+sync "$LOG"
+
+# Test 26: frames run at 60 Hz but the panel ignored them, with the DSI underflow bits set. Those bits latch;
+# clear them and look again to see whether the links still underflow now.
+step "DSI underflow at the default core clock (the watcher clears and counts it)"
+grep -E 'mdp_clk_src|mdss_mdp_clk' /sys/kernel/debug/clk/clk_summary 2>&1 | head -4
+grep -E 'UNDERFLOW #1 |1 s:' "$WFILE" | tail -4
+/usr/local/sbin/lumia-mdss-sample 4 0.25
+sync "$LOG"
+
+# Test 19: DPU takes a full register snapshot (devcoredump) at the first pp-done timeout, before any
+# recovery. It only lives for 5 minutes in sysfs; save it.
+step "DPU first-timeout snapshot (devcoredump)"
+n=0
+for d in /sys/class/devcoredump/devcd*; do
+    [ -e "$d/data" ] || continue
+    n=$((n + 1))
+    out=$B/logs/dpu-coredump-$(date +%H%M%S)-$n.txt
+    cat "$d/data" > "$out" 2>&1
+    echo "saved $d -> $out ($(stat -c %s "$out") bytes, failing device: $(readlink -f "$d/failing_device" 2>/dev/null))"
+done
+[ "$n" -eq 0 ] && echo "no devcoredump present"
+sync "$LOG"
+
+step "result"
+TIMEOUTS=$(dmesg | grep -c -i -E 'time ?out|timed out' )
+if ! grep -q -E 'msm|drm' /proc/fb 2>/dev/null; then
+    MSG='LUMIA KMS TEST: msm did NOT take over (still EFI framebuffer)'
+elif dmesg | grep -q -i -E 'pp done time ?out|kickoff timed out|frame done.*time|wait.*timed out'; then
+    MSG="LUMIA KMS TEST: msm bound, but frames time out ($TIMEOUTS timeout lines)"
+else
+    MSG='LUMIA KMS TEST: msm bound, no frame timeouts. Colour bars next.'
+fi
+echo "$MSG"; cat /proc/fb
+for t in /dev/tty1 /dev/console; do
+    printf '\n\n  %s\n\n' "$MSG" > $t 2>/dev/null
+done
+sync "$LOG"
+
+# Test pattern straight into fb0: red / green / blue / white bands, top to bottom. If the user sees these,
+# frames really reach the panel. fbcon may redraw text over parts of it; the bands stay visible.
+# Test 30 (patch #23): msm takes over without touching the PP tear-check blocks. Test 33 (patch #24): the
+# console and these bands should now show, since the pipes read the buffer physically.
+step "colour bars on fb0 (held 40 s), with the MDP core clock raised to 400 MHz (msm.lumia_min_core_clk)"
+P=/sys/module/msm/parameters/lumia_min_core_clk
+[ -w $P ] && echo 400000000 > $P && echo "lumia_min_core_clk=$(cat $P) (applies at the next commit: the bars below)"
+if grep -q -E 'msm|drm' /proc/fb 2>/dev/null; then
+    python3 - <<'EOF'
+import os
+g = '/sys/class/graphics/fb0/'
+w, h = (int(x) for x in open(g + 'virtual_size').read().split(','))
+stride = int(open(g + 'stride').read())
+bpp = int(open(g + 'bits_per_pixel').read())
+print(f'fb0 {w}x{h} stride {stride} bpp {bpp}')
+if bpp == 32:
+    cols = [b'\x00\x00\xff\x00', b'\x00\xff\x00\x00', b'\xff\x00\x00\x00', b'\xff\xff\xff\x00']  # XRGB LE
+    fd = os.open('/dev/fb0', os.O_WRONLY)
+    for band, c in enumerate(cols):
+        line = (c * w).ljust(stride, b'\x00')
+        os.write(fd, line * (h // 4))
+    os.close(fd)
+    print('pattern written')
+EOF
+fi
+sleep 3
+grep -E 'mdp_clk_src|mdss_mdp_clk' /sys/kernel/debug/clk/clk_summary 2>&1 | head -4
+kmsg 'clk|perf|opp' 10
+grep -E '1 s:' "$WFILE" | tail -3
+/usr/local/sbin/lumia-mdss-sample 4 0.25
+sync "$LOG"
+# Test 33 (patch #24): scanout buffers are contiguous and fetched by physical address.
+kmsg 'msm8992: (scanout buffer|the MDP fetch bypasses)|no contiguous' 10
+sync "$LOG"
+sleep 30
+
+# Test 28's MDP bisect answered (no restore helps). Stop the watcher; nothing else here.
+step "stop the register watcher"
+kill -TERM $WATCH 2>/dev/null; wait $WATCH 2>/dev/null
+echo "watcher stopped: $(grep -c UNDERFLOW "$WFILE") underflow lines, $(grep -c -- ' -> ' "$WFILE") change lines"
+grep -E 'stop after' "$WFILE"
+sync "$LOG"
+
+# The VBIF (MDP bus interface) was never read: tests 4/5 hung reading it while MDSS_AXI was off. All MDSS
+# clocks are now critical. Read-only, in a child process, last.
+step "VBIF @ 0xfd9b0000 (read-only)"
+python3 - <<'EOF'
+import mmap, os
+r, w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(r)
+    try:
+        fd = os.open('/dev/mem', os.O_RDONLY | os.O_SYNC)
+        v = memoryview(mmap.mmap(fd, 0x1000, mmap.MAP_SHARED, mmap.PROT_READ, offset=0xfd9b0000)).cast('I')
+        out = []
+        for off in range(0, 0x300, 16):
+            words = [v[(off + 4 * i) // 4] for i in range(4)]
+            if any(words):
+                out.append('0x%08x: %s' % (0xfd9b0000 + off, ' '.join('%08x' % x for x in words)))
+        os.write(w, '\n'.join(out).encode())
+    finally:
+        os._exit(0)
+os.close(w)
+data = b''
+while True:
+    chunk = os.read(r, 65536)
+    if not chunk:
+        break
+    data += chunk
+_, st = os.waitpid(pid, 0)
+print(data.decode() or '(all zero)')
+if os.WIFSIGNALED(st):
+    print('VBIF read FAILED (signal %d)' % os.WTERMSIG(st))
+EOF
+sync "$LOG"
+sleep 30
+step "after 60 s more"
+kmsg 'msm|mdp|dsi|drm|panel|talkman|iommu|vblank|timeout|error|fail' 80
+step "full dmesg"
+dmesg
+kill ${KTEE:-} 2>/dev/null
+step "done"
+sync

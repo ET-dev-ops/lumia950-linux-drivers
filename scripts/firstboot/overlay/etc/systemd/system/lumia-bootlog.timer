@@ -1,0 +1,10 @@
+[Unit]
+Description=Save boot diagnostics to MainOS after boot (twice: early, and once the desktop should be up)
+
+[Timer]
+OnBootSec=3min
+OnBootSec=8min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

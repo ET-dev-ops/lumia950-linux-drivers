@@ -1,0 +1,14 @@
+[Unit]
+Description=Lumia 950 display: msm driver (kernel argument lumia.msm) and the matching X configuration
+After=mnt-lumiaboot.mount systemd-udevd.service systemd-modules-load.service lumia-mdss-dump.service lumia-dsi-dump.service
+Wants=mnt-lumiaboot.mount
+Before=display-manager.service sddm.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/lumia-display
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

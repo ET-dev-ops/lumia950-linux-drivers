@@ -1,0 +1,33 @@
+#!/usr/bin/python3
+# Read-only snapshot of the MDP IOMMU context bank 0 (0xfd9bc000, non-secure; the kernel's qcom_iommu
+# driver programs it, so it is CPU-accessible while the display runs) and of the interrupt counters.
+# The read runs in a child process, so a bus error is only logged. No register is ever written.
+import mmap, os
+
+CTX = 0xfd9bc000
+REGS = [('SCTLR', 0x0), ('ACTLR', 0x4), ('RESUME', 0x8), ('TCR2', 0x10), ('TTBR0_lo', 0x20),
+        ('TTBR0_hi', 0x24), ('TTBR1_lo', 0x28), ('TTBR1_hi', 0x2c), ('TCR', 0x30), ('CONTEXTIDR', 0x34),
+        ('MAIR0', 0x38), ('MAIR1', 0x3c), ('FSR', 0x58), ('FSRRESTORE', 0x5c), ('FAR_lo', 0x60),
+        ('FAR_hi', 0x64), ('FSYNR0', 0x68), ('FSYNR1', 0x6c), ('IPAFAR_lo', 0x70), ('TLBSTATUS', 0x7f4),
+        ('ATSR', 0x8f0)]
+
+print('--- /proc/interrupts (iommu, msm, mdss, dsi)', flush=True)
+with open('/proc/interrupts') as f:
+    for line in f:
+        if any(k in line.lower() for k in ('iommu', 'msm', 'mdss', 'dsi', 'dpu')):
+            print(line.rstrip(), flush=True)
+
+print(f'--- IOMMU ctx bank 0 @ {CTX:#x}', flush=True)
+pid = os.fork()
+if pid == 0:
+    fd = os.open('/dev/mem', os.O_RDONLY | os.O_SYNC)
+    m = mmap.mmap(fd, 0x1000, mmap.MAP_SHARED, mmap.PROT_READ, offset=CTX)
+    v = memoryview(m).cast('I')
+    for name, off in REGS:
+        print(f'  {name:<11} +{off:#05x} = {v[off // 4]:08x}', flush=True)
+    os._exit(0)
+_, st = os.waitpid(pid, 0)
+if os.WIFSIGNALED(st):
+    print(f'  read FAILED (signal {os.WTERMSIG(st)})', flush=True)
+print('  (FSR bits: 1 TF translation, 2 AFF, 3 PF permission, 4 EF, 5 TLBMCF, 6 TLBLKF, 30 SS stalled, '
+      '31 MULTI; SCTLR bit 0 = translation on)', flush=True)

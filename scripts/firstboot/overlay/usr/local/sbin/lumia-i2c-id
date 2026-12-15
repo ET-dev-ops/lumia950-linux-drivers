@@ -1,0 +1,40 @@
+#!/usr/bin/python3
+"""Read-only chip-ID probe for the motion sensor on I2C bus 2 (DT: accelerometer@68 on i2c@f9927000).
+
+Reads the ID registers of the likely parts; writes nothing to the chip.
+  MPU-6500 / ICM: reg 0x75 (0x70 / 0x11 / 0x12 ...)   BMI160: reg 0x00 = 0xD1   LSM6DS*: reg 0x0F
+"""
+import fcntl
+import glob
+import os
+
+I2C_SLAVE_FORCE = 0x0706
+
+
+def bus_for(addr_dev='f9927000.i2c'):
+    for path in glob.glob('/sys/bus/i2c/devices/i2c-*'):
+        if addr_dev in os.path.realpath(path):
+            return int(path.rsplit('-', 1)[1])
+    return 2
+
+
+def read_reg(bus, addr, reg):
+    fd = os.open(f'/dev/i2c-{bus}', os.O_RDWR)
+    try:
+        fcntl.ioctl(fd, I2C_SLAVE_FORCE, addr)
+        os.write(fd, bytes([reg]))
+        return os.read(fd, 1)[0]
+    finally:
+        os.close(fd)
+
+
+bus = bus_for()
+print(f'bus i2c-{bus}')
+for addr in (0x68, 0x69, 0x6a, 0x6b):
+    vals = []
+    for reg in (0x00, 0x0f, 0x75):
+        try:
+            vals.append(f'reg{reg:#04x}={read_reg(bus, addr, reg):#04x}')
+        except OSError as e:
+            vals.append(f'reg{reg:#04x}=err({e.errno})')
+    print(f'addr {addr:#04x}: ' + ' '.join(vals))

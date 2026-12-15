@@ -1,0 +1,196 @@
+#!/bin/bash
+# Adreno 418 test (GRUB entry "GPU test", kernel argument lumia.gputest), run by lumia-display after msm.ko
+# is loaded with separate_gpu_kms=1: the GPU is its own DRM device, so a GPU failure cannot take the display
+# down. Opening the GPU's render node powers the GPU up, loads the a420 microcode and runs msm's one-time
+# self-test (patch #31): first a register write from the ring (nothing written to memory), then one memory
+# write into a scratch page. Each step is written and synced before it runs, so a hang leaves its last step
+# in the log. Logs to D:\linux\logs\gputest-*.txt.
+# GPU test 1 reset the phone during the first open. Since test 2 the power-up runs in steps (msm patch #32,
+# parameter lumia_gpu_stop): each open goes one step further and stops, so the last step logged before a
+# reset is the one that caused it. The PMIC reset-reason registers (PON 0x808-0x80f of the PM8994 and the
+# PMI8994) are logged first: on the boot after a reset they say what kind of reset it was.
+# GPU test 2 stopped at step 3: the RPM stopped answering the GPU clock requests. Since test 3 msm sends the
+# core-clock request once and holds the clock (patch #33), VDD_GFX stays on, the RPM interrupt count is logged
+# at each step, and after uptime 40 s (past the point where Linux used to switch VDD_GFX off) the RPM is probed
+# (msm.lumia_rpm_probe). At the end the GPU device nodes are removed so the desktop of this test boot cannot
+# use the GPU (Mesa is a later, separate test).
+# GPU test 3d: steps 1-6 passed without a single RPM request; the phone reset at step 0, the GPU's first memory
+# access. Since test 4 msm asks TrustZone to restore the GPU SMMU's secure configuration on every GPU power-up
+# (patch #34, lost whenever the GPU power-collapses) and only starts the command processor when that worked and
+# the SMMU context banks 0/1 pass physical addresses through. Steps 1 and 3-5 are skipped (known good); step 2
+# now includes the TrustZone call, step 6 logs the SMMU context banks.
+# GPU test 4: TrustZone refused id 18 (-22) and the guard kept the CP stopped; the RPM answered both probes.
+# GPU test 5 used id 2, a misreading of TrustZone (2 is the ADSP's IOMMU): -22 again, then the guard's SMMU
+# register read aborted (kernel oops) and step 0 hung. TrustZone's restore handler shows that 18 is right and
+# that it fails while TrustZone's secure page-table pool is not set up. Since test 6 msm sets that pool up once
+# (as upstream qcom_iommu does), restores id 18, and never reads the SMMU after a failed restore.
+# GPU test 6 PASSED: pool and restore 0 at every power-up, the CP ran the ring and a GPU memory write landed.
+# Since test 7 only the full power-up runs (step 0), then Mesa (freedreno; msm reports the A418 as an A420)
+# renders offscreen on the render node with lumia-gl-test: info, clear, draw, each its own process, each only
+# after the previous passed. System-memory rendering only (FD_MESA_DEBUG=sysmem): the A418's tile memory
+# (GMEM) is OCMEM, which nothing sets up yet.
+# GPU test 7 PASSED (Mesa clear and shader draw exact, GPU interrupt working).
+# Second argument "desktop" (every GPU desktop boot since test 9, and GPU desktop tests; from lumia-display): the GPU is in the display's DRM device, the
+# RPM probes are skipped (they would hold the desktop back to 46 s), the device nodes stay, and the exit code
+# says whether the desktop may use the GPU: 0 = Mesa passed, 3 = not.
+set -u
+D=${1:-/var/log}
+DESK=0; [ "${2:-}" = desktop ] && DESK=1
+mkdir -p "$D"
+LOG=$D/gputest-$(date +%Y%m%d-%H%M%S).txt
+say() { echo "[$(cut -d' ' -f1 /proc/uptime)] $*" >> "$LOG"; sync "$LOG" 2>/dev/null; }
+# Key lines also go to the kernel console (on the screen during the test, and to the journal): if the log file
+# cannot be written, a photo of the screen still shows how far the test got. One open of /dev/kmsg per line
+# (its write rate limit is per open file).
+mark() { say "$*"; echo "<4>lumia-gpu-test: $*" > /dev/kmsg 2>/dev/null; }
+kmsg() { dmesg | grep -i -E 'adreno|a4xx|gpu|msm8992|oxili|gdsc|firmware|a420|ocmem|rpm|timed out|timeout|fault|abort|internal error|scm|hang|submit|recover' | tail -n "$1" >> "$LOG"; sync "$LOG" 2>/dev/null; }
+rpmirq() { grep -E 'smd-edge' /proc/interrupts | tr -s ' ' | tr '\n' ';'; }
+state() {
+    for c in oxili_gfx3d_clk oxilicx_ahb_clk oxili_rbbmtimer_clk; do
+        f=/sys/kernel/debug/clk/$c
+        [ -d $f ] && say "  clock $c: rate $(cat $f/clk_rate) enable $(cat $f/clk_enable_count) prepare $(cat $f/clk_prepare_count)"
+    done
+    grep -E 'oxili' /sys/kernel/debug/pm_genpd/pm_genpd_summary >> "$LOG" 2>&1
+    grep -i -E '^ *s2|vdd_gfx|gfx' /sys/kernel/debug/regulator/regulator_summary >> "$LOG" 2>&1
+    grep -i -E 'gpu|kgsl|adreno' /proc/interrupts >> "$LOG" 2>&1
+    say "RPM interrupt: $(rpmirq)"
+    sync "$LOG" 2>/dev/null
+}
+
+say "lumia-gpu-test, cmdline: $(cat /proc/cmdline)"
+say "msm parameters: separate_gpu_kms=$(cat /sys/module/msm/parameters/separate_gpu_kms 2>&1) lumia_gpu_id=$(cat /sys/module/msm/parameters/lumia_gpu_id 2>&1)"
+say "firmware: $(ls -l /usr/lib/firmware/qcom/a420_pm4.fw /usr/lib/firmware/qcom/a420_pfp.fw 2>&1 | tr '\n' ';')"
+say "regmaps: $(ls /sys/kernel/debug/regmap 2>&1 | tr '\n' ' ')"
+# (No PMIC reset-reason read since test 3c: boots that read the PON registers early stopped right there.)
+say "kernel messages so far:"
+kmsg 80
+say "DRM devices:"
+node=
+for c in /sys/class/drm/card[0-9] /sys/class/drm/renderD*; do
+    [ -e "$c" ] || continue
+    drv=$(basename "$(readlink -f $c/device/driver)")
+    say "  $(basename $c): driver $drv, device $(basename "$(readlink -f $c/device)")"
+    case "$(basename $c)" in renderD*)    # own GPU device: adreno; GPU desktop: the display's msm device
+        case "$drv" in adreno) node=/dev/dri/$(basename $c) ;; msm*) [ $DESK = 1 ] && node=/dev/dri/$(basename $c) ;; esac ;;
+    esac
+done
+say "state before:"
+state
+if [ -z "$node" ]; then
+    mark "RESULT: no GPU render node: the GPU did not probe (see the kernel messages above)"
+    [ $DESK = 1 ] && exit 3
+    exit 0
+fi
+
+P=/sys/module/msm/parameters/lumia_gpu_stop
+for step in 0; do
+    case $step in
+        1) what="rails and clocks on, no GPU register touched" ;;
+        2) what="TrustZone page-table pool (once), TrustZone restores the GPU SMMU, first GPU register reads" ;;
+        3) what="SP/TP power-up" ;;
+        4) what="VBIF, clock gating, protection registers" ;;
+        5) what="ring registers, microcode load (micro engine halted)" ;;
+        6) what="SMMU check, micro engine started, ring empty, SMMU context banks logged" ;;
+        0) what="ME_INIT (first memory fetch) and the self-test" ;;
+    esac
+    if [ -w $P ]; then echo $step > $P; elif [ $step != 0 ]; then say "no lumia_gpu_stop parameter: full power-up only"; continue; fi
+    mark "STEP $step: $what: opening $node..."
+    timeout 60 python3 -c '
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+os.close(fd)' "$node" >> "$LOG" 2>&1
+    mark "step $step: open finished, rc=$?; RPM interrupt: $(rpmirq)"
+    kmsg 12
+    [ $DESK = 1 ] || sleep 1    # no pauses when the desktop waits
+done
+# Mesa on the GPU (test 7): offscreen, system-memory rendering, each mode a separate process.
+gl=skipped
+if dmesg | grep -q 'Lumia GPU self-test 2 passed' && [ -x /usr/local/bin/lumia-gl-test ]; then
+    say "Mesa: $(pacman -Q mesa libdrm libglvnd 2>&1 | tr '\n' ' ')"
+    for m in info clear draw; do
+        mark "GL $m: Mesa on $node (system-memory rendering)..."
+        timeout 60 env FD_MESA_DEBUG=sysmem MESA_SHADER_CACHE_DISABLE=true MESA_GLSL_CACHE_DISABLE=true EGL_LOG_LEVEL=debug \
+            /usr/local/bin/lumia-gl-test $m "$node" >> "$LOG" 2>&1
+        rc=$?
+        mark "GL $m: rc=$rc; GPU interrupts per CPU: $(grep gpu-irq /proc/interrupts | tr -s ' ' | cut -d' ' -f3-8)"
+        kmsg 12
+        gl="$m rc=$rc"
+        [ $rc = 0 ] || break
+        [ $DESK = 1 ] || sleep 1    # no pauses when the desktop waits
+    done
+fi
+# RPM liveness after uptime 40 s (normal boots switch VDD_GFX off at 32.7 s; this one keeps it on).
+# Textures (informational, does not change the exit code): Plasma's wallpaper stayed black on the GPU desktop.
+gltex=skipped
+if [ "$gl" = "draw rc=0" ]; then
+    mark "GL tex: textures 64x64, 2560x1440, 5120x2880 (RGBA, BGRA) and a rendered 2560x1440 one..."
+    timeout 60 env FD_MESA_DEBUG=sysmem MESA_SHADER_CACHE_DISABLE=true MESA_GLSL_CACHE_DISABLE=true \
+        /usr/local/bin/lumia-gl-test tex "$node" >> "$LOG" 2>&1
+    rc=$?
+    mark "GL tex: rc=$rc; $(grep -E '^  .*: (passed|FAILED)' "$LOG" | tail -n 8 | tr -s ' ' | tr '\n' ';')"
+    kmsg 12
+    gltex="rc=$rc"
+fi
+# Depth (informational): with FD_MESA_DEBUG=sysmem the A4xx driver sets up no depth buffer (it lives in GMEM, which
+# needs OCMEM), so this is expected to fail until OCMEM works; lumia-display gives Qt QSG_NO_DEPTH_BUFFER=1 for it.
+gldepth=skipped
+if [ "$gl" = "draw rc=0" ]; then
+    timeout 30 env FD_MESA_DEBUG=sysmem MESA_SHADER_CACHE_DISABLE=true MESA_GLSL_CACHE_DISABLE=true \
+        /usr/local/bin/lumia-gl-test depth "$node" >> "$LOG" 2>&1
+    rc=$?
+    gldepth="rc=$rc ($(grep -E '^  depth test: ' "$LOG" | tail -n 1 | sed 's/^  depth test: //'))"
+    mark "GL depth: $gldepth"
+fi
+R=/sys/module/msm/parameters/lumia_rpm_probe
+[ $DESK = 1 ] && say "GPU desktop: no RPM probes (they answered in tests 4, 6 and 7)"
+for at in 40 46; do
+    [ $DESK = 1 ] && break
+    while [ "$(cut -d. -f1 /proc/uptime)" -lt $at ]; do sleep 1; done
+    if [ -w $R ]; then
+        say "RPM probe at uptime $at s (RPM interrupt before: $(rpmirq))..."
+        echo 1 > $R 2>> "$LOG"
+        mark "RPM probe done: $(dmesg | grep 'Lumia RPM probe' | tail -n1 | cut -c1-120)"
+    else
+        say "no RPM probe (msm.lumia_rpm_probe missing)"
+    fi
+done
+say "kernel messages after the steps:"
+kmsg 60
+say "state after:"
+state
+if dmesg | grep -q 'Lumia GPU self-test 2 passed'; then
+    mark "RESULT: PASSED: the GPU runs on physical addresses (command processor and memory writes checked)"
+elif dmesg | grep -q 'Lumia GPU self-test 1 passed'; then
+    mark "RESULT: PARTIAL: the command processor runs, the memory write check failed"
+elif dmesg | grep -q -E 'Internal error|Unable to handle kernel'; then
+    mark "RESULT: KERNEL ERROR during the GPU steps (oops in the kernel messages above)"
+elif dmesg | grep -q 'Lumia GPU: the SMMU is not set up'; then
+    mark "RESULT: STOPPED SAFELY: the GPU SMMU was not set up for physical addresses, the command processor was not started"
+elif dmesg | grep -q -E 'Lumia GPU (self-test|: CP init)'; then
+    mark "RESULT: FAILED: see the Lumia GPU lines above"
+else
+    mark "RESULT: the self-test did not run (GPU power-up or microcode load failed before it)"
+fi
+if dmesg | grep -q -E 'Internal error|Unable to handle kernel'; then
+    mark "GL RESULT: KERNEL ERROR (oops in the kernel messages above; last GL step: $gl)"
+elif [ "$gl" = "draw rc=0" ]; then
+    mark "GL RESULT: PASSED: Mesa renders on the GPU (clear and shader draw checked, system-memory rendering); textures: $gltex; depth: $gldepth"
+elif [ "$gl" = skipped ]; then
+    mark "GL RESULT: not run (the GPU self-test did not pass, or lumia-gl-test is missing)"
+else
+    mark "GL RESULT: FAILED at $gl (see the GL lines above)"
+fi
+# GPU desktop: the desktop may use the GPU only if Mesa passed here (the nodes are the display's: they stay).
+if [ $DESK = 1 ]; then
+    [ "$gl" = "draw rc=0" ] && ! dmesg | grep -q -E 'Internal error|Unable to handle kernel' && exit 0
+    exit 3
+fi
+# Keep this boot's desktop off the GPU: remove the GPU's DRM device nodes (X and Mesa then find no GPU).
+for c in /sys/class/drm/card[0-9] /sys/class/drm/renderD*; do
+    [ -e "$c" ] || continue
+    if [ "$(basename "$(readlink -f $c/device/driver)")" = adreno ]; then
+        rm -f /dev/dri/$(basename $c) && say "removed /dev/dri/$(basename $c) (no GPU for this boot's desktop)"
+    fi
+done
+rm -f /dev/dri/by-path/*fdb00000.gpu*
+exit 0

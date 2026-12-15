@@ -1,0 +1,28 @@
+#!/usr/bin/python3
+# Copy kernel messages from /dev/kmsg to a file as they arrive, fsync'ing at most every 50 ms, so that the
+# last messages before a hard hang reach the disk. Usage: lumia-kmsg-tee FILE  (runs until killed).
+import os, sys, time
+
+out = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+k = os.open('/dev/kmsg', os.O_RDONLY | os.O_NONBLOCK)
+os.lseek(k, 0, os.SEEK_SET)          # start from the oldest record still in the buffer
+last = 0.0
+pending = False
+while True:
+    try:
+        rec = os.read(k, 8192)
+    except BlockingIOError:
+        if pending:
+            os.fsync(out); pending = False
+        time.sleep(0.02)
+        continue
+    except BrokenPipeError:          # records overwritten before we read them
+        continue
+    head, _, msg = rec.decode('utf-8', 'replace').partition(';')
+    f = head.split(',')
+    ts = int(f[2]) / 1e6 if len(f) > 2 and f[2].isdigit() else 0.0
+    os.write(out, f'[{ts:12.6f}] {msg.splitlines()[0] if msg else ""}\n'.encode())
+    pending = True
+    now = time.monotonic()
+    if now - last > 0.05:
+        os.fsync(out); pending = False; last = now

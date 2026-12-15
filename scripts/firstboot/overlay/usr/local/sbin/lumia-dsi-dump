@@ -1,0 +1,76 @@
+#!/usr/bin/python3
+# Dump the DSI controllers, PHYs and PLLs (MSM8992, Lumia 950) left running by the bootloader.
+# Their register bus needs MMCC mmss_misc_ahb_clk, which is off. The only write this script makes is
+# setting that clock gate's enable bit (CBCR 0xfd8c502c bit 0), and it writes the original value back
+# afterwards. Everything else is an aligned 32-bit read. Output: stdout and, fsync'd per section, $1.
+import mmap, os, sys, time
+
+OUT = sys.argv[1] if len(sys.argv) > 1 else None
+out_f = open(OUT, 'w') if OUT else None
+def emit(line=''):
+    print(line, flush=True)
+    if out_f: out_f.write(line + '\n')
+def sync():
+    if out_f: out_f.flush(); os.fsync(out_f.fileno())
+
+PAGE = mmap.PAGESIZE
+fd_ro = os.open('/dev/mem', os.O_RDONLY | os.O_SYNC)
+_maps = {}
+def rd(addr):
+    base = addr & ~(PAGE - 1)
+    if base not in _maps:
+        m = mmap.mmap(fd_ro, PAGE, mmap.MAP_SHARED, mmap.PROT_READ, offset=base)
+        _maps[base] = (m, memoryview(m).cast('I'))
+    return _maps[base][1][(addr - base) // 4]
+
+def dump(name, addr, length):
+    emit(f'--- {name} @ {addr:#010x} +{length:#x}')
+    for off in range(0, length, 16):
+        vals = [rd(addr + off + i) for i in range(0, 16, 4)]
+        if any(vals):
+            emit(f'{addr + off:#010x}: ' + ' '.join(f'{v:08x}' for v in vals))
+    sync()
+
+MMCC = 0xfd8c0000
+CBCR = MMCC + 0x502c                     # mmss_misc_ahb_clk
+need = {'mdss_gdsc': (0x2304, True), 'mdss_ahb': (0x2308, False), 'mdss_byte0': (0x233c, False),
+        'mdss_esc0': (0x2344, False), 'mdss_byte1': (0x2340, False), 'mdss_esc1': (0x2348, False)}
+emit('=== lumia-dsi-dump')
+ok = True
+for n, (o, is_gdsc) in need.items():
+    v = rd(MMCC + o)
+    up = bool(v >> 31) if is_gdsc else not (v >> 31)
+    emit(f'{n:12s} {v:08x} {"up" if up else "DOWN"}')
+    ok &= up
+if not ok:
+    emit('display blocks not powered/clocked: nothing read'); sync(); sys.exit(0)
+
+fd_rw = os.open('/dev/mem', os.O_RDWR | os.O_SYNC)
+cb_page = CBCR & ~(PAGE - 1)
+cm = mmap.mmap(fd_rw, PAGE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=cb_page)
+cw = memoryview(cm).cast('I'); ci = (CBCR - cb_page) // 4
+orig = cw[ci]
+emit(f'mmss_misc_ahb CBCR before {orig:08x}')
+cw[ci] = orig | 1
+for _ in range(1000):
+    if not (cw[ci] >> 31): break
+    time.sleep(0.001)
+now = cw[ci]
+emit(f'mmss_misc_ahb CBCR after enable {now:08x} ({"running" if not now >> 31 else "STILL OFF"})')
+sync()
+try:
+    if now >> 31:
+        emit('clock did not start: DSI not read')
+    else:
+        dump('MMSS misc', 0xfd828000, 0x110)
+        # MSM8992 addresses (vendor msm8992-mdss.dtsi). 0xfd998000/0xfd9a0000 are MSM8994's and read
+        # back junk here (0xfd9a0000 is the HDMI core on MSM8992).
+        for i, base in enumerate([0xfd994000, 0xfd996000]):
+            dump(f'DSI{i} ctrl', base, 0x300)
+            dump(f'DSI{i} pll', base + 0x300, 0x200)
+            dump(f'DSI{i} phy', base + 0x500, 0x2b0)
+finally:
+    cw[ci] = orig
+    emit(f'mmss_misc_ahb CBCR restored {cw[ci]:08x}')
+    sync()
+emit('=== done'); sync()

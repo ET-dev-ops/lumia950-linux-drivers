@@ -1,0 +1,73 @@
+#!/bin/bash
+# Panel test, one boot (armed by D:\linux\bltest.flag; lumia-display starts this as a transient unit).
+# Waits until 100 s after boot (desktop up), then:
+#   default: steps the brightness through DCS 0x51 and switches the panel off and on with set_display_off/on
+#            (bl_power); the MDP and DSI keep running;
+#   "dpms":  switches the screen off and on with xset dpms (X DPMS is on for this boot): DRM takes the whole
+#            display pipeline down (panel disable/unprepare, DSI host off) and brings it back, like the rotation
+#            modeset at ~40 s, but with the screen off for 10 s;
+#   "fps":   idle, 30 s of glxgears, idle; msm's refresh statistics (patch #37) give the panel's frame rate;
+#   "sleep": (panel parameter sleep_cmds=1, set by lumia-display) logs the sleep commands the panel driver sent.
+# The person watching the phone reports what the screen did; the log gives the times.
+# Usage: lumia-panel-test DIR [sleep] [dpms] [fps]
+set -u
+DIR=$1; shift
+MODES=" $* "
+OUT=$DIR/paneltest-$(date +%Y%m%d-%H%M%S).txt
+exec > >(tee -a "$OUT") 2>&1
+up() { cut -d' ' -f1 /proc/uptime; }
+BL=
+for b in /sys/class/backlight/*; do [ -e "$b/brightness" ] && BL=$b; done
+CONN=
+for c in /sys/class/drm/card*-DSI-*; do [ -e "$c/dpms" ] && CONN=$c; done
+echo "lumia-panel-test $(date +%T), uptime $(up) s; modes:${MODES% }; backlight: ${BL:-none}; connector: ${CONN:-none}"
+echo "panel parameters: $(for p in /sys/module/panel_lumia_talkman/parameters/*; do printf '%s=%s ' ${p##*/} $(cat $p); done)"
+dmesg | grep -i talkman
+sync "$OUT"
+[ -n "$BL" ] || { echo "no backlight device: nothing to test"; exit 1; }
+
+state() {
+    echo "  brightness=$(cat $BL/brightness) actual(0x52)=$(cat $BL/actual_brightness 2>&1) bl_power=$(cat $BL/bl_power)" \
+         "${CONN:+connector dpms=$(cat $CONN/dpms) enabled=$(cat $CONN/enabled)}"
+}
+step() {    # SECONDS DESCRIPTION
+    echo "$(up) s: $2"; state; sync "$OUT"; sleep $1
+}
+while [ "$(cut -d. -f1 /proc/uptime)" -lt 100 ]; do sleep 1; done
+
+case "$MODES" in
+*" fps "*)
+    # Frame rate: msm logs "lumia: fbN refresh: F frames in T ms (G GPU submits ...)" every 10 s while it refreshes
+    # the rotated desktop (patch #37). Idle 10 s, glxgears 30 s (no vsync), idle 10 s.
+    XA=$(ls /home/*/.Xauthority 2>/dev/null | head -n 1)
+    step 12 "idle: msm should refresh only every 500 ms (GPU-driven) or at 30 Hz (no GPU submits)"
+    echo "$(up) s: glxgears for 30 s"
+    DISPLAY=:0 XAUTHORITY=$XA FD_MESA_DEBUG=sysmem vblank_mode=0 timeout 30 glxgears -info 2>&1 | grep -v -E '^GL_EXTENSIONS' | cut -c1-160
+    step 12 "glxgears done; idle again"
+    ;;
+*" dpms "*)
+    XA=$(ls /home/*/.Xauthority 2>/dev/null | head -n 1)
+    xs() { DISPLAY=:0 XAUTHORITY=$XA timeout 10 xset "$@"; }
+    echo "$(up) s: X DPMS: $(xs q 2>&1 | grep -A2 -i 'DPMS (' | tr -s ' \n' ' ')"
+    state
+    xs dpms force off; rc=$?
+    step 10 "xset dpms force off (rc=$rc): the screen should be black for 10 s"
+    state
+    xs dpms force on; rc=$?
+    step 8 "xset dpms force on (rc=$rc): the desktop should come back unchanged"
+    ;;
+*)
+    MAX=$(cat $BL/max_brightness)
+    START=$(cat $BL/brightness)
+    echo "$(up) s: start (max $MAX). Brightness someone else set since boot (e.g. PowerDevil) shows here:"; state
+    for v in $MAX $((MAX / 2)) $((MAX / 8)) $((MAX / 32)) 0 $START; do
+        echo $v > $BL/brightness 2>&1 || echo "  write $v failed"
+        step 5 "brightness $v (should look: $([ $v = $MAX ] && echo brightest || { [ $v = 0 ] && echo 'darkest or black' || echo dimmer; }))"
+    done
+    echo 4 > $BL/bl_power; step 8 "bl_power 4: set_display_off, the screen should be black for 8 s"
+    echo 0 > $BL/bl_power; step 5 "bl_power 0: set_display_on, the desktop should be back unchanged"
+    ;;
+esac
+echo "$(up) s: done"; state
+dmesg | grep -i -E 'talkman|lumia: fb|lumia: or at|periodic refresh|lumia: encoder|dsi.*(err|fail|timeout)|frame done|kickoff (timeout|held)|MDP still busy|underrun|underflow' | tail -n 60
+sync "$OUT"

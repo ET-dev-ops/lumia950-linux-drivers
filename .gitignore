@@ -1,5 +1,5 @@
-# This repository holds the Lumia 950 drivers and their status only. Everything else in this folder (deployment,
-# boot chain, rootfs tools, investigation scripts, logs, keys, firmware and stock-firmware dumps) stays local.
+# Lumia 950 drivers, their status, and the scripts used to build, deploy, boot and test them.
+# Everything else in this folder (keys, firmware and stock-firmware dumps, binaries, logs, notes) stays local.
 /*
 !/.gitignore
 !/.gitattributes
@@ -12,26 +12,15 @@
 /display/talkman-panel-stock.xml
 /display/talkman-panel-uefi.xml
 
-# Driver patches and the scripts that build them
+# Boot menu (the EFI binaries stay local)
+!/boot/
+/boot/*
+!/boot/grub.cfg
+
+# Build, deployment, rootfs, boot-overlay, survey and log scripts
 !/scripts/
-/scripts/*
-!/scripts/build-msm.sh
-!/scripts/run-build-msm.sh
-!/scripts/patch-msm.py
-!/scripts/build-panel.sh
-!/scripts/build-mmcc.sh
-!/scripts/patch-mmcc.py
-!/scripts/build-ubwc.sh
-!/scripts/build-rmi-i2c.sh
-!/scripts/fetch-rmi-src.sh
-!/scripts/build-display-dtb.sh
-!/scripts/build-gpu-dtb.sh
-!/scripts/patch-dtb-i2c-pio.py
-!/scripts/prep-headers.sh
-!/scripts/fetch-headers.sh
-!/scripts/fetch-kernel-src.sh
-!/scripts/fetch-a4xx-fw.sh
-!/scripts/check-a4xx-fw.sh
+/scripts/write-log.txt
+/scripts/firstboot/overlay/usr/local/share/lumia/authorized_keys
 
 __pycache__/
 *.pyc

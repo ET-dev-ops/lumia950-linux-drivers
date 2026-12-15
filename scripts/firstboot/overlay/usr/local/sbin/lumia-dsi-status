@@ -1,0 +1,52 @@
+#!/usr/bin/python3
+# Show the DSI0/DSI1 error/status registers; with --clear, also clear the latched error bits by writing
+# them back (write-1-to-clear), as msm's own DSI error handler does. Touches only these DSI status
+# registers. Accesses run in a child process, so a bus error is only logged.
+# Offsets are from the controller base (msm's 6G register space starts at base + 4).
+import mmap, os, sys
+
+CLEAR = '--clear' in sys.argv
+LINKS = [('DSI0', 0xfd994000), ('DSI1', 0xfd996000)]
+REGS = [  # name, offset from base, write-1-to-clear
+    ('STATUS0', 0x008, False), ('FIFO_STATUS', 0x00c, True), ('ACK_ERR', 0x068, True),
+    ('DLN0_PHY_ERR', 0x0b4, True), ('TIMEOUT_ST', 0x0c0, True), ('INTR_CTRL', 0x110, False),
+    ('CLK_STATUS', 0x120, False),
+]
+
+
+def run():
+    fd = os.open('/dev/mem', (os.O_RDWR if CLEAR else os.O_RDONLY) | os.O_SYNC)
+    prot = mmap.PROT_READ | (mmap.PROT_WRITE if CLEAR else 0)
+    out = []
+    for name, base in LINKS:
+        m = mmap.mmap(fd, 0x1000, mmap.MAP_SHARED, prot, offset=base)
+        v = memoryview(m).cast('I')
+        vals = []
+        for rn, off, w1c in REGS:
+            val = v[off // 4]
+            vals.append('%s=%08x' % (rn, val))
+            if CLEAR and w1c and val:
+                v[off // 4] = val
+        after = ''
+        if CLEAR:
+            after = '  -> after clear: ' + ' '.join('%s=%08x' % (rn, v[off // 4]) for rn, off, w1c in REGS if w1c)
+        out.append('%s %s%s' % (name, ' '.join(vals), after))
+    return '\n'.join(out)
+
+
+r, w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(r)
+    try:
+        os.write(w, run().encode())
+    finally:
+        os._exit(0)
+os.close(w)
+data = os.read(r, 8192).decode()
+os.close(r)
+_, st = os.waitpid(pid, 0)
+print('--- DSI status%s' % (' (clearing latched error bits)' if CLEAR else ' (read-only)'))
+print(data if data else '(no output)')
+if os.WIFSIGNALED(st):
+    print('FAILED (signal %d)' % os.WTERMSIG(st))

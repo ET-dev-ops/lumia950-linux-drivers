@@ -1,0 +1,8 @@
+#
+# This file is parsed by pam_env module
+#
+# Syntax: simple "KEY=VAL" pairs on separate lines
+#
+# Lumia 950: 1440x2560 at ~560 ppi, so scale Qt and GTK apps 2x.
+QT_SCALE_FACTOR=2
+GDK_SCALE=2

@@ -1,0 +1,4 @@
+# Lumia 950 (written by the LumiaLinux first-boot repair; the image's original is fstab.manjaro-image)
+# <file system>                                <dir>           <type> <options>                                                                    <dump> <pass>
+PARTUUID=101402a4-d635-456a-89f1-43adaa94fef7  /               ext4   defaults,noatime                                                             0      1
+PARTUUID=a76b8ce2-0187-4c13-8fca-8651c9b0620a  /mnt/lumiaboot  vfat   rw,nofail,nodev,nosuid,noexec,codepage=437,iocharset=ascii,x-systemd.device-timeout=15s  0  0

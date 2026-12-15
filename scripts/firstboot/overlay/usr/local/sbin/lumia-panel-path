@@ -1,0 +1,155 @@
+#!/usr/bin/python3
+# Test 32: msm's frames now reach the panel (no DSI underflow since patch #23) but show black, even from the
+# bootloader's framebuffer with the IOMMU off (test 31). And reading 0x00400000 with the IOMMU "on" did not
+# fault, so the display stream may bypass the IOMMU.
+#   A read-only: /proc/iomem around 0x00400000 (not the SMMU global space: reading it froze the SoC, test 32).
+#   W both mixers show only their border colour, white (pipes unstaged), 10 s  -> needs no memory at all
+#   C border colour = component 0 only, 10 s                                  -> tells which colour that is
+#   P if 0x00400000 can be written through /dev/mem: colour bands there, pipes staged again with the
+#     bootloader's setup on it, IOMMU on (10 s), then IOMMU off (10 s)          -> bypass test with known data
+#   msm's settings back.
+# Writes only CTL0/CTL1 LAYER + FLUSH, LM0/LM1 border colour, RGB0/RGB1, SMMU CB0 SCTLR/TLB, and (phase P) the
+# bootloader's framebuffer at 0x00400000 when the kernel allows it.
+import mmap, os, time
+
+fd = os.open('/dev/mem', os.O_RDWR | os.O_SYNC)
+pages = {}
+
+
+def loc(addr):
+    base = addr & ~0xfff
+    if base not in pages:
+        m = mmap.mmap(fd, 0x1000, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=base)
+        pages[base] = memoryview(m).cast('I')
+    return pages[base], (addr - base) // 4
+
+
+def rd(a):
+    p, i = loc(a)
+    return p[i]
+
+
+def wr(a, v):
+    p, i = loc(a)
+    p[i] = v & 0xffffffff
+
+
+SMMU_G, SMMU_CB0 = 0xfd9b4000, 0xfd9bc000
+CTL0, CTL1 = 0xfd902000, 0xfd902200
+LAYER = [(CTL0 + 0x00), (CTL1 + 0x04)]          # CTL0 LAYER(LM0), CTL1 LAYER(LM1)
+LMS = [0xfd945000, 0xfd946000]
+RGB = {'RGB0': 0xfd915000, 'RGB1': 0xfd917000}
+DSI = [('DSI0', 0xfd994000), ('DSI1', 0xfd996000)]
+PIPE_OFFS = [0x000, 0x004, 0x008, 0x014, 0x024, 0x030, 0x108, 0x118, 0x128, 0x204]
+BOOT = {
+    'RGB0': {0x000: 0x0780021c, 0x004: 0x07800438, 0x008: 0x00000000, 0x014: 0x00400000, 0x024: 0x000010e0,
+             0x030: 0x000237ff, 0x108: 0, 0x118: 0, 0x128: 0, 0x204: 0x00050503},
+    'RGB1': {0x000: 0x0780021c, 0x004: 0x07800438, 0x008: 0x0000021c, 0x014: 0x00400000, 0x024: 0x000010e0,
+             0x030: 0x000237ff, 0x108: 0, 0x118: 0, 0x128: 0, 0x204: 0x00050503},
+}
+kmsg = open('/dev/kmsg', 'w', buffering=1)
+
+
+def mark(msg):
+    print('%.6f %s' % (time.monotonic(), msg), flush=True)
+    kmsg.write('lumia-panel-path: %s\n' % msg)
+
+
+def flush():
+    wr(CTL0 + 0x18, 0x20048)    # CTL | LM0 | RGB0
+    wr(CTL1 + 0x18, 0x20090)    # CTL | LM1 | RGB1
+
+
+def status(label):
+    print('  %s: layers %08x %08x border LM0 %08x/%08x | SCTLR=%08x FSR=%08x | %s | RGB0 +d0=%08x' % (
+        label, rd(LAYER[0]), rd(LAYER[1]), rd(LMS[0] + 0x08), rd(LMS[0] + 0x10), rd(SMMU_CB0),
+        rd(SMMU_CB0 + 0x58), '  '.join('%s FIFO=%08x' % (n, rd(b + 0xc)) for n, b in DSI),
+        rd(RGB['RGB0'] + 0xd0)), flush=True)
+
+
+# A: read-only facts
+print('/proc/iomem entries overlapping 0x00400000-0x00bfffff:', flush=True)
+for line in open('/proc/iomem'):
+    rng = line.strip().split(' : ')[0]
+    try:
+        a, b = (int(x, 16) for x in rng.split('-'))
+    except ValueError:
+        continue
+    if a <= 0x00bfffff and b >= 0x00400000:
+        print('  ' + line.rstrip(), flush=True)
+# (Test 32: reading the SMMU global space at 0xfd9b4000 - secure-owned - froze the whole SoC. Never again.)
+
+saved_layer = [rd(a) for a in LAYER]
+saved_border = [(rd(lm + 0x08), rd(lm + 0x10)) for lm in LMS]
+saved_pipe = {n: {o: rd(b + o) for o in PIPE_OFFS} for n, b in RGB.items()}
+sctlr = rd(SMMU_CB0)
+status('start')
+
+mark('phase W: pipes unstaged, both mixers show a WHITE border (no memory involved)')
+for lm in LMS:
+    wr(lm + 0x08, 0x03ff03ff)
+    wr(lm + 0x10, 0x03ff03ff)
+for a in LAYER:
+    wr(a, 0x01000000)           # border colour only
+flush()
+time.sleep(10)
+status('after W')
+
+mark('phase C: border = colour component 0 only (which colour is it?)')
+for lm in LMS:
+    wr(lm + 0x08, 0x000003ff)
+    wr(lm + 0x10, 0x03ff0000)   # component 3 (alpha) full, component 2 zero
+flush()
+time.sleep(10)
+status('after C')
+
+# P: known data at the bootloader's framebuffer, if the kernel lets /dev/mem write it
+fbm = None
+try:
+    fbm = mmap.mmap(fd, 0x7ea000, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0x00400000)
+except OSError as e:
+    print('0x00400000 not writable through /dev/mem (%s): phase P skipped' % e, flush=True)
+if fbm is not None:
+    bands = [b'\x00\x00\xff\xff', b'\x00\xff\x00\xff', b'\xff\x00\x00\xff', b'\xff\xff\xff\xff']  # BGRA
+    for k, c in enumerate(bands):
+        row = c * 1080
+        for y in range(480 * k, 480 * (k + 1)):
+            fbm[y * 4320:y * 4320 + 4320] = row
+    print('colour bands written at physical 0x00400000 (1080x1920, stride 4320)', flush=True)
+    for a, v in zip(LAYER, saved_layer):
+        wr(a, v)
+    for lm, (b0, b1) in zip(LMS, saved_border):
+        wr(lm + 0x08, b0)
+        wr(lm + 0x10, b1)
+    for n, b in RGB.items():
+        for o, v in BOOT[n].items():
+            wr(b + o, v)
+    mark('phase P1: IOMMU ON, pipes on physical 0x00400000 (colour bands) -> bands = the stream bypasses the IOMMU')
+    flush()
+    time.sleep(10)
+    status('after P1')
+    mark('phase P2: IOMMU OFF, same -> bands (control)')
+    wr(SMMU_CB0, sctlr & ~1)
+    flush()
+    time.sleep(10)
+    status('after P2')
+
+mark('restore msm settings')
+for a, v in zip(LAYER, saved_layer):
+    wr(a, v)
+for lm, (b0, b1) in zip(LMS, saved_border):
+    wr(lm + 0x08, b0)
+    wr(lm + 0x10, b1)
+for n, b in RGB.items():
+    for o, v in saved_pipe[n].items():
+        wr(b + o, v)
+wr(SMMU_CB0, sctlr)
+wr(SMMU_CB0 + 0x618, 0)
+wr(SMMU_CB0 + 0x7f0, 0)
+for _ in range(1000):
+    if not rd(SMMU_CB0 + 0x7f4) & 1:
+        break
+flush()
+time.sleep(2)
+status('end')
+mark('done')

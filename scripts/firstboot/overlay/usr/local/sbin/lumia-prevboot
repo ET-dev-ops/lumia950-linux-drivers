@@ -1,0 +1,21 @@
+#!/bin/bash
+# Diagnostic (GPU work, temporary). A boot that ends in a reset or a forced restart loses the logs it had not
+# synced to D:\linux\logs yet; the journal on the root filesystem (persistent, /var/log/journal) may still
+# hold its earlier part. Started by lumia-display in the background: copies the journal of the three previous
+# boots to D:\linux\logs\prevboot-*.txt (the boot list first: boots are told apart by their boot ID, as the
+# clock restarts from the same saved time). Keeps the last 4 files. Usage: lumia-prevboot DIR
+set -u
+DIR=$1
+OUT=$DIR/prevboot-$(date +%Y%m%d-%H%M%S).txt
+{
+    echo "### boots (this boot is 0)"
+    journalctl --list-boots --no-pager | tail -n 6
+    for n in 1 2 3; do
+        echo
+        echo "##### boot -$n"
+        journalctl -b -$n --no-pager -o short-monotonic | tail -n 5000
+    done
+} > "$OUT" 2>&1
+sync "$OUT"
+ls -1t "$DIR"/prevboot-*.txt | tail -n +5 | xargs -r rm -f
+sync

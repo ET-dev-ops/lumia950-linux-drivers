@@ -1,0 +1,114 @@
+#!/usr/bin/python3
+# Test 31: with patch #23 the DSI links no longer underflow and the panel takes msm's frames, but they are
+# black (test 30: neither the console nor the colour bars in fb0 show). Two suspects, then a control. Each
+# phase holds 10 s so it can be seen on the panel, and is marked in the kernel log:
+#   1 mixers as the bootloader set them (OP_MODE 0, BLEND0_OP 0x400), msm's buffer (colour bars) -> bars?
+#   2 IOMMU left on; both pipes as the bootloader set them, reading physical 0x00400000 (the bootloader's
+#     console framebuffer). Bypassed stream -> the old console shows; translated -> IOMMU fault (unmapped).
+#   3 IOMMU off (context bank 0 SCTLR.M = 0), same pipes -> the old console must show (control).
+#   4 msm's own settings back (pipes, mixers, IOMMU on + TLB invalidate).
+# Writes only LM0/LM1, RGB0/RGB1, CTL0/CTL1 FLUSH and SMMU context bank 0 SCTLR/TLBIALL/TLBSYNC.
+import mmap, os, time
+
+fd = os.open('/dev/mem', os.O_RDWR | os.O_SYNC)
+pages = {}
+
+
+def loc(addr):
+    base = addr & ~0xfff
+    if base not in pages:
+        m = mmap.mmap(fd, 0x1000, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=base)
+        pages[base] = memoryview(m).cast('I')
+    return pages[base], (addr - base) // 4
+
+
+def rd(a):
+    p, i = loc(a)
+    return p[i]
+
+
+def wr(a, v):
+    p, i = loc(a)
+    p[i] = v & 0xffffffff
+
+
+SMMU_CB0 = 0xfd9bc000
+LMS = [0xfd945000, 0xfd946000]
+RGB = {'RGB0': 0xfd915000, 'RGB1': 0xfd917000}
+CTL0, CTL1 = 0xfd902000, 0xfd902200
+DSI = [('DSI0', 0xfd994000), ('DSI1', 0xfd996000)]
+PIPE_OFFS = [0x000, 0x004, 0x008, 0x014, 0x024, 0x030, 0x108, 0x118, 0x128, 0x204]
+BOOT = {
+    'RGB0': {0x000: 0x0780021c, 0x004: 0x07800438, 0x008: 0x00000000, 0x014: 0x00400000, 0x024: 0x000010e0,
+             0x030: 0x000237ff, 0x108: 0, 0x118: 0, 0x128: 0, 0x204: 0x00050503},
+    'RGB1': {0x000: 0x0780021c, 0x004: 0x07800438, 0x008: 0x0000021c, 0x014: 0x00400000, 0x024: 0x000010e0,
+             0x030: 0x000237ff, 0x108: 0, 0x118: 0, 0x128: 0, 0x204: 0x00050503},
+}
+kmsg = open('/dev/kmsg', 'w', buffering=1)
+
+
+def mark(msg):
+    print('%.6f %s' % (time.monotonic(), msg), flush=True)
+    kmsg.write('lumia-black-bisect: %s\n' % msg)
+
+
+def flush():
+    wr(CTL0 + 0x18, 0x48)        # RGB0 | LM0
+    wr(CTL1 + 0x18, 0x90)        # RGB1 | LM1
+
+
+def status(label):
+    print('  %s: SMMU SCTLR=%08x FSR=%08x FAR=%08x | ' % (label, rd(SMMU_CB0), rd(SMMU_CB0 + 0x58),
+                                                          rd(SMMU_CB0 + 0x60)) +
+          '  '.join('%s FIFO=%08x' % (n, rd(b + 0xc)) for n, b in DSI) +
+          ' | RGB0 +d0=%08x RGB1 +d0=%08x' % (rd(RGB['RGB0'] + 0xd0), rd(RGB['RGB1'] + 0xd0)), flush=True)
+
+
+msm_lm = [(rd(lm), rd(lm + 0x20)) for lm in LMS]
+msm_pipe = {n: {o: rd(b + o) for o in PIPE_OFFS} for n, b in RGB.items()}
+sctlr = rd(SMMU_CB0)
+print('msm: LM %s; pipes %s; SCTLR %08x' % (
+    ' '.join('%08x/%08x' % x for x in msm_lm),
+    ' '.join('%s addr=%08x size=%08x fmt=%08x' % (n, v[0x014], v[0x000], v[0x030]) for n, v in msm_pipe.items()),
+    sctlr), flush=True)
+status('start')
+
+mark('phase 1: mixers as the bootloader (OP_MODE 0, BLEND0_OP 0x400), msm buffer -> colour bars?')
+for lm in LMS:
+    wr(lm, 0)
+    wr(lm + 0x20, 0x400)
+flush()
+time.sleep(10)
+status('after 1')
+
+mark('phase 2: IOMMU on, pipes = bootloader setup at physical 0x00400000 -> old console if bypassed')
+for n, b in RGB.items():
+    for o, v in BOOT[n].items():
+        wr(b + o, v)
+flush()
+time.sleep(10)
+status('after 2')
+
+mark('phase 3: IOMMU off (SCTLR.M = 0), same pipes -> old console (control)')
+wr(SMMU_CB0, sctlr & ~1)
+flush()
+time.sleep(10)
+status('after 3')
+
+mark('phase 4: msm settings back (pipes, mixers, IOMMU on)')
+for n, b in RGB.items():
+    for o, v in msm_pipe[n].items():
+        wr(b + o, v)
+for lm, (op, blend) in zip(LMS, msm_lm):
+    wr(lm, op)
+    wr(lm + 0x20, blend)
+wr(SMMU_CB0, sctlr)
+wr(SMMU_CB0 + 0x618, 0)          # TLBIALL
+wr(SMMU_CB0 + 0x7f0, 0)          # TLBSYNC
+for _ in range(1000):
+    if not rd(SMMU_CB0 + 0x7f4) & 1:
+        break
+flush()
+time.sleep(3)
+status('after 4')
+mark('done')

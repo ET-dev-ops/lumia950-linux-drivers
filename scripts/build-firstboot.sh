@@ -1,0 +1,117 @@
+#!/bin/sh
+# Builds out/initramfs-lumia.img, out/overlay.tar, out/modules.tar (run in WSL as root).
+set -eu
+SRC=/mnt/c/Users/USER/Desktop/LumiaLinux
+OUT=$SRC/out
+KVER=7.3.8-2-aarch64-ARCH
+KMOD=$SRC/kernel/usr/lib/modules/$KVER
+M=/mnt/mnj
+W=/tmp/lumia-build
+
+mkdir -p $M $OUT
+mountpoint -q $M || mount -o ro,loop,offset=511705088 /mnt/h/Manjaro-ARM-kde-plasma-generic-23.02.img $M
+
+rm -rf $W && mkdir -p $W/initramfs $W/overlay
+cd $W/initramfs
+mkdir -p usr/bin usr/lib proc sys dev run newroot lboot
+ln -s usr/bin bin; ln -s usr/bin sbin; ln -s usr/lib lib; ln -s usr/lib lib64
+
+BINS="bash mount umount findfs switch_root cp mkdir sed cat sleep chroot sync rm tar date ln chmod fsck.fat"
+BUILD_EPOCH=$(date +%s)
+OVERLAY_VERSION=$(date -u +%Y%m%d-%H%M%S)
+for b in $BINS; do cp -L $M/usr/bin/$b usr/bin/; done
+
+# Copy shared libraries, following DT_NEEDED recursively, from the image's /usr/lib.
+todo=$(for b in $BINS; do echo usr/bin/$b; done)
+while [ -n "$todo" ]; do
+    next=""
+    for f in $todo; do
+        for lib in $(readelf -d "$f" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p'); do
+            [ -e usr/lib/$lib ] && continue
+            [ -e $M/usr/lib/$lib ] || { echo "missing library $lib for $f" >&2; exit 1; }
+            cp -L $M/usr/lib/$lib usr/lib/
+            next="$next usr/lib/$lib"
+        done
+    done
+    todo=$next
+done
+interp=$(readelf -l usr/bin/bash | sed -n 's/.*interpreter: \(.*\)]/\1/p')
+[ -e "usr/lib/$(basename $interp)" ] || cp -L $M$interp usr/lib/
+
+grep -q 'nls_cp437.ko' $KMOD/modules.builtin || { echo "nls_cp437 not built in; vfat mount in initramfs would fail" >&2; exit 1; }
+tr -d '\r' < $SRC/scripts/firstboot/init | sed "s/@BUILD_EPOCH@/$BUILD_EPOCH/" > init
+grep -q '^BUILD_EPOCH=[0-9]\+$' init || { echo "BUILD_EPOCH not substituted" >&2; exit 1; }
+chmod 755 init
+bash -n init
+python3 $SRC/scripts/mkcpio.py $W/initramfs | gzip -9 > $OUT/initramfs-lumia.img
+echo "initramfs: $(du -sh $W/initramfs | cut -f1) unpacked, $(du -h $OUT/initramfs-lumia.img | cut -f1) gz"
+ls usr/lib
+
+# Overlay: config + units + scripts, with Linux permissions and enabled units.
+cp -r $SRC/scripts/firstboot/overlay/. $W/overlay/
+cd $W/overlay
+find . -type f -exec sed -i 's/\r$//' {} +
+find . -type d -exec chmod 755 {} +
+find . -type f -exec chmod 644 {} +
+chmod 755 usr/local/sbin/*
+for s in usr/local/sbin/*; do
+    case "$(head -1 "$s")" in
+        *python*) python3 -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$s" ;;
+        *)        bash -n "$s" ;;
+    esac
+done
+mkdir -p mnt/lumiaboot etc/systemd/system/multi-user.target.wants etc/systemd/system/timers.target.wants
+ln -sf /etc/systemd/system/lumia-firstboot.service etc/systemd/system/multi-user.target.wants/
+ln -sf /etc/systemd/system/lumia-growfs.service    etc/systemd/system/multi-user.target.wants/
+ln -sf /etc/systemd/system/lumia-keyring.service   etc/systemd/system/multi-user.target.wants/
+ln -sf /etc/systemd/system/lumia-usbnet.service    etc/systemd/system/multi-user.target.wants/
+ln -sf /etc/systemd/system/lumia-mdss-dump.service etc/systemd/system/multi-user.target.wants/
+ln -sf /etc/systemd/system/lumia-dsi-dump.service  etc/systemd/system/multi-user.target.wants/
+ln -sf /etc/systemd/system/lumia-kmstest.service   etc/systemd/system/multi-user.target.wants/
+ln -sf /etc/systemd/system/lumia-display.service   etc/systemd/system/multi-user.target.wants/
+# Display bring-up modules, kept out of the module tree so nothing autoloads them; lumia-kmstest loads them.
+mkdir -p usr/local/lib/lumia
+for k in mmcc-msm8994.ko panel-lumia-talkman.ko ubwc_config.ko msm.ko; do
+    [ -f $OUT/$k ] || { echo "missing $OUT/$k" >&2; exit 1; }
+    install -m 644 $OUT/$k usr/local/lib/lumia/$k
+done
+# Adreno 418 microcode: a420 PM4/PFP from linux-firmware (not in the image). Binary: installed here, after the
+# CR-stripping pass over the overlay sources.
+mkdir -p usr/lib/firmware/qcom
+for f in a420_pm4.fw a420_pfp.fw; do
+    [ -f $SRC/firmware/qcom/$f ] || { echo "missing firmware/qcom/$f" >&2; exit 1; }
+    install -m 644 $SRC/firmware/qcom/$f usr/lib/firmware/qcom/$f
+done
+# GPU render test (lumia-gpu-test runs it): offscreen OpenGL ES 2 through Mesa on the GPU render node,
+# cross-built against the image's Mesa and glibc (sysroot = the read-only image rootfs).
+mkdir -p usr/local/bin
+aarch64-linux-gnu-gcc --sysroot=$M -O2 -s -Wall -Wextra -Werror -o usr/local/bin/lumia-gl-test \
+    $SRC/scripts/gltest/lumia-gl-test.c -lEGL -lGLESv2 -lgbm
+aarch64-linux-gnu-gcc --sysroot=$M -O2 -s -Wall -Wextra -Werror -o usr/local/bin/lumia-xshot \
+    $SRC/scripts/gltest/lumia-xshot.c -lX11
+chmod 644 usr/local/share/lumia/authorized_keys
+ln -sf /etc/systemd/system/lumia-bootlog.timer     etc/systemd/system/timers.target.wants/
+# Masks: the image's sfdisk-running resize.service and oem cleanup; and all sleep states (suspend on this
+# kernel stops the boot, and resume breaks the RPM regulators / journald watchdog).
+for u in resize.service cleanupoem.service pacman-init.service sleep.target suspend.target hibernate.target hybrid-sleep.target \
+         suspend-then-hibernate.target systemd-suspend.service systemd-hibernate.service \
+         systemd-hybrid-sleep.service systemd-suspend-then-hibernate.service; do
+    ln -sfn /dev/null etc/systemd/system/$u
+done
+tar --owner=0 --group=0 --numeric-owner -cf $OUT/overlay.tar .
+echo "$OVERLAY_VERSION" > $OUT/overlay.version
+echo "overlay version $OVERLAY_VERSION, initramfs build epoch $BUILD_EPOCH"
+echo "overlay:"; tar -tvf $OUT/overlay.tar | grep -v '/$'
+
+# Kernel modules for 7.3.8-2 (the rootfs only has 6.1.12's).
+tar --owner=0 --group=0 --numeric-owner --mode='u=rwX,go=rX' --exclude=$KVER/build --exclude=$KVER/source \
+    -C $SRC/kernel/usr/lib/modules -cf $OUT/modules.tar $KVER
+# Out-of-tree RMI4 I2C transport (CONFIG_RMI4_I2C is off in this kernel), built against the same headers: a fresh
+# build in /tmp/lumia-src if there is one, else the kept copy in out/ (WSL restarts wipe /tmp). Without it the
+# touchscreen does not work, so the build stops.
+RMI=/tmp/lumia-src; [ -f $RMI/rmi_i2c.ko ] || RMI=$OUT
+[ -f $RMI/rmi_i2c.ko ] || { echo "rmi_i2c.ko missing (neither /tmp/lumia-src nor out/): touch would not work" >&2; exit 1; }
+tar --owner=0 --group=0 --numeric-owner --mode='u=rw,go=r' -C $RMI \
+    --transform "s|^rmi_i2c.ko|$KVER/updates/rmi_i2c.ko|" -rf $OUT/modules.tar rmi_i2c.ko
+tar -tf $OUT/modules.tar | grep -E 'rmi_(core|i2c)\.ko'
+echo "modules.tar: $(du -h $OUT/modules.tar | cut -f1), $(tar -tf $OUT/modules.tar | grep -c '\.ko') modules"

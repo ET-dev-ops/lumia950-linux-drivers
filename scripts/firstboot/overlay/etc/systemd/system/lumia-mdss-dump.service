@@ -1,0 +1,17 @@
+[Unit]
+Description=Read-only dump of display/GPU registers left by the bootloader (tried once)
+After=mnt-lumiaboot.mount
+RequiresMountsFor=/mnt/lumiaboot
+Before=display-manager.service
+# The stamp is written before the read: if a read hangs the phone, the next boot skips it.
+ConditionPathExists=!/var/lib/lumia/mdss-dump-tried
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/mkdir -p /var/lib/lumia /mnt/lumiaboot/linux/logs
+ExecStartPre=/usr/bin/sh -c 'date > /var/lib/lumia/mdss-dump-tried; sync'
+ExecStart=/usr/local/sbin/lumia-mdss-dump /mnt/lumiaboot/linux/logs/mdss-dump.txt
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

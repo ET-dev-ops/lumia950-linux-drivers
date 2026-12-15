@@ -1,0 +1,38 @@
+#!/usr/bin/bash
+# Writes a diagnostics snapshot to MainOS (FAT32): D:\linux\logs\ when the phone is in mass-storage mode.
+# Also saves the current time so the next boot's initramfs can start the clock from it (no usable RTC).
+mkdir -p /var/lib/lumia && touch /var/lib/lumia/clock
+dir=/mnt/lumiaboot/linux/logs
+mountpoint -q /mnt/lumiaboot || exit 0
+mkdir -p "$dir"
+out="$dir/boot-$(date +%Y%m%d-%H%M%S).txt"
+{
+    echo "### uname";            uname -a
+    echo "### uptime";           uptime
+    echo "### failed units";     systemctl --failed --no-pager
+    echo "### pending jobs";     systemctl list-jobs --no-pager
+    echo "### default target";   systemctl get-default
+    echo "### display";          ls -l /dev/fb* /dev/dri 2>&1; cat /proc/fb
+    echo "### input";            cat /proc/bus/input/devices
+    echo "### i2c / touch";      ls /sys/bus/i2c/devices/ 2>&1; ls -l /sys/bus/i2c/devices/*/driver 2>&1; ls /sys/bus/rmi4/devices/ 2>&1
+    echo "### motion sensor id"; modprobe i2c-dev; /usr/local/sbin/lumia-i2c-id 2>&1
+    echo "### iio devices";      for d in /sys/bus/iio/devices/iio:device*; do echo "$d: $(cat $d/name 2>/dev/null)"; done
+    echo "### usb network";      ip -br addr 2>&1; cat /sys/kernel/config/usb_gadget/lumia/UDC 2>&1; systemctl status lumia-usbnet sshd --no-pager 2>&1 | head -30
+                                 for u in /sys/class/udc/*; do echo "$u state=$(cat $u/state 2>&1) speed=$(cat $u/current_speed 2>&1)"; done
+                                 mount -t debugfs none /sys/kernel/debug 2>/dev/null
+                                 for f in /sys/kernel/debug/usb/f9200000.usb/link_state /sys/kernel/debug/usb/f9200000.usb/mode; do echo "$f: $(cat $f 2>&1)"; done
+                                 dmesg | grep -i -E 'dwc3|udc|gadget|usb' | tail -20
+    echo "### bmi160";           dmesg | grep -i -E 'bmi160|2-0068' ; ls /sys/bus/i2c/devices/2-0068/ 2>&1; cat /sys/bus/i2c/devices/2-0068/driver_override 2>&1
+    echo "### lsmod";            lsmod
+    echo "### df";               df -h
+    echo "### lumia logs";       tail -n 60 /var/log/lumia-initramfs.log; cat /var/log/lumia-firstboot.log /var/log/lumia-growfs.log 2>&1
+    echo "### lumia-firstboot";  systemctl status lumia-firstboot --no-pager 2>&1 | head -20
+    echo "### sddm";             systemctl status sddm --no-pager 2>&1 | head -30
+    echo "### sessions";         loginctl list-sessions --no-pager 2>&1
+    echo "### Xorg.0.log";       tail -n 120 /var/log/Xorg.0.log 2>&1
+    echo "### sddm/Xorg journal"; journalctl -b --no-pager -o short-monotonic -u sddm 2>&1 | tail -n 80
+    echo "### dmesg";            dmesg
+    echo "### journal";          journalctl -b --no-pager -o short-monotonic | tail -n 2500
+} > "$out" 2>&1
+ls -1t "$dir"/boot-*.txt | tail -n +7 | xargs -r rm -f
+sync

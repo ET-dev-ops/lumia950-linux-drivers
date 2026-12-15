@@ -1,0 +1,154 @@
+#!/usr/bin/bash
+# LumiaLinux initramfs /init: one-time repair of the Manjaro rootfs, then hand over to systemd.
+# Writes only inside the Linux root (Data, ext4) and logs to MainOS (FAT32).
+export PATH=/usr/bin
+ROOT_PARTUUID=101402a4-d635-456a-89f1-43adaa94fef7
+BOOT_PARTUUID=a76b8ce2-0187-4c13-8fca-8651c9b0620a
+KVER=7.3.8-2-aarch64-ARCH
+STAMP=var/lib/lumia/fixup-v1
+BUILD_EPOCH=@BUILD_EPOCH@
+LOG=/run/lumia-initramfs.log
+BOOT_OK=0
+ROOT_OK=0
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mount -t tmpfs -o mode=0755 tmpfs /run
+exec </dev/console >/dev/console 2>&1
+
+log() {
+    local m="lumia-init: $*"
+    echo "$m"
+    echo "$m" >> "$LOG"
+    echo "$m" > /dev/kmsg 2>/dev/null
+}
+
+run() {
+    log "+ $*"
+    "$@" >> "$LOG" 2>&1
+    local rc=$?
+    [ $rc -ne 0 ] && log "  -> exit $rc"
+    return $rc
+}
+
+find_dev() {
+    local i d
+    for ((i = 0; i < 60; i++)); do
+        d=$(findfs "PARTUUID=$1" 2>/dev/null) && [ -b "$d" ] && { echo "$d"; return 0; }
+        sleep 0.5
+    done
+    return 1
+}
+
+save_log() {
+    if [ $BOOT_OK = 1 ]; then
+        mkdir -p /lboot/linux/logs
+        { echo "===== boot at uptime $(cat /proc/uptime)"; cat "$LOG"; } >> /lboot/linux/logs/initramfs.log
+        sync
+    fi
+    if [ $ROOT_OK = 1 ]; then
+        mkdir -p /newroot/var/log
+        cat "$LOG" >> /newroot/var/log/lumia-initramfs.log
+    fi
+}
+
+give_up() {
+    log "FATAL: $*"
+    log "Linux cannot continue. Hold power to switch off, then pick 'Developer Menu' in the boot menu."
+    save_log
+    while true; do sleep 3600; done
+}
+
+log "LumiaLinux first-boot initramfs, kernel $(cat /proc/sys/kernel/osrelease)"
+
+ROOTDEV=$(find_dev $ROOT_PARTUUID) || give_up "root partition PARTUUID=$ROOT_PARTUUID not found (eMMC not detected?)"
+mkdir -p /newroot
+run mount -t ext4 -o rw,noatime "$ROOTDEV" /newroot || give_up "cannot mount $ROOTDEV as ext4"
+ROOT_OK=1
+log "root: $ROOTDEV mounted"
+
+if BOOTDEV=$(find_dev $BOOT_PARTUUID); then
+    mkdir -p /lboot
+    # FAT check and repair before anything writes here (2026-12-14). A reset during writes (GPU test 3) left this
+    # partition with file data but no directory entries; Linux then failed every new file in D:\linux\logs (three
+    # boots of logs lost) until Windows repaired it. fsck.fat -a fixes FAT and directory consistency only (what
+    # chkdsk /f does), never formats; lost data is saved as FSCKnnnn.REC files in D:\. Exit 1 = something fixed.
+    run fsck.fat -a -w "$BOOTDEV"
+    run mount -t vfat -o rw,codepage=437,iocharset=ascii "$BOOTDEV" /lboot && BOOT_OK=1
+    # One-shot display test: GRUB picks the test entry while this flag exists. Remove it before any
+    # driver from the test device tree loads, so the next boot is the normal desktop even if this hangs.
+    case " $(cat /proc/cmdline) " in
+        *" lumia.kmstest "*) [ $BOOT_OK = 1 ] && rm -f /lboot/linux/kmstest.flag && sync && log "kmstest flag removed" ;;
+    esac
+else
+    log "MainOS (boot files) partition not found; repair payload unavailable"
+fi
+
+# No RTC is usable here (efi=noruntime), so the clock starts at 1970. Move it to the newest of: this
+# initramfs' build time, and the time saved by the running system (lumia-bootlog touches the file).
+now=$(date +%s)
+want=$BUILD_EPOCH
+if [ -e /newroot/var/lib/lumia/clock ]; then
+    saved=$(date -r /newroot/var/lib/lumia/clock +%s 2>/dev/null) && [ "${saved:-0}" -gt "$want" ] && want=$saved
+fi
+[ "$now" -lt "$want" ] && run date -s "@$want"
+
+# Safety, every boot, before systemd starts. The image's resize.service runs sfdisk on the whole eMMC
+# (it rewrote the phone's GPT on the first boot), and its Calamares installer can repartition it.
+mkdir -p /newroot/etc/systemd/system
+for u in resize.service cleanupoem.service; do
+    ln -sfn /dev/null /newroot/etc/systemd/system/$u
+done
+rm -f /newroot/etc/systemd/system/default.target.wants/resize.service \
+      /newroot/etc/systemd/system/multi-user.target.wants/cleanupoem.service \
+      /newroot/etc/skel/.config/autostart/calamares.desktop \
+      /newroot/home/*/.config/autostart/calamares.desktop
+[ -f /newroot/usr/bin/calamares ] && chmod a-x /newroot/usr/bin/calamares
+log "safety: resize.service + cleanupoem.service masked, installer autostart removed"
+
+# Overlay (config, units, scripts): applied whenever MainOS carries a different version.
+want_ov=$(cat /lboot/linux/payload/overlay.version 2>/dev/null)
+have_ov=$(cat /newroot/var/lib/lumia/overlay.version 2>/dev/null)
+if [ $BOOT_OK = 1 ] && [ -n "$want_ov" ] && [ "$want_ov" != "$have_ov" ] && [ -f /lboot/linux/payload/overlay.tar ]; then
+    [ -e /newroot/etc/fstab.manjaro-image ] || run cp -a /newroot/etc/fstab /newroot/etc/fstab.manjaro-image
+    if run tar -xpf /lboot/linux/payload/overlay.tar -C /newroot --no-overwrite-dir --warning=no-timestamp; then
+        mkdir -p /newroot/var/lib/lumia
+        echo "$want_ov" > /newroot/var/lib/lumia/overlay.version
+        log "overlay $want_ov applied (was: ${have_ov:-none})"
+    else
+        log "overlay $want_ov failed; will retry next boot"
+    fi
+else
+    log "overlay up to date (${have_ov:-none})"
+fi
+
+# Kernel modules for this kernel: once.
+if [ -e /newroot/$STAMP ]; then
+    log "modules already installed ($(cat /newroot/$STAMP))"
+elif [ $BOOT_OK = 1 ] && [ -f /lboot/linux/payload/modules.tar ]; then
+    ok=1
+    run mkdir -p /newroot/usr/lib/modules
+    run rm -rf /newroot/usr/lib/modules/$KVER
+    run tar -xpf /lboot/linux/payload/modules.tar -C /newroot/usr/lib/modules --warning=no-timestamp || ok=0
+    run chroot /newroot /usr/bin/depmod -a $KVER || ok=0
+    if [ $ok = 1 ]; then
+        mkdir -p /newroot/var/lib/lumia
+        echo "applied $(date -u +%Y-%m-%dT%H:%M:%SZ) by initramfs" > /newroot/$STAMP
+        log "modules installed"
+    else
+        log "module install incomplete; will retry next boot"
+    fi
+else
+    log "repair payload missing on MainOS (linux/payload/modules.tar)"
+fi
+
+# Whatever happened above, never let the image's missing /boot partition send systemd to emergency mode.
+run sed -i 's|^PARTUUID=5ef4e3f9|#lumia-disabled# &|' /newroot/etc/fstab
+
+save_log
+[ $BOOT_OK = 1 ] && umount /lboot
+sync
+log "switching to Manjaro (systemd)"
+exec switch_root /newroot /usr/lib/systemd/systemd
+give_up "switch_root failed"

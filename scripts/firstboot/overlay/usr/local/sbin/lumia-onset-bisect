@@ -1,0 +1,83 @@
+#!/usr/bin/python3
+# Test 29: the DSI underflow starts within the ~7 ms in which msm enables the encoder (test 28 timeline). In
+# that window msm rewrites both PP tear-check blocks while the bootloader's frames stream (DPU's values,
+# tear check on, tear check off, then the bootloader's values: patches #11/#18), flushes and writes one
+# CTL_START (patch #15). Replay those writes one group at a time on the bootloader's pipeline, BEFORE msm
+# loads, while lumia-mdss-watch logs each underflow with its time. Each step is marked in the kernel log.
+# Writes only PP0/PP1 tear-check registers, CTL0/CTL1 FLUSH and CTL0 START, with msm's own values.
+import mmap, os, time
+
+fd = os.open('/dev/mem', os.O_RDWR | os.O_SYNC)
+pages = {}
+
+
+def loc(addr):
+    base = addr & ~0xfff
+    if base not in pages:
+        m = mmap.mmap(fd, 0x1000, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=base)
+        pages[base] = memoryview(m).cast('I')
+    return pages[base], (addr - base) // 4
+
+
+def rd(a):
+    p, i = loc(a)
+    return p[i]
+
+
+def wr(a, v):
+    p, i = loc(a)
+    p[i] = v & 0xffffffff
+
+
+PP = {'PP0': 0xfd971000, 'PP1': 0xfd971800}
+CTL0, CTL1 = 0xfd902000, 0xfd902200
+DSI = [('DSI0', 0xfd994000), ('DSI1', 0xfd996000)]
+# The bootloader's tear-check block (patch #18) and DPU's (msm log: vsync_count 124, height 5130,
+# init/start 2560, rd_ptr 2561, thresholds 4/4, wrcount start+thresh+1), in DPU's write order.
+BOOT = lambda pp: [(0x04, 0x8007d), (0x08, 0xa05), (0x0c, 0), (0x10, 0), (0x18, 0x50280),
+                   (0x1c, 0x284 if pp == 'PP1' else 3), (0x20, 1)]
+DPU = [(0x04, 0x8007c), (0x08, 0x140a), (0x10, 0xa00), (0x20, 0xa01), (0x1c, 0xa00), (0x18, 0x40004),
+       (0x0c, 0xa05)]
+kmsg = open('/dev/kmsg', 'w', buffering=1)
+
+
+def mark(msg):
+    t = time.monotonic()
+    print('%.6f %s' % (t, msg), flush=True)
+    kmsg.write('lumia-onset-bisect: %s\n' % msg)
+
+
+def status(label):
+    print('  %s: ' % label + '  '.join('%s STATUS0=%08x FIFO=%08x' % (n, rd(b + 8), rd(b + 0xc)) for n, b in DSI) +
+          '  PP0 cnt=%08x line=%08x  PP1 cnt=%08x line=%08x' % (
+              rd(PP['PP0'] + 0x14), rd(PP['PP0'] + 0x2c), rd(PP['PP1'] + 0x14), rd(PP['PP1'] + 0x2c)), flush=True)
+
+
+for n, b in PP.items():
+    cur = [(o, rd(b + o)) for o, _ in BOOT(n)]
+    print('%s now: %s  TE_EN=%08x AUTOREFRESH=%08x' % (n, ' '.join('+%02x=%x' % c for c in cur), rd(b),
+                                                       rd(b + 0x30)), flush=True)
+    if cur != BOOT(n):
+        print('  %s differs from the bootloader values msm writes back: %s' % (n, BOOT(n)), flush=True)
+status('baseline')
+
+steps = [
+    ('1 PP0/PP1: write the bootloader values again (no change)',
+     lambda: [wr(PP[n] + o, v) for n in PP for o, v in BOOT(n)]),
+    ('2 CTL0/CTL1 flush with nothing changed (0x20048 / 0x20090)',
+     lambda: (wr(CTL0 + 0x18, 0x20048), wr(CTL1 + 0x18, 0x20090))),
+    ('3 PP1: DPU tear-check values, tear check on, off, bootloader values (as msm)',
+     lambda: ([wr(PP['PP1'] + o, v) for o, v in DPU], wr(PP['PP1'], 1), wr(PP['PP1'], 0),
+              [wr(PP['PP1'] + o, v) for o, v in BOOT('PP1')])),
+    ('4 PP0: the same',
+     lambda: ([wr(PP['PP0'] + o, v) for o, v in DPU], wr(PP['PP0'], 1), wr(PP['PP0'], 0),
+              [wr(PP['PP0'] + o, v) for o, v in BOOT('PP0')])),
+    ('5 one CTL0 START while autorefresh runs',
+     lambda: wr(CTL0 + 0x1c, 1)),
+]
+for label, act in steps:
+    mark('step ' + label)
+    act()
+    time.sleep(3.0)
+    status('after step ' + label.split()[0])
+mark('done')

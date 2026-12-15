@@ -1,0 +1,117 @@
+#!/usr/bin/python3
+# Test 27: find which part of the RGB pipes' memory fetch makes both DSI links underflow under msm.
+# Run while msm drives the display (autorefresh on PP0) and nothing else commits (fbcon cursor blink off,
+# console loglevel low). Three phases, each ~8 s, then the DSI error bits are cleared and read again:
+#   1. MDP IOMMU translation off (context bank 0 SCTLR.M = 0); RGB0/RGB1 fetch physical 0x00400000 (the
+#      bootloader framebuffer) with msm's geometry (720x2560 per pipe, stride 5760, no scaler).
+#   2. IOMMU still off; the bootloader's own pipe setup restored (540x1920 per pipe upscaled, stride 4320).
+#   3. IOMMU back on (SCTLR restored, TLB invalidated); bootloader geometry, reading msm's buffer (its IOVA).
+# Writes only these MDSS/SMMU registers: SMMU CB0 SCTLR/TLBIALL/TLBSYNC, RGB0/RGB1 config, CTL0/CTL1 FLUSH,
+# and the DSI write-1-to-clear error status. Memory is only ever read by the pipes.
+import mmap, os, sys, time
+
+SMMU_CB0 = 0xfd9bc000
+RGB = {'RGB0': 0xfd915000, 'RGB1': 0xfd917000}
+CTL_FLUSH = [(0xfd902018, 0x48), (0xfd902218, 0x90)]   # CTL0: RGB0|LM0, CTL1: RGB1|LM1
+DSI = [('DSI0', 0xfd994000), ('DSI1', 0xfd996000)]
+# The bootloader's values for the pipe registers msm changes (from mdss-dump-pre, tests 23-26).
+BOOT = {
+    'RGB0': {0x000: 0x0780021c, 0x004: 0x07800438, 0x008: 0x00000000, 0x024: 0x000010e0, 0x030: 0x000237ff,
+             0x108: 0, 0x118: 0, 0x128: 0, 0x204: 0x00050503},
+    'RGB1': {0x000: 0x0780021c, 0x004: 0x07800438, 0x008: 0x0000021c, 0x024: 0x000010e0, 0x030: 0x000237ff,
+             0x108: 0, 0x118: 0, 0x128: 0, 0x204: 0x00050503},
+}
+PHYS_FB = 0x00400000
+
+fd = os.open('/dev/mem', os.O_RDWR | os.O_SYNC)
+pages = {}
+
+
+def reg(addr):
+    base = addr & ~0xfff
+    if base not in pages:
+        m = mmap.mmap(fd, 0x1000, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=base)
+        pages[base] = memoryview(m).cast('I')
+    return pages[base], (addr - base) // 4
+
+
+def rd(addr):
+    p, i = reg(addr)
+    return p[i]
+
+
+def wr(addr, val):
+    p, i = reg(addr)
+    p[i] = val & 0xffffffff
+
+
+def flush():
+    for a, bits in CTL_FLUSH:
+        wr(a, bits)
+
+
+def dsi_check(label):
+    for name, base in DSI:              # clear latched FIFO / PHY / timeout errors
+        for off in (0x00c, 0x068, 0x0b4, 0x0c0):
+            v = rd(base + off)
+            if v:
+                wr(base + off, v)
+    time.sleep(1.0)
+    for name, base in DSI:
+        fifo = rd(base + 0x00c)
+        print('  %s %s: STATUS0=%08x FIFO=%08x (%s) PHY_ERR=%08x INTR=%08x' % (
+            label, name, rd(base + 0x008), fifo,
+            'UNDERFLOW' if fifo & 0x80 else 'no MDP underflow', rd(base + 0x0b4), rd(base + 0x110)), flush=True)
+    for n, b in RGB.items():
+        a = [rd(b + 0xd0) for _ in range(3)]
+        print('  %s %s fetch counter +d0 x3: %s' % (label, n, ' '.join('%08x' % x for x in a)), flush=True)
+
+
+def show_pipes(label):
+    for n, b in RGB.items():
+        print('  %s %s: SRC_SIZE=%08x IMG=%08x XY=%08x ADDR=%08x STRIDE=%08x FMT=%08x SCALE=%08x' % (
+            label, n, rd(b), rd(b + 4), rd(b + 8), rd(b + 0x14), rd(b + 0x24), rd(b + 0x30), rd(b + 0x204)),
+            flush=True)
+
+
+sctlr0 = rd(SMMU_CB0)
+iova = {n: rd(b + 0x14) for n, b in RGB.items()}
+print('start: SMMU CB0 SCTLR=%08x FSR=%08x; pipe addresses %s' % (
+    sctlr0, rd(SMMU_CB0 + 0x58), ' '.join('%s=%08x' % kv for kv in iova.items())), flush=True)
+show_pipes('msm')
+dsi_check('0 (as msm runs)')
+
+print('--- phase 1: IOMMU off, physical 0x%08x, msm geometry' % PHYS_FB, flush=True)
+wr(SMMU_CB0, sctlr0 & ~1)
+for n, b in RGB.items():
+    wr(b + 0x14, PHYS_FB)
+flush()
+time.sleep(7)
+show_pipes('1')
+dsi_check('1')
+
+print('--- phase 2: IOMMU off, bootloader pipe setup restored', flush=True)
+for n, b in RGB.items():
+    for off, v in BOOT[n].items():
+        wr(b + off, v)
+    wr(b + 0x14, PHYS_FB)
+flush()
+time.sleep(7)
+show_pipes('2')
+dsi_check('2')
+
+print('--- phase 3: IOMMU on again, bootloader geometry, msm buffer (IOVA)', flush=True)
+wr(SMMU_CB0, sctlr0)
+wr(SMMU_CB0 + 0x618, 0)                 # TLBIALL
+wr(SMMU_CB0 + 0x7f0, 0)                 # TLBSYNC
+for _ in range(1000):
+    if not rd(SMMU_CB0 + 0x7f4) & 1:    # TLBSTATUS.SACTIVE
+        break
+for n, b in RGB.items():
+    wr(b + 0x14, iova[n])
+flush()
+time.sleep(7)
+show_pipes('3')
+dsi_check('3')
+print('end: SMMU CB0 SCTLR=%08x FSR=%08x FAR=%08x' % (rd(SMMU_CB0), rd(SMMU_CB0 + 0x58), rd(SMMU_CB0 + 0x60)),
+      flush=True)

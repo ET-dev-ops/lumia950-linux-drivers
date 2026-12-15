@@ -1,0 +1,119 @@
+#!/usr/bin/python3
+# Light display watchdog for desktop boots on msm (replaces lumia-mdss-watch there, which cost half a core).
+# Usage: lumia-display-watchdog OUTFILE [SECONDS]
+# Every 10 s: the MDP and DSI interrupt rates. At ~30 s: one dump of the display status registers (normal
+# state). On the first msm frame-done/kickoff timeout in the kernel log: the time and two status dumps 20 ms
+# apart, then again for up to 3 later timeouts at least 30 s apart. After a modeset later than 60 s (e.g. a
+# rotation: Linux then sets the DSI links up itself) one dump 2 s later, up to 3 times. Read-only.
+import mmap, os, sys, time
+
+out = open(sys.argv[1], 'a', buffering=1)
+dur = float(sys.argv[2]) if len(sys.argv) > 2 else 480.0
+fd = os.open('/dev/mem', os.O_RDONLY | os.O_SYNC)
+pages = {}
+
+
+def loc(addr):
+    base = addr & ~0xfff
+    if base not in pages:
+        m = mmap.mmap(fd, 0x1000, mmap.MAP_SHARED, mmap.PROT_READ, offset=base)
+        pages[base] = memoryview(m).cast('I')
+    return pages[base], (addr - base) // 4
+
+
+def regs(name, base, offs):
+    return [('%s+%03x' % (name, o), base + o) for o in offs]
+
+
+STAT = []
+for n, b in [('PP0', 0xfd971000), ('PP1', 0xfd971800)]:
+    STAT += regs(n, b, range(0, 0x40, 4))
+for n, b in [('CTL0', 0xfd902000), ('CTL1', 0xfd902200)]:
+    STAT += regs(n, b, range(0, 0x28, 4))
+STAT += regs('MDP', 0xfd901000, [0x10, 0x14])
+for n, b in [('DSI0', 0xfd994000), ('DSI1', 0xfd996000)]:
+    STAT += regs(n, b, range(0, 0x130, 4))
+for n, b in [('INTF1', 0xfd96b800), ('INTF2', 0xfd96c000)]:
+    STAT += regs(n, b, range(0, 0xb0, 4))
+for n, b in [('RGB0', 0xfd915000), ('RGB1', 0xfd917000)]:
+    STAT += regs(n, b, range(0xd0, 0xf0, 4))
+STAT_L = [loc(a) for _, a in STAT]
+
+
+def log(msg):
+    out.write('%.3f %s\n' % (time.monotonic(), msg))
+    out.flush()
+    os.fsync(out.fileno())
+
+
+def status_dump(label):
+    for rep in range(2):
+        vals = ['%s=%08x' % (STAT[k][0], p[i]) for k, (p, i) in enumerate(STAT_L)]
+        for j in range(0, len(vals), 8):
+            out.write('STATUS %s.%d %s\n' % (label, rep, ' '.join(vals[j:j + 8])))
+        time.sleep(0.02)
+    out.flush()
+    os.fsync(out.fileno())
+
+
+def irq_counts():
+    c = {}
+    for line in open('/proc/interrupts'):
+        if 'dsi_isr' in line or line.rstrip().endswith(' msm'):
+            f = line.split()
+            n = 0
+            for x in f[1:]:
+                if not x.isdigit():
+                    break
+                n += int(x)
+            c[f[0].rstrip(':')] = n
+    return c
+
+
+k = os.open('/dev/kmsg', os.O_RDONLY | os.O_NONBLOCK)
+os.lseek(k, 0, os.SEEK_END)           # only new kernel messages
+t0 = time.monotonic()
+log('start; msm parameters: %s' % ' '.join(
+    '%s=%s' % (p, open('/sys/module/msm/parameters/' + p).read().strip())
+    for p in ('lumia_autorefresh', 'lumia_min_core_clk') if os.path.exists('/sys/module/msm/parameters/' + p)))
+irq_prev, t_irq = irq_counts(), t0
+normal = False
+dumps = 0
+last_dump = -1e9
+modeset_dumps = 0
+modeset_at = None
+while time.monotonic() - t0 < dur:
+    now = time.monotonic()
+    while True:
+        try:
+            rec = os.read(k, 8192).decode('utf-8', 'replace')
+        except BlockingIOError:
+            break
+        except BrokenPipeError:
+            continue
+        msg = rec.partition(';')[2].splitlines()[0] if ';' in rec else ''
+        if 'lumia: encoder' in msg and now - t0 > 45:
+            log('MODESET: %s' % msg)
+            if 'enable' in msg and modeset_dumps < 3:
+                modeset_at = now + 2
+        if 'frame done timeout' in msg or 'kickoff timeout' in msg:
+            if dumps < 4 and now - last_dump > 30:
+                dumps += 1
+                last_dump = now
+                log('TIMEOUT #%d: %s' % (dumps, msg))
+                status_dump('timeout%d' % dumps)
+    if modeset_at is not None and now >= modeset_at:
+        modeset_dumps += 1
+        status_dump('modeset%d' % modeset_dumps)
+        log('dump 2 s after modeset #%d taken' % modeset_dumps)
+        modeset_at = None
+    if not normal and now - t0 > 30:
+        status_dump('normal')
+        normal = True
+        log('normal-state dump taken')
+    if now - t_irq >= 10:
+        ic = irq_counts()
+        log('irq/s: ' + ' '.join('%s %.0f' % (n, (ic[n] - irq_prev.get(n, 0)) / (now - t_irq)) for n in sorted(ic)))
+        irq_prev, t_irq = ic, now
+    time.sleep(0.25)
+log('stop')

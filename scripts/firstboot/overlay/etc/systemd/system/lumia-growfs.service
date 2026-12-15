@@ -1,0 +1,13 @@
+[Unit]
+Description=Grow the Linux root filesystem to fill the Lumia Data partition (once)
+ConditionPathExists=!/var/lib/lumia/growfs-done
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash -c 'resize2fs "$(findmnt -no SOURCE /)" && touch /var/lib/lumia/growfs-done'
+StandardOutput=append:/var/log/lumia-growfs.log
+StandardError=append:/var/log/lumia-growfs.log
+
+[Install]
+WantedBy=multi-user.target

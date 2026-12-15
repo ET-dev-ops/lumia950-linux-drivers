@@ -47,6 +47,13 @@ every test.
 | `scripts/build-rmi-i2c.sh`, `fetch-rmi-src.sh` | Builds `rmi_i2c.ko` for the touchscreen |
 | `scripts/build-display-dtb.sh`, `build-gpu-dtb.sh`, `patch-dtb-i2c-pio.py` | Applies the overlays to the device tree |
 | `scripts/fetch-*.sh`, `prep-headers.sh` | Fetch the matching kernel headers and source, and the Adreno microcode from linux-firmware |
+| `scripts/build-firstboot.sh`, `firstboot/` | Builds the initramfs and the overlay that `firstboot/init` installs at every boot: module loading (`lumia-display`), Xorg configuration, systemd units, test tools and loggers (`lumia-bootlog`, `lumia-desktop-log`, `lumia-display-watchdog`, `lumia-panel-test`, `lumia-gpu-test`) |
+| `scripts/stage-payload.ps1` | Copies the built kernel, initramfs and overlay to the phone in mass-storage mode, after checking the disk and partition GUIDs |
+| `scripts/deploy-linux-boot*.ps1`, `set-bootmenu.ps1`, `fix-bcd.ps1` | Boot chain setup on the phone's EFI system partition (BootShim, GRUB, BCD entries) |
+| `boot/grub.cfg` | GRUB menu and kernel command lines (the EFI binaries are not included) |
+| `scripts/write-rootfs*.p*`, `verify-rootfs.ps1`, `first-boot-setup.sh`, `mount-image.sh` | Writing the Manjaro root file system to a phone partition and checking it |
+| `scripts/survey-*.sh`, `inspect-*.sh`, `diff-*.ps1`, `*-dump*` | Investigation tools: source surveys (upstream vs vendor), register dumps and their diffs, image inspection |
+| `scripts/gltest/` | OpenGL ES and X test programs run on the phone |
 
 ## Building and loading
 
@@ -65,6 +72,13 @@ At boot the modules load in this order:
 The stock `msm` module is blacklisted.
 
 The Adreno microcode (`a420_pm4.fw`, `a420_pfp.fw`) is not included; `fetch-a4xx-fw.sh` gets it from linux-firmware.
+
+## Warning
+
+The deployment and rootfs scripts write to a phone over USB mass storage. They check disk and partition GUIDs
+that belong to the phone this was developed on, and paths on the development PC. Read them before adapting
+anything: a write to the wrong disk or partition can brick a phone. To build the overlay, put your own SSH
+public key at `scripts/firstboot/overlay/usr/local/share/lumia/authorized_keys`.
 
 ## License
 

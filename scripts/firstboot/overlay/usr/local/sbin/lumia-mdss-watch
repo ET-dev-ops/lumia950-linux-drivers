@@ -1,0 +1,223 @@
+#!/usr/bin/python3
+# Test 28: timeline of the display hardware while msm loads.  lumia-mdss-watch OUTFILE [SECONDS]
+# Every ~3 ms: (1) reads both DSI FIFO_STATUS registers; when an underflow bit is latched (CMD_MDP_FIFO
+# underflow 0x80 or a lane HS FIFO underflow 0x88880000) it logs the time and writes the value back (the
+# error bits are write-1-to-clear), so each new underflow is seen again; (2) compares ~700 MDSS/MMCC/VBIF/SMMU
+# configuration registers with the last poll and logs every change with its time. A register that keeps
+# changing (a counter) is muted after 6 changes. Times are CLOCK_MONOTONIC; a line written to /dev/kmsg at
+# start lets them be matched to the kernel log.
+# Desktop try 5: every second it also counts the polls in which each PP's write-pointer line count moved
+# (pixels being sent) and the MDP/DSI interrupt counts. When PP0's line count stands still for a whole
+# second (the frame stall behind the frame-done timeouts of tries 3/4) it dumps the status registers, then
+# tries to restart the refresh: after 2 s one CTL0 START, after 4 s PP0 autorefresh re-armed + CTL0 START.
+# Those two recovery writes are the only writes besides clearing the underflow bits.
+import mmap, os, signal, sys, time
+
+out = open(sys.argv[1], 'w', buffering=1)
+dur = float(sys.argv[2]) if len(sys.argv) > 2 else 120.0
+fd = os.open('/dev/mem', os.O_RDWR | os.O_SYNC)
+pages = {}
+
+
+def loc(addr):
+    base = addr & ~0xfff
+    if base not in pages:
+        m = mmap.mmap(fd, 0x1000, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=base)
+        pages[base] = memoryview(m).cast('I')
+    return pages[base], (addr - base) // 4
+
+
+def log(msg):
+    out.write('%.6f %s\n' % (time.monotonic(), msg))
+
+
+def regs(name, base, offs):
+    return [('%s+%03x' % (name, o), base + o) for o in offs]
+
+
+W = []
+for n, o in [('mdp', 0x2040), ('pclk0', 0x2000), ('pclk1', 0x2020), ('byte0', 0x2120), ('byte1', 0x2140)]:
+    W += regs('MMCC.' + n, 0xfd8c0000 + o, [0, 4, 8, 0xc, 0x10])
+W += regs('MDP', 0xfd901000, [0x004, 0x010] + list(range(0x080, 0x0c0, 4)) + list(range(0x130, 0x170, 4)) +
+          [0x2ac, 0x2b4, 0x2bc, 0x2c4, 0x2f4, 0x2f8, 0x3a8, 0x3b0, 0x3b8, 0x3f0, 0x3f4, 0x3fc, 0x410, 0x414])
+for n, b in [('CTL0', 0xfd902000), ('CTL1', 0xfd902200)]:
+    W += regs(n, b, range(0, 0x28, 4))
+for n, b in [('LM0', 0xfd945000), ('LM1', 0xfd946000)]:
+    W += regs(n, b, [0, 4, 8, 0xc, 0x10, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x34])
+for n, b in [('PP0', 0xfd971000), ('PP1', 0xfd971800)]:
+    W += regs(n, b, [o for o in range(0, 0x40, 4) if o not in (0x14, 0x28, 0x2c)])
+for n, b in [('INTF1', 0xfd96b800), ('INTF2', 0xfd96c000)]:
+    W += regs(n, b, range(0, 0xa8, 4))
+for n, b in [('RGB0', 0xfd915000), ('RGB1', 0xfd917000)]:
+    W += regs(n, b, [o for o in range(0, 0x240, 4) if not 0xd0 <= o < 0xf0])
+for n, b in [('DSI0', 0xfd994000), ('DSI1', 0xfd996000)]:
+    W += regs(n, b, [o for o in range(0, 0x130, 4) if o not in (0x08, 0x0c, 0xa8)])
+W += regs('DSI0PLL', 0xfd994300, range(0, 0xa0, 4)) + regs('DSI0PHY', 0xfd994670, [0])
+W += regs('SMMU.CB0', 0xfd9bc000, [0x00, 0x58, 0x60])
+
+# The VBIF hung the SoC once when its clock was off. Probe it in a child first; watch it only if that works.
+pid = os.fork()
+if pid == 0:
+    p, i = loc(0xfd9b0000)
+    _ = p[i] + p[i + 0x30]
+    os._exit(0)
+_, st = os.waitpid(pid, 0)
+if os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0:
+    W += regs('VBIF', 0xfd9b0000, range(0, 0x210, 4))
+    vbif = 'watched'
+else:
+    vbif = 'NOT readable (child status %d): not watched' % st
+
+L = [loc(a) for _, a in W]
+prev = [p[i] for p, i in L]
+changes = [0] * len(W)
+DSI = [('DSI0', loc(0xfd99400c)), ('DSI1', loc(0xfd99600c))]
+ACT = [('PP0', loc(0xfd97102c)), ('PP1', loc(0xfd97182c))]     # PP_LINE_COUNT (write pointer)
+act_prev = [p[i] for _, (p, i) in ACT]
+act_sec = [0, 0]
+STAT = []
+for n, b in [('PP0', 0xfd971000), ('PP1', 0xfd971800)]:
+    STAT += regs(n, b, range(0, 0x40, 4))
+for n, b in [('CTL0', 0xfd902000), ('CTL1', 0xfd902200)]:
+    STAT += regs(n, b, range(0, 0x28, 4))
+STAT += regs('MDP', 0xfd901000, [0x10, 0x14])
+for n, b in [('DSI0', 0xfd994000), ('DSI1', 0xfd996000)]:
+    STAT += regs(n, b, range(0, 0x130, 4))
+for n, b in [('INTF1', 0xfd96b800), ('INTF2', 0xfd96c000)]:
+    STAT += regs(n, b, range(0, 0xb0, 4))
+for n, b in [('RGB0', 0xfd915000), ('RGB1', 0xfd917000)]:
+    STAT += regs(n, b, range(0xd0, 0xf0, 4))
+STAT_L = [loc(a) for _, a in STAT]
+
+
+def status_dump(label):
+    for rep in range(2):
+        vals = ['%s=%08x' % (STAT[k][0], p[i]) for k, (p, i) in enumerate(STAT_L)]
+        for j in range(0, len(vals), 8):
+            out.write('STATUS %s.%d %s\n' % (label, rep, ' '.join(vals[j:j + 8])))
+        time.sleep(0.02)
+
+
+def irq_counts():
+    c = {}
+    try:
+        for line in open('/proc/interrupts'):
+            if 'dsi_isr' in line or line.rstrip().endswith(' msm'):
+                f = line.split()
+                n = 0
+                for x in f[1:]:
+                    if not x.isdigit():
+                        break
+                    n += int(x)
+                c[f[0].rstrip(':')] = n
+    except OSError:
+        pass
+    return c
+
+
+irq_prev = irq_counts()
+stalled = False
+stalls = 0
+rec_step = 0
+t_stall = 0.0
+normal_dumped = False
+seen_active = False      # stall detection (and the recovery writes) only after PP0 was seen moving
+UF = 0x88880080
+stop = False
+
+
+def on_term(*_):
+    global stop
+    stop = True
+
+
+signal.signal(signal.SIGTERM, on_term)
+t0 = time.monotonic()
+try:
+    with open('/dev/kmsg', 'w') as k:
+        k.write('lumia-mdss-watch: start, monotonic %.6f\n' % t0)
+except OSError as e:
+    log('kmsg marker failed: %s' % e)
+log('start: %d registers, VBIF %s; DSI FIFO underflow mask %08x' % (len(W), vbif, UF))
+# Initial snapshot in the lumia-*-dump format (non-zero words only), for scripts/diff-dump.ps1.
+byaddr = {a: prev[k] for k, (_, a) in enumerate(W)}
+for line in sorted({a & ~0xf for a in byaddr}):
+    words = [byaddr.get(line + 4 * j, 0) for j in range(4)]
+    if any(words):
+        out.write('0x%08x: %s\n' % (line, ' '.join('%08x' % w for w in words)))
+log('snapshot end')
+
+uf_total = {n: 0 for n, _ in DSI}
+uf_sec = {n: 0 for n, _ in DSI}
+polls = polls_sec = 0
+last_sum = last_sync = time.monotonic()
+while not stop and time.monotonic() - t0 < dur:
+    now = time.monotonic()
+    for n, (p, i) in DSI:
+        f = p[i]
+        if f & UF:
+            p[i] = f                      # write-1-to-clear the latched bits
+            uf_total[n] += 1
+            uf_sec[n] += 1
+            if uf_total[n] <= 40:
+                log('%s UNDERFLOW #%d FIFO=%08x after clear %08x' % (n, uf_total[n], f, p[i]))
+    for k, (p, i) in enumerate(L):
+        v = p[i]
+        if v != prev[k]:
+            changes[k] += 1
+            if changes[k] <= 6:
+                log('%-14s %08x -> %08x%s' % (W[k][0], prev[k], v, '  (muted from now: keeps changing)'
+                                              if changes[k] == 6 else ''))
+            prev[k] = v
+    for k, (_, (p, i)) in enumerate(ACT):
+        v = p[i]
+        if v != act_prev[k]:
+            act_sec[k] += 1
+            act_prev[k] = v
+    polls += 1
+    polls_sec += 1
+    if now - last_sum >= 1.0:
+        log('1 s: %d polls; polls with underflow: %s' % (
+            polls_sec, ' '.join('%s=%d' % (n, uf_sec[n]) for n, _ in DSI)))
+        ic = irq_counts()
+        log('    lines moved: PP0 %d PP1 %d polls; irq +%s' % (act_sec[0], act_sec[1], ' +'.join(
+            '%s:%d' % (k, ic[k] - irq_prev.get(k, 0)) for k in sorted(ic))))
+        irq_prev = ic
+        if not normal_dumped and now - t0 > 30 and act_sec[0] > 0:
+            status_dump('normal')
+            normal_dumped = True
+        if act_sec[0] > 0:
+            seen_active = True
+        if act_sec[0] == 0 and seen_active and not stalled and stalls < 3:
+            stalled, stalls, rec_step, t_stall = True, stalls + 1, 0, now
+            log('STALL #%d: PP0 line count did not move for 1 s' % stalls)
+            status_dump('stall%d' % stalls)
+        elif stalled and act_sec[0] > 0:
+            log('RESUMED after stall #%d (recovery step %d)' % (stalls, rec_step))
+            status_dump('resumed%d' % stalls)
+            stalled = False
+        elif stalled and rec_step == 0 and now - t_stall >= 2:
+            p, i = loc(0xfd90201c)
+            p[i] = 1
+            rec_step = 1
+            log('recovery 1: CTL0 START written')
+        elif stalled and rec_step == 1 and now - t_stall >= 4:
+            p, i = loc(0xfd971030)
+            p[i] = 0x80000001
+            p, i = loc(0xfd90201c)
+            p[i] = 1
+            rec_step = 2
+            log('recovery 2: PP0 autorefresh re-armed (80000001) + CTL0 START')
+        for n, _ in DSI:
+            uf_sec[n] = 0
+        act_sec = [0, 0]
+        polls_sec = 0
+        last_sum = now
+    if now - last_sync >= 0.5:
+        out.flush()
+        os.fsync(out.fileno())
+        last_sync = now
+    time.sleep(0.002)
+log('stop after %d polls; underflow polls in total: %s' % (polls, ' '.join('%s=%d' % kv for kv in uf_total.items())))
+out.flush()
+os.fsync(out.fileno())

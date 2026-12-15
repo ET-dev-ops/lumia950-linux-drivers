@@ -1,0 +1,8 @@
+[Unit]
+Description=Copy boot diagnostics to MainOS so they can be read from Windows in mass-storage mode
+After=mnt-lumiaboot.mount
+Wants=mnt-lumiaboot.mount
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/lumia-bootlog

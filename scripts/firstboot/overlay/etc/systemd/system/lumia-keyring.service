@@ -1,0 +1,13 @@
+[Unit]
+Description=Rebuild the pacman keyring once (replaces the image's pacman-init)
+After=lumia-firstboot.service time-set.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/lumia-keyring
+RemainAfterExit=yes
+Nice=10
+TimeoutStartSec=20min
+
+[Install]
+WantedBy=multi-user.target

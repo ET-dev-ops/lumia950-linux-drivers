@@ -1,0 +1,4 @@
+# Lumia 950: the only display is the UEFI framebuffer (efifb, /dev/fb0), no DRM device. systemd only makes
+# a framebuffer master-of-seat with "nomodeset" on the cmdline; without it seat0 never gets CanGraphical
+# and SDDM waits forever. The GRUB entries pass nomodeset; this rule is the second guard.
+SUBSYSTEM=="graphics", KERNEL=="fb0", TAG+="seat", TAG+="master-of-seat"

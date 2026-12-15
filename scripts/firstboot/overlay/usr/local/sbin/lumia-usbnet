@@ -1,0 +1,38 @@
+#!/usr/bin/bash
+# USB networking to the PC: a CDC-NCM gadget on the phone's USB port (dwc3 is peripheral-only here).
+# Windows 10/11 binds its built-in UsbNcm driver through the MS OS descriptor "WINNCM".
+# The phone is 169.254.42.1/16; Windows gives its side a 169.254.x.x (APIPA) address by itself.
+set -eu
+G=/sys/kernel/config/usb_gadget/lumia
+modprobe libcomposite
+mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+if [ ! -d $G ]; then
+    mkdir -p $G
+    cd $G
+    echo 0x1d6b > idVendor          # Linux Foundation
+    echo 0x0104 > idProduct         # Multifunction Composite Gadget
+    echo 0x0100 > bcdDevice
+    echo 0x0200 > bcdUSB
+    mkdir -p strings/0x409
+    echo "LumiaLinux" > strings/0x409/manufacturer
+    echo "Lumia 950 (Manjaro ARM)" > strings/0x409/product
+    cut -c1-16 /etc/machine-id > strings/0x409/serialnumber
+    mkdir -p configs/c.1/strings/0x409
+    echo "NCM" > configs/c.1/strings/0x409/configuration
+    echo 250 > configs/c.1/MaxPower
+    mkdir -p functions/ncm.usb0
+    echo 02:4c:55:4d:49:01 > functions/ncm.usb0/host_addr
+    echo 02:4c:55:4d:49:02 > functions/ncm.usb0/dev_addr
+    echo 1 > os_desc/use
+    echo 0xcd > os_desc/b_vendor_code
+    echo MSFT100 > os_desc/qw_sign
+    echo WINNCM > functions/ncm.usb0/os_desc/interface.ncm/compatible_id
+    ln -s functions/ncm.usb0 configs/c.1/
+    ln -s configs/c.1 os_desc/
+fi
+cd $G
+[ -n "$(cat UDC)" ] || ls /sys/class/udc | head -1 > UDC
+ifn=$(cat functions/ncm.usb0/ifname)
+ip link set "$ifn" up
+ip addr replace 169.254.42.1/16 dev "$ifn"
+echo "USB network up: $ifn 169.254.42.1/16 (UDC $(cat UDC))"

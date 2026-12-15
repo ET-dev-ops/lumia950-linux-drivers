@@ -1,0 +1,74 @@
+#!/usr/bin/bash
+# Idempotent: every step checks whether it is already done, so it is safe to run on every boot.
+exec >>/var/log/lumia-firstboot.log 2>&1
+echo "===== $(date -Is) lumia-firstboot"
+set -u
+
+# 1. Never let the generic-image installer run on the phone: its partition step can erase the eMMC.
+mapfile -t cala < <(pacman -Qq 2>/dev/null | grep -i '^calamares')
+if [ ${#cala[@]} -gt 0 ]; then
+    echo "removing installer packages: ${cala[*]}"
+    pacman -Rdd --noconfirm "${cala[@]}"
+fi
+rm -f /etc/skel/.config/autostart/calamares.desktop /home/*/.config/autostart/calamares.desktop
+if [ -d /usr/share/calamares ]; then
+    mv /usr/share/calamares /usr/share/calamares.disabled-lumia
+fi
+
+# 2. Do what the OEM setup would have done: create the user, retire the oem account.
+if ! id lumia >/dev/null 2>&1; then
+    useradd -m -G wheel,video,audio,input,storage -s /bin/bash -c "Lumia" lumia
+    echo 'lumia:lumia' | chpasswd
+    install -d -o lumia -g lumia /home/lumia/.config
+    # No GPU: compositing on llvmpipe would only cost CPU.
+    printf '[Compositing]\nEnabled=false\n' > /home/lumia/.config/kwinrc
+    chown lumia:lumia /home/lumia/.config/kwinrc
+    echo "created user lumia"
+fi
+if id oem >/dev/null 2>&1; then
+    userdel -f -r oem && echo "removed oem user"
+fi
+rm -f /etc/systemd/system/multi-user.target.wants/cleanupoem.service
+sed -i '/^oem[[:space:]]/d' /etc/sudoers.d/* 2>/dev/null
+# SSH: key-only (the PC's LumiaLinux key), never passwords: the default lumia/lumia password must not be
+# usable over any network. sshd_config is first-match-wins and has no Include, so the block goes on top.
+if ! grep -q '^# lumia-begin' /etc/ssh/sshd_config; then
+    tmp=$(mktemp)
+    printf '%s\n' '# lumia-begin (LumiaLinux first-boot: key-only logins)' 'PasswordAuthentication no' \
+        'KbdInteractiveAuthentication no' 'PermitRootLogin no' 'AuthenticationMethods publickey' '# lumia-end' > "$tmp"
+    cat /etc/ssh/sshd_config >> "$tmp" && cat "$tmp" > /etc/ssh/sshd_config && rm -f "$tmp"
+    echo "sshd: key-only"
+fi
+if id lumia >/dev/null 2>&1 && [ -f /usr/local/share/lumia/authorized_keys ]; then
+    install -d -m 700 -o lumia -g lumia /home/lumia/.ssh
+    install -m 600 -o lumia -g lumia /usr/local/share/lumia/authorized_keys /home/lumia/.ssh/authorized_keys
+fi
+ssh-keygen -A >/dev/null   # host keys, if the image's sshdgenkeys has not made them yet
+if sshd -t; then
+    systemctl enable sshd >/dev/null 2>&1
+    systemctl is-active -q sshd || systemctl start sshd --no-block
+else
+    echo "sshd config test failed; leaving sshd off"
+    systemctl disable --now sshd
+fi
+[ -s /etc/locale.conf ] || echo 'LANG=C.UTF-8' > /etc/locale.conf
+[ -s /etc/hostname ] || echo 'lumia950' > /etc/hostname
+
+# 3. Hide the Wayland session (no DRM device on this kernel); autologin uses Plasma X11.
+if [ -e /usr/share/wayland-sessions/plasmawayland.desktop ]; then
+    mv /usr/share/wayland-sessions/plasmawayland.desktop /usr/share/wayland-sessions/plasmawayland.desktop.lumia-disabled
+fi
+
+# 4. Xorg fbdev driver, if a package was staged on MainOS (linux/payload/).
+if [ ! -e /usr/lib/xorg/modules/drivers/fbdev_drv.so ]; then
+    pkg=/mnt/lumiaboot/linux/payload/xf86-video-fbdev-0.5.0-3-aarch64.pkg.tar.xz
+    if [ -f "$pkg" ]; then
+        echo "installing $pkg"
+        pacman -U --noconfirm --needed "$pkg"
+    else
+        echo "no xf86-video-fbdev package staged: graphical login stays off, text console only"
+    fi
+fi
+
+echo "done"
+exit 0
