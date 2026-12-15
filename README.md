@@ -1,0 +1,72 @@
+# Lumia 950 Linux drivers
+
+Linux drivers for the Microsoft Lumia 950 (RM-1104 "Talkman": Qualcomm MSM8992, Adreno 418, 1440×2560 AMOLED),
+with the status of each piece of hardware. They target Manjaro ARM with KDE Plasma on the stock Arch Linux ARM
+kernel (`linux-aarch64` 7.3.8-2). They are out-of-tree modules, patches to upstream drivers, and device-tree
+overlays, so the kernel itself is not rebuilt.
+
+Everything here has been tested on one phone. [HARDWARE-STATUS.md](HARDWARE-STATUS.md) has the full history of
+every test.
+
+## Status
+
+| Hardware | Driver | Status |
+|---|---|---|
+| CPU, 4× Cortex-A53 + 2× Cortex-A57 | PSCI (stock kernel) | Works: 6/6 cores online |
+| CPU frequency scaling | | Not working |
+| Display: dual-DSI command-mode AMOLED | `msm` DRM driver with the Lumia patches, `panel-lumia-talkman` | Works: continuous splash from the bootloader, brightness, screen off, panel sleep, DPMS, up to 60 frames/s |
+| Multimedia clocks | `mmcc-msm8994` (upstream, patched) | Works (display bus clocks and power domain kept on) |
+| GPU: Adreno 418 | `msm` (A418 added to the a4xx support), Mesa freedreno | Works without tile memory: the desktop renders on the GPU in sysmem mode, with no depth buffer |
+| GPU tile memory (GMEM in OCMEM) | `ocmem` | In progress |
+| Touchscreen: Synaptics S3708AR | `rmi_i2c` (built for the stock kernel) | Works |
+| Auto-rotation; accelerometer/gyro at I2C 2-0068 | | Not working: no answer from the sensor |
+| Compass, pressure, light/proximity | | Detected |
+| Hall sensor (flip cover) | | Detected |
+| Bluetooth: QCA6174 over UART | | Firmware loads, setup completes |
+| Wi-Fi: QCA6174 over PCIe | | Not working |
+| USB | | Not working yet |
+| NFC (PN544), FM radio (Si470x) | | Detected |
+| Audio: WCD9330 codec, TAS2552 amplifier | | Not working |
+| Battery level and charging | | Not working |
+| Suspend | | Disabled on purpose |
+| Modem, GPS, cameras, vibration, LED | | Not working |
+
+## Contents
+
+| Path | What it is |
+|---|---|
+| `display/panel-lumia-talkman/` | Panel driver: backlight over DCS 0x51, display on/off, sleep in/out. It keeps the bootloader's panel state |
+| `display/talkman-display.dtso` | Device-tree overlay for the display: MDSS/MDP5, dual DSI with 20 nm PHYs, the panel |
+| `display/talkman-gpu.dtso` | Device-tree overlay for the Adreno 418 |
+| `display/dpu_1_10_msm8992.h` | DPU hardware catalog for MSM8992 |
+| `scripts/patch-msm.py` | Numbered patches to the upstream `msm` driver. Each comment names the test that led to it |
+| `scripts/build-msm.sh` | Builds `msm.ko` from the upstream 7.3.8 source with those patches |
+| `scripts/build-panel.sh` | Builds `panel-lumia-talkman.ko` |
+| `scripts/build-mmcc.sh`, `patch-mmcc.py` | Builds `mmcc-msm8994.ko` |
+| `scripts/build-ubwc.sh` | Builds `ubwc_config.ko` with MSM8992/MSM8994 entries |
+| `scripts/build-rmi-i2c.sh`, `fetch-rmi-src.sh` | Builds `rmi_i2c.ko` for the touchscreen |
+| `scripts/build-display-dtb.sh`, `build-gpu-dtb.sh`, `patch-dtb-i2c-pio.py` | Applies the overlays to the device tree |
+| `scripts/fetch-*.sh`, `prep-headers.sh` | Fetch the matching kernel headers and source, and the Adreno microcode from linux-firmware |
+
+## Building and loading
+
+The build scripts run in WSL Ubuntu and expect this repository at `C:\Users\USER\Desktop\LumiaLinux`
+(`/mnt/c/Users/USER/Desktop/LumiaLinux`). They need the `linux-aarch64-headers` 7.3.8-2 package and the linux-7.3.8
+source (`fetch-headers.sh`, `fetch-kernel-src.sh`) and an aarch64 cross compiler. Each build checks the module's
+vermagic and that every undefined symbol resolves against the stock kernel.
+
+At boot the modules load in this order:
+1. `mmcc-msm8994`
+2. `panel-lumia-talkman`
+3. `ubwc_config`
+4. the stock `gpu-sched`, `drm_gpuvm`, `ocmem`, `drm_exec`, `mdt_loader` and `drm_client_lib`
+5. the patched `msm` with `lumia_min_core_clk=400000000`
+
+The stock `msm` module is blacklisted.
+
+The Adreno microcode (`a420_pm4.fw`, `a420_pfp.fw`) is not included; `fetch-a4xx-fw.sh` gets it from linux-firmware.
+
+## License
+
+The panel driver, device-tree overlays and DPU catalog are GPL-2.0-only, as their SPDX headers say. The `msm`
+patches change GPL-2.0 kernel code.

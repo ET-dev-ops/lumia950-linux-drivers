@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Lumia 950 (Talkman, MSM8992): Adreno 418 GPU, applied on top of talkman-display.dtb.
+ *
+ * From the vendor MSM8992 device tree (LineageOS bullhead msm8992-gpu.dtsi / msm8992-iommu.dtsi):
+ *  - kgsl-3d0 at 0xfdb00000 (0x40000), SPI 33, chip id 0x04010800 (= "qcom,adreno-418.0");
+ *  - clocks: oxili_gfx3d (core), oxilicx_ahb (iface), oxili_rbbmtimer; supplies: the oxili GX GDSC (vdd)
+ *    under the oxili CX GDSC (vddcx);
+ *  - power levels 600/490/450/367/300/180/27 MHz, initial level 300 MHz;
+ *  - GPU IOMMU 0xfdb10000 (secure id 18, context banks at 0xfdb18000+): not used, see below.
+ *
+ * The core clock source is the RPM's GFX3D clock (msm8994 rpmcc), so every rate change is an RPM request:
+ * one operating point only (300 MHz, the vendor's initial level) until RPM requests are known to be reliable.
+ * The GX GDSC needs VDD_GFX (pmi8994 s2). Linux drives it directly over SPMI, but the RPM manages it too: it
+ * reads 945 mV although Linux set the fixed 980 mV. GPU test 2: Linux switched it off at each GPU power-down,
+ * and after the second time the RPM never answered again. Every normal boot also switches it off (regulator
+ * late cleanup, "s2: disabling" at 32.7 s), and the RPM timeouts of display try 7 came after that. So since
+ * GPU test 3 Linux keeps it on (regulator-always-on): enabled at boot, never switched off by Linux.
+ *
+ * "lumia,gpu-phys" (msm.ko patch #31): like the display, the GPU runs without IOMMU, on physical addresses
+ * (no "iommus" here); msm runs a self-test before the GPU may be used. No "sram" (OCMEM GMEM) yet: the first
+ * test only starts the command processor.
+ */
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/qcom,mmcc-msm8994.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+&mmcc {
+	VDD_GFX-supply = <&vdd_gfx>;
+};
+
+&vdd_gfx {
+	regulator-always-on;
+};
+
+&{/soc@0} {
+	gpu: gpu@fdb00000 {
+		compatible = "qcom,adreno-418.0", "qcom,adreno";
+		reg = <0xfdb00000 0x40000>;
+		reg-names = "kgsl_3d0_reg_memory";
+		interrupts = <GIC_SPI 33 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "kgsl_3d0_irq";
+		clocks = <&mmcc OXILI_GFX3D_CLK>,
+			 <&mmcc OXILICX_AHB_CLK>,
+			 <&mmcc OXILI_RBBMTIMER_CLK>;
+		clock-names = "core", "iface", "rbbmtimer";
+		power-domains = <&mmcc OXILI_GX_GDSC>;
+		operating-points-v2 = <&gpu_opp_table>;
+		lumia,gpu-phys;
+
+		gpu_opp_table: opp-table {
+			compatible = "operating-points-v2";
+
+			opp-300000000 {
+				opp-hz = /bits/ 64 <300000000>;
+			};
+		};
+	};
+};
