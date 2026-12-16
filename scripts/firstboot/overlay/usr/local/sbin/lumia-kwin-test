@@ -1,0 +1,64 @@
+#!/bin/bash
+# KWin compositing log, one boot (armed by D:\linux\kwintest.flag; lumia-display starts this as a transient unit.
+# Compositing itself is on for every GPU desktop boot since 2026-12-16 unless D:\linux\nokwin.flag exists, and off
+# for a software desktop). Waits for kwin_x11, then logs whether it composites, on which OpenGL renderer, and every 30 s for 6 minutes
+# whether it still does (KWin suspends compositing or falls back if OpenGL fails), the kwin_x11 PID (a restart
+# means a crash) and its CPU time, and the GPU interrupt count. KWin's own messages are in the desktop log
+# (journal). The person using the phone reports how it felt: window moves, animations, any freeze.
+# Usage: lumia-kwin-test DIR
+set -u
+DIR=$1
+OUT=$DIR/kwintest-$(date +%Y%m%d-%H%M%S).txt
+exec > >(tee -a "$OUT") 2>&1
+up() { cut -d' ' -f1 /proc/uptime; }
+echo "lumia-kwin-test $(date +%T), uptime $(up) s"
+sync "$OUT"
+
+p=
+for i in $(seq 1 90); do
+    p=$(pgrep -x kwin_x11 | head -n 1)
+    [ -n "$p" ] && break
+    sleep 2
+done
+[ -n "$p" ] || { echo "$(up) s: no kwin_x11 after 180 s"; exit 1; }
+u=$(stat -c %U /proc/$p)
+uid=$(stat -c %u /proc/$p)
+h=$(getent passwd "$u" | cut -d: -f6)
+echo "$(up) s: kwin_x11 PID $p (user $u)"
+# KWin marks OpenGL unsafe while it sets OpenGL up and clears the mark about 15 s after its first frames
+sleep 25
+
+q() { runuser -u "$u" -- env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus qdbus "$@" 2>&1; }
+comp() { q org.kde.KWin /Compositor org.kde.kwin.Compositing.$1 | tr '\n' ' '; }
+gpu_irq() { grep gpu-irq /proc/interrupts | tr -s ' ' | cut -d' ' -f3-8; }
+kwin_cpu() {    # user+system CPU seconds of kwin_x11
+    awk -v t=$(getconf CLK_TCK) '{ printf "%.1f", ($14 + $15) / t }' /proc/$1/stat 2>/dev/null
+}
+
+echo "$(up) s: kwinrc [Compositing]:"
+sed -n '/^\[Compositing\]/,/^\[/p' "$h/.config/kwinrc" | grep -v '^\[Compositing\]' | grep -v '^\[' | sed 's/^/  /'
+echo "  active: $(comp active)"
+echo "  compositingType: $(comp compositingType)"
+echo "  compositingPossible: $(comp compositingPossible)"
+echo "  compositingNotPossibleReason: $(comp compositingNotPossibleReason)"
+echo "  openGLIsBroken: $(comp openGLIsBroken)"
+echo "  platformRequiresCompositing: $(comp platformRequiresCompositing)"
+echo "KWin support information (compositing and OpenGL):"
+q org.kde.KWin /KWin org.kde.KWin.supportInformation |
+    grep -i -E 'composit|opengl|glsl|gl_|driver|renderer|vendor|version|direct render|platform|backend|animation|vsync|latency|xrender|qpainter' |
+    grep -v -i -E 'plugin|effect' | head -n 50 | sed 's/^/  /'
+echo "glxinfo -B (as $u):"
+runuser -u "$u" -- env DISPLAY=:0 XAUTHORITY="$h/.Xauthority" glxinfo -B 2>&1 | head -n 25 | sed 's/^/  /'
+sync "$OUT"
+
+for i in $(seq 1 12); do
+    sleep 30
+    n=$(pgrep -x kwin_x11 | head -n 1)
+    note=
+    [ "$n" = "$p" ] || note=" (kwin_x11 PID changed from $p: restarted or gone)"
+    echo "$(up) s: active $(comp active)| kwin_x11 ${n:-none}$note, CPU $(kwin_cpu ${n:-0}) s | GPU interrupts $(gpu_irq) | GPU hang lines $(dmesg | grep -v -E 'lumia-gpu-test|raid6' | grep -c -i -E 'hangcheck|recover')"
+    [ -n "$n" ] && p=$n
+    sync "$OUT"
+done
+echo "$(up) s: kwinrc after the test: $(sed -n '/^\[Compositing\]/,/^\[/p' "$h/.config/kwinrc" | grep -E '^(Enabled|Backend|OpenGLIsUnsafe)=' | tr '\n' ' ')"
+echo "lumia-kwin-test done"

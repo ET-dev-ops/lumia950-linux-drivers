@@ -27,8 +27,8 @@
 # GPU test 6 PASSED: pool and restore 0 at every power-up, the CP ran the ring and a GPU memory write landed.
 # Since test 7 only the full power-up runs (step 0), then Mesa (freedreno; msm reports the A418 as an A420)
 # renders offscreen on the render node with lumia-gl-test: info, clear, draw, each its own process, each only
-# after the previous passed. System-memory rendering only (FD_MESA_DEBUG=sysmem): the A418's tile memory
-# (GMEM) is OCMEM, which nothing sets up yet.
+# after the previous passed. These run in system memory (FD_MESA_DEBUG=sysmem); the GMEM checks below run in the
+# A418's tile memory (OCMEM) when msm has it.
 # GPU test 7 PASSED (Mesa clear and shader draw exact, GPU interrupt working).
 # Second argument "desktop" (every GPU desktop boot since test 9, and GPU desktop tests; from lumia-display): the GPU is in the display's DRM device, the
 # RPM probes are skipped (they would hold the desktop back to 46 s), the device nodes stay, and the exit code
@@ -141,7 +141,7 @@ if [ "$gl" = "draw rc=0" ]; then
     gldepth="rc=$rc ($(grep -E '^  depth test: ' "$LOG" | tail -n 1 | sed 's/^  depth test: //'))"
     mark "GL depth: $gldepth"
 fi
-# GMEM (msm #38, boots with gmem.flag): Mesa renders in the A418's tile memory, the OCMEM graphics partition. Only
+# GMEM (msm #38: every GPU desktop boot since 2026-12-16 unless nogmem.flag, and gmem.flag boots): Mesa renders in the A418's tile memory, the OCMEM graphics partition. Only
 # if msm allocated and locked it (lumia_gmem_ok = 1). FD_MESA_DEBUG=nobypass makes every batch use GMEM, even the
 # small ones Mesa would otherwise draw straight to memory. Each mode is its own process, the log synced first;
 # depth is the proof: in system memory the A4xx driver has no depth buffer.
@@ -165,7 +165,7 @@ if [ "$gl" = "draw rc=0" ] && [ "$(cat $GOK 2>/dev/null)" = 1 ]; then
         fi
         { [ $rc = 0 ] || [ $m = depth ] || [ $m = tex ]; } || break
     done
-    # All four in GMEM, depth included: a GMEM desktop boot (gmemdesk.flag) may let Mesa use GMEM (lumia-display)
+    # All four in GMEM, depth included: the GMEM desktop (the default) may let Mesa use GMEM (lumia-display)
     if [ "$glgmem" = "clear=0 draw=0 depth=0 tex=0 " ] && [ "${gmemdepth:-}" = passed ]; then
         echo ok > /run/lumia-gmem-ok
         mark "GL GMEM: all checks passed, depth included (/run/lumia-gmem-ok)"

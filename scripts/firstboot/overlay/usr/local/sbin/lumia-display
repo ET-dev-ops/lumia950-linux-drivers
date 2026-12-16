@@ -7,7 +7,8 @@
 # GPU desktop (the default since GPU desktop test 9: kernel argument lumia.gpudesk, talkman-gpu.dtb, cma=768M;
 # or a GPU test with "desktop" in D:\linux\gputest.flag): msm keeps the GPU in the display's DRM device,
 # lumia-gpu-test checks the GPU and Mesa first, and only if that passes does X get glamor (the desktop on the
-# GPU), with FD_MESA_DEBUG=sysmem and QSG_NO_DEPTH_BUFFER=1 for SDDM, X and the session. Otherwise the desktop
+# GPU). The GPU gets its tile memory (GMEM, in OCMEM) by default; if every GMEM check passes Mesa uses it, otherwise
+# SDDM, X and the session get FD_MESA_DEBUG=sysmem and QSG_NO_DEPTH_BUFFER=1. If the GPU check fails the desktop
 # is drawn in software and the GPU's render node is removed, so no program renders on a GPU that failed its check.
 # Logs to D:\linux\logs\display-*.txt.
 set -u
@@ -23,10 +24,12 @@ use_fbdev() { rm -f $D/20-lumia-kms.conf; cp -f $T/20-lumia-fbdev.conf $D/20-lum
 # The display's DRM device is the card with the DSI connector (card1 when the GPU test makes the GPU its own card0).
 kms_card()  { for c in /sys/class/drm/card[0-9]*-DSI-*; do [ -e "$c" ] && { c=$(basename $c); echo /dev/dri/${c%%-*}; return; }; done; echo /dev/dri/card0; }
 use_kms()   { rm -f $D/20-lumia-fbdev.conf; k=$(kms_card); sed "s|/dev/dri/card0|$k|" $T/20-lumia-kms.conf > $D/20-lumia-kms.conf; echo "X: modesetting on $k"; }
-# GPU desktop (only after this boot's GPU and Mesa checks passed): glamor, and Mesa kept off the A418's tile
-# memory (OCMEM, not set up yet) in every process: X through SDDM's ServerPath wrapper, SDDM and the greeter
-# through the service manager's environment, the session through /etc/profile.d (Xsession sources it).
+# GPU desktop (only after this boot's GPU and Mesa checks passed): glamor, and Mesa's GMEM setting for every
+# process: X through SDDM's ServerPath wrapper, SDDM and the greeter through the service manager's environment,
+# the session through /etc/profile.d (Xsession sources it).
+GPUDESKTOP=0
 use_gpu_desktop() {
+    GPUDESKTOP=1
     k=$(kms_card)
     sed "s|/dev/dri/card0|$k|" $T/20-lumia-kms-gpu.conf > $D/20-lumia-kms.conf
     mkdir -p /etc/sddm.conf.d /etc/profile.d
@@ -38,12 +41,12 @@ use_gpu_desktop() {
     # without depth the hindmost opaque item ends up on top: Plasma's wallpaper (an opaque image over an opaque black
     # Rectangle) was black on every GPU desktop boot (wallpaper test 2026-12-15: the image alone drew, the image over
     # a black Rectangle stayed black). Without a depth buffer Qt draws everything back to front, which is correct.
-    # Programs that use a depth buffer themselves still draw wrongly until OCMEM is set up.
-    # GMEM desktop test (gmemdesk.flag) with every GMEM check passed: none of that. Mesa picks GMEM or direct
-    # rendering per batch, and depth works. /run/lumia-gmem-desktop tells lumia-xorg-gpu and lumia-panel-test.
+    # Programs that use a depth buffer themselves still draw wrongly in system memory.
+    # GMEM desktop (the default) with every GMEM check passed: none of that. Mesa picks GMEM or direct rendering
+    # per batch, and depth works. /run/lumia-gmem-desktop tells lumia-xorg-gpu and lumia-panel-test.
     if [ $GMEMDESK = 1 ] && [ -e /run/lumia-gmem-ok ]; then
         echo ok > /run/lumia-gmem-desktop
-        printf '# Written by lumia-display for one GMEM desktop boot; removed at the next boot.\nunset FD_MESA_DEBUG QSG_NO_DEPTH_BUFFER\n' \
+        printf '# Written by lumia-display for this GMEM desktop boot; removed at the next boot.\nunset FD_MESA_DEBUG QSG_NO_DEPTH_BUFFER\n' \
             > /etc/profile.d/lumia-gpu.sh
         systemctl unset-environment FD_MESA_DEBUG QSG_NO_DEPTH_BUFFER
         echo "X: modesetting with glamor on $k (GPU desktop, GMEM): no FD_MESA_DEBUG, no QSG_NO_DEPTH_BUFFER for SDDM, X and the session"
@@ -89,8 +92,35 @@ for d in sorted(glob.glob('/sys/class/input/event*')):
 PY
 }
 
+# KWin compositing, set at every boot before the session starts: on (OpenGL) for a GPU desktop, the default since
+# the compositing test of 2026-12-16; off for a software desktop, where OpenGL compositing would run on the CPU at
+# 2560x1440. D:\linux\nokwin.flag (kept until deleted): off on the GPU desktop too.
+kwin_compositing() {    # true|false
+    for h in /home/*; do
+        [ -d "$h/.config" ] || continue
+        u=$(stat -c %U "$h")
+        kr() { runuser -u "$u" -- env HOME="$h" kreadconfig5 --file "$h/.config/kwinrc" --group Compositing --key "$@"; }
+        kw() { runuser -u "$u" -- env HOME="$h" kwriteconfig5 --file "$h/.config/kwinrc" --group Compositing --key "$@"; }
+        was=$(kr Enabled --default true)
+        [ "$was" = $1 ] || kw Enabled $1
+        if [ $1 = true ]; then
+            [ "$(kr Backend --default OpenGL)" = OpenGL ] || kw Backend OpenGL
+            # KWin sets OpenGLIsUnsafe while it sets OpenGL up and clears it about 15 s later. An OpenGL failure or a
+            # reset in between leaves it set, and KWin would never composite again: cleared, and said here.
+            if [ "$(kr OpenGLIsUnsafe --default false)" = true ]; then
+                kw OpenGLIsUnsafe --delete
+                echo "KWin for $u: OpenGLIsUnsafe was set (an OpenGL failure or a reset while KWin started): cleared"
+            fi
+        fi
+        echo "KWin for $u: compositing $1 (was $was)"
+    done
+}
+# The one-boot compositing test of 2026-12-16 left this marker; every boot sets compositing itself now.
+rm -f /var/lib/lumia/kwin-test-active
+
 if ! grep -qE '(^| )lumia\.msm( |$)' /proc/cmdline; then
     use_fbdev
+    kwin_compositing false
     exit 0
 fi
 
@@ -190,25 +220,30 @@ if [ -f $B/msm-options.txt ]; then
     MSMOPT=$(tr -s ' \r\n\t' ' ' < $B/msm-options.txt | grep -oE '(^| )[a-z0-9_]+=[a-z0-9_]+' | tr -d '\n')
 fi
 GPUTIMEOUT=120
-# GMEM test (one boot): D:\linux\gmem.flag gives msm lumia_gmem=1, so the GPU gets its tile memory in OCMEM
-# (msm #38), and lumia-gpu-test checks Mesa rendering in GMEM. The desktop of that boot stays on system-memory
-# rendering (FD_MESA_DEBUG=sysmem) whatever the result.
+# GMEM, the A418's tile memory in OCMEM (msm #38, lumia_gmem=1): on by default for the GPU desktop since 2026-12-16
+# (GMEM test 3 and the GMEM desktop test of 2026-12-15 passed). lumia-gpu-test checks Mesa rendering in GMEM first
+# (about 4 s more); only if every check passes (depth included: /run/lumia-gmem-ok) do SDDM, X and the session run
+# without FD_MESA_DEBUG=sysmem and QSG_NO_DEPTH_BUFFER, so Mesa uses GMEM where it chooses to and Qt Quick gets a
+# real depth buffer. Otherwise the desktop stays on system-memory rendering. msm runs without GMEM if OCMEM fails.
+#   D:\linux\nogmem.flag (kept until deleted): no GMEM; system-memory rendering, as before 2026-12-16.
+#   D:\linux\gmem.flag (one boot): GMEM and its checks, but the desktop on system memory (also on a GPU test boot).
+GMEMDESK=0
+GMEMTEST=0
+# The one-boot GMEM desktop test is the default now: an old flag is only removed.
+[ -f $B/gmemdesk.flag ] && rm -f $B/gmemdesk.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
 if [ -f $B/gmem.flag ]; then
     rm -f $B/gmem.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    GMEMTEST=1
+    echo "GMEM test armed: msm lumia_gmem=1, the desktop stays on system memory"
+elif [ -f $B/nogmem.flag ]; then
+    echo "GMEM off (D:\\linux\\nogmem.flag): system-memory rendering"
+elif [ $GPUDESK = 1 ]; then
+    GMEMDESK=1
+    echo "GMEM desktop (default): msm lumia_gmem=1; the desktop uses GMEM if every GMEM check passes"
+fi
+if [ $GMEMDESK = 1 ] || [ $GMEMTEST = 1 ]; then
     MSMOPT="$MSMOPT lumia_gmem=1"
     GPUTIMEOUT=240	# the GMEM render checks come on top of the usual ones
-    echo "GMEM test armed: msm lumia_gmem=1"
-fi
-# GMEM desktop test (one boot): D:\linux\gmemdesk.flag does the same, and if every GMEM check passed (depth
-# included: /run/lumia-gmem-ok) SDDM, X and the session run without FD_MESA_DEBUG=sysmem and QSG_NO_DEPTH_BUFFER,
-# so Mesa uses GMEM where it chooses to and Qt Quick gets a real depth buffer.
-GMEMDESK=0
-if [ -f $B/gmemdesk.flag ]; then
-    rm -f $B/gmemdesk.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
-    case "$MSMOPT" in *lumia_gmem=1*) ;; *) MSMOPT="$MSMOPT lumia_gmem=1" ;; esac
-    GPUTIMEOUT=240
-    GMEMDESK=1
-    echo "GMEM desktop test armed: msm lumia_gmem=1; the desktop uses GMEM if every GMEM check passes"
 fi
 # GPU test: the GPU becomes its own DRM device, so a GPU failure cannot take the display down. The GPU desktop
 # test keeps one device (display and GPU), as X with glamor and Mesa 22 need.
@@ -230,8 +265,8 @@ done
 hall_state
 echo "UPower: $(grep ^IgnoreLid= $U 2>&1)"
 # Before the GPU desktop everything was drawn by the CPU, so KWin compositing and animations cost most of the
-# desktop's speed. Switched off once per user (a stamp keeps a later re-enable from being undone). KWin
-# compositing on the GPU is a later step: it stays off on the GPU desktop for now.
+# desktop's speed. Switched off once per user (a stamp keeps a later re-enable from being undone). Compositing
+# itself is now set at every boot by the kind of desktop (kwin_compositing, after the GPU check).
 if [ $ok = 1 ] && [ ! -e /var/lib/lumia/kde-nogpu-tuned ]; then
     for h in /home/*; do
         [ -d "$h/.config" ] || continue
@@ -273,6 +308,20 @@ if { [ $GPUTEST = 1 ] || [ $GPUDESK = 1 ]; } && [ $msmrc = 0 ]; then
         timeout 120 /usr/local/sbin/lumia-gpu-test $B/logs
         echo "$(el) GPU test rc=$?"
     fi
+fi
+# KWin compositing for this boot: on for the GPU desktop (unless nokwin.flag), off for a software desktop.
+if [ $GPUDESKTOP = 1 ] && [ ! -f $B/nokwin.flag ]; then
+    kwin_compositing true
+else
+    [ $GPUDESKTOP = 1 ] && echo "KWin compositing off (D:\\linux\\nokwin.flag)"
+    kwin_compositing false
+fi
+# Compositing log (D:\linux\kwintest.flag, one boot): lumia-kwin-test logs whether KWin really composites, on which
+# OpenGL renderer, and whether it keeps compositing (kwintest-*.txt).
+if [ -f $B/kwintest.flag ]; then
+    rm -f $B/kwintest.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    systemd-run --unit=lumia-kwin-test --no-block /usr/local/sbin/lumia-kwin-test $B/logs
+    echo "KWin compositing log started (rc=$?): kwintest-*.txt"
 fi
 # For the first desktop boots on msm: live log of the next 8 minutes (survives a freeze). Temporary.
 if [ $ok = 1 ] && [ -d $B/logs ]; then

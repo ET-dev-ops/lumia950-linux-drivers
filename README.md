@@ -16,8 +16,8 @@ every test.
 | CPU frequency scaling | | Not working |
 | Display: dual-DSI command-mode AMOLED | `msm` DRM driver with the Lumia patches, `panel-lumia-talkman` | Works: continuous splash from the bootloader, brightness, screen off, panel sleep, DPMS, up to 60 frames/s |
 | Multimedia clocks | `mmcc-msm8994` (upstream, patched) | Works (display bus clocks and power domain kept on) |
-| GPU: Adreno 418 | `msm` (A418 added to the a4xx support), Mesa freedreno | Works without tile memory: the desktop renders on the GPU in sysmem mode, with no depth buffer |
-| GPU tile memory (GMEM in OCMEM) | `ocmem` (upstream, patched), `msm` | Works in one-boot tests: 512 KiB of OCMEM locked for the GPU, Mesa renders in GMEM with a working depth test, and a GMEM desktop ran for 4 minutes without a GPU hang. Not the default yet (`gmem.flag`, `gmemdesk.flag`) |
+| GPU: Adreno 418 | `msm` (A418 added to the a4xx support), Mesa freedreno | Works: the desktop renders on the GPU, in its tile memory (next row) with a depth buffer, and KWin composites windows with OpenGL (on by default from 2026-12-16; `D:\linux\nokwin.flag` turns it off) |
+| GPU tile memory (GMEM in OCMEM) | `ocmem` (upstream, patched), `msm` | Works, on by default since 2026-12-16: 512 KiB of OCMEM locked for the GPU, Mesa renders in GMEM with a working depth test, and the desktop runs on it (5 min with Firefox, Okular and Kate, no GPU hang). A boot whose GMEM checks fail falls back to system memory; `D:\linux\nogmem.flag` turns it off |
 | Touchscreen: Synaptics S3708AR | `rmi_i2c` (built for the stock kernel) | Works |
 | Auto-rotation; accelerometer/gyro at I2C 2-0068 | | Not working: no answer from the sensor |
 | Compass, pressure, light/proximity | | Detected |
@@ -48,7 +48,7 @@ every test.
 | `scripts/build-rmi-i2c.sh`, `fetch-rmi-src.sh` | Builds `rmi_i2c.ko` for the touchscreen |
 | `scripts/build-display-dtb.sh`, `build-gpu-dtb.sh`, `patch-dtb-i2c-pio.py` | Applies the overlays to the device tree |
 | `scripts/fetch-*.sh`, `prep-headers.sh` | Fetch the matching kernel headers and source, and the Adreno microcode from linux-firmware |
-| `scripts/build-firstboot.sh`, `firstboot/` | Builds the initramfs and the overlay that `firstboot/init` installs at every boot: module loading (`lumia-display`), Xorg configuration, systemd units, test tools and loggers (`lumia-bootlog`, `lumia-desktop-log`, `lumia-display-watchdog`, `lumia-panel-test`, `lumia-gpu-test`) |
+| `scripts/build-firstboot.sh`, `firstboot/` | Builds the initramfs and the overlay that `firstboot/init` installs at every boot: module loading (`lumia-display`), Xorg configuration, systemd units, test tools and loggers (`lumia-bootlog`, `lumia-desktop-log`, `lumia-display-watchdog`, `lumia-panel-test`, `lumia-gpu-test`, `lumia-kwin-test`, `lumia-battery`, `lumia-battery-test`) |
 | `scripts/stage-payload.ps1` | Copies the built kernel, initramfs and overlay to the phone in mass-storage mode, after checking the disk and partition GUIDs |
 | `scripts/deploy-linux-boot*.ps1`, `set-bootmenu.ps1`, `fix-bcd.ps1` | Boot chain setup on the phone's EFI system partition (BootShim, GRUB, BCD entries) |
 | `boot/grub.cfg` | GRUB menu and kernel command lines (the EFI binaries are not included) |
