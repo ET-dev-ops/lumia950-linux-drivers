@@ -1688,3 +1688,48 @@ edit('msm_gem_submit.c',
      '\t\t\t}\n'
      '\t\t}\n'
      '\t}\n')
+
+# 38. GMEM in OCMEM for the A418 (design: research of 2026-12-15; the stock ocmem driver already probes on every
+#     boot: "4 ports, 3 regions, 16 macros, interleaved"). Upstream a4xx looks the "sram" phandle up on the DRM
+#     (MDSS) device, not on the GPU ("msm_dpu ...: Cannot look up sram phandle"), so the OCMEM was never used and
+#     Mesa had to render in system memory (no depth buffer). Look it up on the GPU's node (as a3xx does), only
+#     with lumia_gmem=1, and never let an OCMEM error fail the bind of the whole msm device (the display would go
+#     with it): log it and run without GMEM. lumia_gmem_ok (read-only) is 1 only when the allocation, which
+#     includes the TrustZone lock of the graphics partition (ocmem.ko, patched: scripts/patch-ocmem.py),
+#     succeeded; userspace keeps FD_MESA_DEBUG=sysmem otherwise. RB_GMEM_BASE_ADDR stays 0 either way: the GPU
+#     gets an OCMEM offset, and the graphics partition starts at 0.
+edit('adreno/a4xx_gpu.c',
+     'static int lumia_gpu_stop;\t/* Lumia #32 */\n',
+     'static int lumia_gmem;\t/* Lumia #38 */\n'
+     'module_param(lumia_gmem, int, 0400);\n'
+     'MODULE_PARM_DESC(lumia_gmem, "Lumia: 1 = give the GPU its GMEM in OCMEM (needs the patched ocmem.ko)");\n'
+     'static int lumia_gmem_ok;\n'
+     'module_param(lumia_gmem_ok, int, 0444);\n'
+     'MODULE_PARM_DESC(lumia_gmem_ok, "Lumia: 1 = GMEM allocated and locked in OCMEM (Mesa may render in GMEM)");\n'
+     '\n'
+     'static int lumia_gpu_stop;\t/* Lumia #32 */\n')
+edit('adreno/a4xx_gpu.c',
+     '\t/* if needed, allocate gmem: */\n'
+     '\tret = adreno_gpu_ocmem_init(dev->dev, adreno_gpu,\n'
+     '\t\t\t\t    &a4xx_gpu->ocmem);\n'
+     '\tif (ret)\n'
+     '\t\tgoto fail;\n',
+     '\t/* Lumia #38: GMEM in OCMEM, looked up on the GPU node; an OCMEM error never fails the bind */\n'
+     '\tif (lumia_gmem) {\n'
+     '\t\tret = adreno_gpu_ocmem_init(&pdev->dev, adreno_gpu, &a4xx_gpu->ocmem);\n'
+     '\t\tif (ret || !a4xx_gpu->ocmem.hdl) {\n'
+     '\t\t\tdev_warn(&pdev->dev, "Lumia GMEM: no OCMEM (%d): userspace must render to system memory\\n", ret);\n'
+     '\t\t\tmemset(&a4xx_gpu->ocmem, 0, sizeof(a4xx_gpu->ocmem));\n'
+     '\t\t} else {\n'
+     '\t\t\tlumia_gmem_ok = 1;\n'
+     '\t\t\tdev_info(&pdev->dev, "Lumia GMEM: %lu KiB of OCMEM at offset 0x%lx, locked for the GPU\\n",\n'
+     '\t\t\t\t ((struct ocmem_buf *)a4xx_gpu->ocmem.hdl)->len / 1024, a4xx_gpu->ocmem.base);\n'
+     '\t\t}\n'
+     '\t\tret = 0;\n'
+     '\t} else {\n'
+     '\t\tdev_info(&pdev->dev, "Lumia GMEM: off (lumia_gmem=0): userspace must render to system memory\\n");\n'
+     '\t}\n')
+edit('adreno/a4xx_gpu.c',
+     '#include <linux/firmware/qcom/qcom_scm.h>\t/* Lumia #34 */\n',
+     '#include <linux/firmware/qcom/qcom_scm.h>\t/* Lumia #34 */\n'
+     '#include <soc/qcom/ocmem.h>\t/* Lumia #38 */\n')

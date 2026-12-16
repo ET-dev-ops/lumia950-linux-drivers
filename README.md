@@ -17,7 +17,7 @@ every test.
 | Display: dual-DSI command-mode AMOLED | `msm` DRM driver with the Lumia patches, `panel-lumia-talkman` | Works: continuous splash from the bootloader, brightness, screen off, panel sleep, DPMS, up to 60 frames/s |
 | Multimedia clocks | `mmcc-msm8994` (upstream, patched) | Works (display bus clocks and power domain kept on) |
 | GPU: Adreno 418 | `msm` (A418 added to the a4xx support), Mesa freedreno | Works without tile memory: the desktop renders on the GPU in sysmem mode, with no depth buffer |
-| GPU tile memory (GMEM in OCMEM) | `ocmem` | In progress |
+| GPU tile memory (GMEM in OCMEM) | `ocmem` (upstream, patched), `msm` | Works in one-boot tests: 512 KiB of OCMEM locked for the GPU, Mesa renders in GMEM with a working depth test, and a GMEM desktop ran for 4 minutes without a GPU hang. Not the default yet (`gmem.flag`, `gmemdesk.flag`) |
 | Touchscreen: Synaptics S3708AR | `rmi_i2c` (built for the stock kernel) | Works |
 | Auto-rotation; accelerometer/gyro at I2C 2-0068 | | Not working: no answer from the sensor |
 | Compass, pressure, light/proximity | | Detected |
@@ -43,6 +43,7 @@ every test.
 | `scripts/build-msm.sh` | Builds `msm.ko` from the upstream 7.3.8 source with those patches |
 | `scripts/build-panel.sh` | Builds `panel-lumia-talkman.ko` |
 | `scripts/build-mmcc.sh`, `patch-mmcc.py` | Builds `mmcc-msm8994.ko` |
+| `scripts/build-ocmem.sh`, `patch-ocmem.py`, `fetch-ocmem-src.sh` | Builds a patched `ocmem.ko`: matches MSM8992, writes the region power registers as aligned 32-bit words, and makes the TrustZone lock call with the SiP owner (the 7.3.8 `qcom_scm_ocmem_lock` leaves it out) |
 | `scripts/build-ubwc.sh` | Builds `ubwc_config.ko` with MSM8992/MSM8994 entries |
 | `scripts/build-rmi-i2c.sh`, `fetch-rmi-src.sh` | Builds `rmi_i2c.ko` for the touchscreen |
 | `scripts/build-display-dtb.sh`, `build-gpu-dtb.sh`, `patch-dtb-i2c-pio.py` | Applies the overlays to the device tree |
@@ -66,7 +67,7 @@ At boot the modules load in this order:
 1. `mmcc-msm8994`
 2. `panel-lumia-talkman`
 3. `ubwc_config`
-4. the stock `gpu-sched`, `drm_gpuvm`, `ocmem`, `drm_exec`, `mdt_loader` and `drm_client_lib`
+4. the stock `gpu-sched`, `drm_gpuvm`, `drm_exec`, `mdt_loader` and `drm_client_lib`, and `ocmem` (the patched one when it is there, otherwise the stock module)
 5. the patched `msm` with `lumia_min_core_clk=400000000`
 
 The stock `msm` module is blacklisted.

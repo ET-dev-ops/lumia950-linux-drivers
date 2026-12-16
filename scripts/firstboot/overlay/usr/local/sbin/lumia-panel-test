@@ -41,8 +41,10 @@ case "$MODES" in
     # the rotated desktop (patch #37). Idle 10 s, glxgears 30 s (no vsync), idle 10 s.
     XA=$(ls /home/*/.Xauthority 2>/dev/null | head -n 1)
     step 12 "idle: msm should refresh only every 500 ms (GPU-driven) or at 30 Hz (no GPU submits)"
-    echo "$(up) s: glxgears for 30 s"
-    DISPLAY=:0 XAUTHORITY=$XA FD_MESA_DEBUG=sysmem vblank_mode=0 timeout 30 glxgears -info 2>&1 | grep -v -E '^GL_EXTENSIONS' | cut -c1-160
+    # The desktop's own Mesa setting: system memory, or GMEM on a GMEM desktop boot (/run/lumia-gmem-desktop)
+    if [ -e /run/lumia-gmem-desktop ]; then MESA="env -u FD_MESA_DEBUG"; else MESA="env FD_MESA_DEBUG=sysmem"; fi
+    echo "$(up) s: glxgears for 30 s ($MESA)"
+    DISPLAY=:0 XAUTHORITY=$XA $MESA vblank_mode=0 timeout 30 glxgears -info 2>&1 | grep -v -E '^GL_EXTENSIONS' | cut -c1-160
     step 12 "glxgears done; idle again"
     ;;
 *" dpms "*)

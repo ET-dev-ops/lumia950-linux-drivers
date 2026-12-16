@@ -39,10 +39,21 @@ use_gpu_desktop() {
     # Rectangle) was black on every GPU desktop boot (wallpaper test 2026-12-15: the image alone drew, the image over
     # a black Rectangle stayed black). Without a depth buffer Qt draws everything back to front, which is correct.
     # Programs that use a depth buffer themselves still draw wrongly until OCMEM is set up.
-    printf '# Written by lumia-display for one GPU desktop boot; removed at the next boot.\nexport FD_MESA_DEBUG=sysmem\nexport QSG_NO_DEPTH_BUFFER=1\n' \
-        > /etc/profile.d/lumia-gpu.sh
-    systemctl set-environment FD_MESA_DEBUG=sysmem QSG_NO_DEPTH_BUFFER=1
-    echo "X: modesetting with glamor on $k (GPU desktop); FD_MESA_DEBUG=sysmem and QSG_NO_DEPTH_BUFFER=1 for SDDM, X and the session"
+    # GMEM desktop test (gmemdesk.flag) with every GMEM check passed: none of that. Mesa picks GMEM or direct
+    # rendering per batch, and depth works. /run/lumia-gmem-desktop tells lumia-xorg-gpu and lumia-panel-test.
+    if [ $GMEMDESK = 1 ] && [ -e /run/lumia-gmem-ok ]; then
+        echo ok > /run/lumia-gmem-desktop
+        printf '# Written by lumia-display for one GMEM desktop boot; removed at the next boot.\nunset FD_MESA_DEBUG QSG_NO_DEPTH_BUFFER\n' \
+            > /etc/profile.d/lumia-gpu.sh
+        systemctl unset-environment FD_MESA_DEBUG QSG_NO_DEPTH_BUFFER
+        echo "X: modesetting with glamor on $k (GPU desktop, GMEM): no FD_MESA_DEBUG, no QSG_NO_DEPTH_BUFFER for SDDM, X and the session"
+    else
+        [ $GMEMDESK = 1 ] && echo "GMEM desktop: not every GMEM check passed (no /run/lumia-gmem-ok): system-memory rendering"
+        printf '# Written by lumia-display for one GPU desktop boot; removed at the next boot.\nexport FD_MESA_DEBUG=sysmem\nexport QSG_NO_DEPTH_BUFFER=1\n' \
+            > /etc/profile.d/lumia-gpu.sh
+        systemctl set-environment FD_MESA_DEBUG=sysmem QSG_NO_DEPTH_BUFFER=1
+        echo "X: modesetting with glamor on $k (GPU desktop); FD_MESA_DEBUG=sysmem and QSG_NO_DEPTH_BUFFER=1 for SDDM, X and the session"
+    fi
     # KDE animations back on, once per user, the first time the desktop runs on the GPU (the software desktop sets
     # AnimationDurationFactor 0). The stamp keeps a later choice of the user's from being undone.
     if [ ! -e /var/lib/lumia/kde-gpu-animations ]; then
@@ -154,9 +165,22 @@ if [ -f $B/panel-options.txt ]; then
 fi
 insmod $L/panel-lumia-talkman.ko $PANELOPT; rc=$?; echo "$(el) panel-lumia-talkman ${PANELOPT:+($PANELOPT) }rc=$rc"
 insmod $L/ubwc_config.ko; rc=$?; echo "$(el) ubwc_config rc=$rc"
-for m in gpu-sched drm_gpuvm ocmem drm_exec mdt_loader drm_client_lib; do
+for m in gpu-sched drm_gpuvm drm_exec mdt_loader drm_client_lib; do
     modprobe $m || echo "modprobe $m failed"
 done
+# OCMEM, the GPU's tile memory (GMEM). msm needs the module's symbols either way. The patched driver
+# (scripts/patch-ocmem.py) matches the GPU DTB's "qcom,msm8992-ocmem" node; the stock one writes the region power
+# registers one byte apart (an alignment fault on arm64 at the first allocation) and matches only MSM8974.
+if [ -f $L/ocmem.ko ]; then
+    lsmod | grep -q '^ocmem ' && { rmmod ocmem && echo "stock ocmem removed" || echo "stock ocmem could not be removed"; }
+    insmod $L/ocmem.ko; rc=$?; echo "$(el) ocmem (patched) rc=$rc"
+    # msm cannot load without the module's symbols: fall back to the stock module (it binds nothing on the GPU DTB)
+    [ $rc = 0 ] || lsmod | grep -q '^ocmem ' || { modprobe ocmem; echo "$(el) ocmem: stock module as fallback rc=$?"; }
+else
+    modprobe ocmem || echo "modprobe ocmem failed"
+    echo "$(el) ocmem: stock module (no patched ocmem.ko)"
+fi
+dmesg | grep -i ocmem | tail -n 8
 # MDP core clock floor 400 MHz (msm picks 240, the bootloader ran 267): more fetch headroom when memory is busy
 # (desktop try 3 froze with frame-done timeouts while Firefox started).
 # Extra msm parameters for tests, from D:\linux\msm-options.txt (e.g. lumia_autorefresh=0); only name=value
@@ -164,6 +188,27 @@ done
 MSMOPT=
 if [ -f $B/msm-options.txt ]; then
     MSMOPT=$(tr -s ' \r\n\t' ' ' < $B/msm-options.txt | grep -oE '(^| )[a-z0-9_]+=[a-z0-9_]+' | tr -d '\n')
+fi
+GPUTIMEOUT=120
+# GMEM test (one boot): D:\linux\gmem.flag gives msm lumia_gmem=1, so the GPU gets its tile memory in OCMEM
+# (msm #38), and lumia-gpu-test checks Mesa rendering in GMEM. The desktop of that boot stays on system-memory
+# rendering (FD_MESA_DEBUG=sysmem) whatever the result.
+if [ -f $B/gmem.flag ]; then
+    rm -f $B/gmem.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    MSMOPT="$MSMOPT lumia_gmem=1"
+    GPUTIMEOUT=240	# the GMEM render checks come on top of the usual ones
+    echo "GMEM test armed: msm lumia_gmem=1"
+fi
+# GMEM desktop test (one boot): D:\linux\gmemdesk.flag does the same, and if every GMEM check passed (depth
+# included: /run/lumia-gmem-ok) SDDM, X and the session run without FD_MESA_DEBUG=sysmem and QSG_NO_DEPTH_BUFFER,
+# so Mesa uses GMEM where it chooses to and Qt Quick gets a real depth buffer.
+GMEMDESK=0
+if [ -f $B/gmemdesk.flag ]; then
+    rm -f $B/gmemdesk.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    case "$MSMOPT" in *lumia_gmem=1*) ;; *) MSMOPT="$MSMOPT lumia_gmem=1" ;; esac
+    GPUTIMEOUT=240
+    GMEMDESK=1
+    echo "GMEM desktop test armed: msm lumia_gmem=1; the desktop uses GMEM if every GMEM check passes"
 fi
 # GPU test: the GPU becomes its own DRM device, so a GPU failure cannot take the display down. The GPU desktop
 # test keeps one device (display and GPU), as X with glamor and Mesa 22 need.
@@ -209,7 +254,7 @@ if { [ $GPUTEST = 1 ] || [ $GPUDESK = 1 ]; } && [ $msmrc = 0 ]; then
     echo "$(el) GPU test (log: gputest-*.txt)..."
     sync "$LOG" 2>/dev/null
     if [ $GPUDESK = 1 ]; then
-        timeout 120 /usr/local/sbin/lumia-gpu-test $B/logs desktop; rc=$?
+        timeout $GPUTIMEOUT /usr/local/sbin/lumia-gpu-test $B/logs desktop; rc=$?
         echo "$(el) GPU test rc=$rc"
         # Every GPU buffer is one contiguous CMA block: a KDE session used up 128M (test 8). The GRUB GPU test
         # entry asks for cma=768M; without at least 512M the desktop stays in software.

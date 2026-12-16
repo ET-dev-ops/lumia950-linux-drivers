@@ -141,6 +141,39 @@ if [ "$gl" = "draw rc=0" ]; then
     gldepth="rc=$rc ($(grep -E '^  depth test: ' "$LOG" | tail -n 1 | sed 's/^  depth test: //'))"
     mark "GL depth: $gldepth"
 fi
+# GMEM (msm #38, boots with gmem.flag): Mesa renders in the A418's tile memory, the OCMEM graphics partition. Only
+# if msm allocated and locked it (lumia_gmem_ok = 1). FD_MESA_DEBUG=nobypass makes every batch use GMEM, even the
+# small ones Mesa would otherwise draw straight to memory. Each mode is its own process, the log synced first;
+# depth is the proof: in system memory the A4xx driver has no depth buffer.
+glgmem=skipped
+GOK=/sys/module/msm/parameters/lumia_gmem_ok
+if [ "$gl" = "draw rc=0" ] && [ "$(cat $GOK 2>/dev/null)" = 1 ]; then
+    glgmem=
+    for m in clear draw depth tex; do
+        mark "GL GMEM $m: Mesa rendering in GMEM (OCMEM, FD_MESA_DEBUG=nobypass)..."
+        timeout 30 env FD_MESA_DEBUG=nobypass MESA_SHADER_CACHE_DISABLE=true MESA_GLSL_CACHE_DISABLE=true \
+            /usr/local/bin/lumia-gl-test $m "$node" >> "$LOG" 2>&1
+        rc=$?
+        # GPU hang lines: msm's hangcheck and recovery messages only (not this script's own lines, not raid6's
+        # "recovery algorithm" at boot; GMEM test 3 counted those)
+        mark "GL GMEM $m: rc=$rc; GPU interrupts per CPU: $(grep gpu-irq /proc/interrupts | tr -s ' ' | cut -d' ' -f3-8); GPU hang lines: $(dmesg | grep -v -E 'lumia-gpu-test|raid6' | grep -c -i -E 'hangcheck|recover')"
+        kmsg 12
+        glgmem="$glgmem$m=$rc "
+        if [ $m = depth ]; then
+            gmemdepth=$(grep -E '^  depth test: ' "$LOG" | tail -n 1 | sed 's/^  depth test: //')
+            mark "GL GMEM depth: $gmemdepth"
+        fi
+        { [ $rc = 0 ] || [ $m = depth ] || [ $m = tex ]; } || break
+    done
+    # All four in GMEM, depth included: a GMEM desktop boot (gmemdesk.flag) may let Mesa use GMEM (lumia-display)
+    if [ "$glgmem" = "clear=0 draw=0 depth=0 tex=0 " ] && [ "${gmemdepth:-}" = passed ]; then
+        echo ok > /run/lumia-gmem-ok
+        mark "GL GMEM: all checks passed, depth included (/run/lumia-gmem-ok)"
+    fi
+elif [ -r $GOK ]; then
+    glgmem="not run: no OCMEM for the GPU (lumia_gmem_ok=$(cat $GOK); $(dmesg | grep 'Lumia GMEM' | tail -n 1 | cut -c16-140))"
+fi
+mark "GL GMEM: $glgmem"
 R=/sys/module/msm/parameters/lumia_rpm_probe
 [ $DESK = 1 ] && say "GPU desktop: no RPM probes (they answered in tests 4, 6 and 7)"
 for at in 40 46; do
@@ -180,6 +213,7 @@ elif [ "$gl" = skipped ]; then
 else
     mark "GL RESULT: FAILED at $gl (see the GL lines above)"
 fi
+[ "$glgmem" = skipped ] || mark "GL GMEM RESULT: $glgmem"
 # GPU desktop: the desktop may use the GPU only if Mesa passed here (the nodes are the display's: they stay).
 if [ $DESK = 1 ]; then
     [ "$gl" = "draw rc=0" ] && ! dmesg | grep -q -E 'Internal error|Unable to handle kernel' && exit 0

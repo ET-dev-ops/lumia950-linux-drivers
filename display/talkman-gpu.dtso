@@ -18,8 +18,13 @@
  * GPU test 3 Linux keeps it on (regulator-always-on): enabled at boot, never switched off by Linux.
  *
  * "lumia,gpu-phys" (msm.ko patch #31): like the display, the GPU runs without IOMMU, on physical addresses
- * (no "iommus" here); msm runs a self-test before the GPU may be used. No "sram" (OCMEM GMEM) yet: the first
- * test only starts the command processor.
+ * (no "iommus" here); msm runs a self-test before the GPU may be used.
+ *
+ * GMEM (msm.ko patch #38, ocmem.ko from scripts/patch-ocmem.py): the A418's 512 KiB tile memory is the OCMEM
+ * graphics partition (vendor DT partition@0, Windows DSDT \_SB.OMEM client 1: 0xfec00000, 0x80000). The upstream
+ * ocmem driver writes the per-region power registers one byte apart (0x3c + i; the vendor uses 0x3c + 4 * i),
+ * an alignment fault on arm64, so the node gets an MSM8992 compatible that only the patched driver matches (with
+ * the 8992 layout: 4 regions of 256 KiB). msm only uses the "sram" link with lumia_gmem=1.
  */
 /dts-v1/;
 /plugin/;
@@ -35,6 +40,11 @@
 	regulator-always-on;
 };
 
+&ocmem {
+	compatible = "qcom,msm8992-ocmem";
+	ranges = <0 0xfec00000 0x100000>;	/* 1 MiB on MSM8992 (msm8994.dtsi leaves 2 MiB) */
+};
+
 &{/soc@0} {
 	gpu: gpu@fdb00000 {
 		compatible = "qcom,adreno-418.0", "qcom,adreno";
@@ -48,6 +58,7 @@
 		clock-names = "core", "iface", "rbbmtimer";
 		power-domains = <&mmcc OXILI_GX_GDSC>;
 		operating-points-v2 = <&gpu_opp_table>;
+		sram = <&gmu_sram>;	/* OCMEM graphics partition, 512 KiB at offset 0 */
 		lumia,gpu-phys;
 
 		gpu_opp_table: opp-table {
@@ -57,5 +68,33 @@
 				opp-hz = /bits/ 64 <300000000>;
 			};
 		};
+	};
+};
+
+/*
+ * Battery (battery/lumia-pmi8994-battery.c; changes no charger setting, reads the fuel gauge's memory through
+ * FG_MEMIF): the PMI8994's charger (SMBCHG) and fuel gauge, which
+ * upstream does not describe. One "reg" per peripheral the driver reads, by name; the driver checks each one's
+ * type and subtype before using it (addresses and subtypes from the Nexus 5X msm-pmi8994.dtsi, checked on this
+ * phone by battery survey 2). Battery BV-T5E: 3000 mAh; 3.85 V nominal (the Windows battery settings for the
+ * 950 XL's BV-T4D give NominalBatteryVoltage 3850 mV), so 11.55 Wh: UPower needs the energy (driver test 1).
+ */
+&{/soc@0/spmi@fc4cf000/pmic@2} {
+	battery@1000 {
+		compatible = "lumia,pmi8994-battery";
+		reg = <0x1000>, <0x1200>, <0x1300>, <0x1400>, <0x1600>, <0x4000>, <0x4400>;
+		reg-names = "chgr", "bat-if", "usb-chgpth", "dc-chgpth", "misc", "fg-soc", "fg-memif";
+		/* USB_CHGPTH irq 2 (vendor msm-pmi8994.dtsi "usbin-src-det"): SPMI slave 2, peripheral 0x13 */
+		interrupts = <0x2 0x13 0x2 IRQ_TYPE_EDGE_BOTH>;
+		interrupt-names = "usbin-src-det";
+		monitored-battery = <&lumia_battery>;
+	};
+};
+
+&{/} {
+	lumia_battery: battery {
+		compatible = "simple-battery";
+		charge-full-design-microamp-hours = <3000000>;
+		energy-full-design-microwatt-hours = <11550000>;	/* 3000 mAh at 3.85 V nominal */
 	};
 };

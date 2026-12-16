@@ -76,6 +76,8 @@ for k in mmcc-msm8994.ko panel-lumia-talkman.ko ubwc_config.ko msm.ko; do
     [ -f $OUT/$k ] || { echo "missing $OUT/$k" >&2; exit 1; }
     install -m 644 $OUT/$k usr/local/lib/lumia/$k
 done
+# Patched OCMEM driver (scripts/build-ocmem.sh): optional; lumia-display falls back to the stock module without it.
+[ -f $OUT/ocmem.ko ] && install -m 644 $OUT/ocmem.ko usr/local/lib/lumia/ocmem.ko
 # Battery status driver (scripts/build-battery.sh; lumia-battery loads it)
 [ -f $OUT/lumia-pmi8994-battery.ko ] || { echo "missing $OUT/lumia-pmi8994-battery.ko" >&2; exit 1; }
 install -m 644 $OUT/lumia-pmi8994-battery.ko usr/local/lib/lumia/lumia-pmi8994-battery.ko

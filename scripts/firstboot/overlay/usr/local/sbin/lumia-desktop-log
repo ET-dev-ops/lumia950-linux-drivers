@@ -15,8 +15,8 @@ OUT=$DIR/desk-$S.txt
 CUR=/run/lumia-desk.cursor
 XL=0
 # GPU desktop boots: every 10 s the GPU interrupt count, the free CMA (every GPU buffer is one contiguous CMA
-# block) and each process holding a DRM device: its FD_MESA_DEBUG (it must be "sysmem" in every Mesa user while
-# OCMEM is not set up) and its resident GPU memory from the DRM fdinfo, once per DRM client. One find for the DRM
+# block) and each process holding a DRM device: its FD_MESA_DEBUG ("sysmem" in every Mesa user; empty on a GMEM desktop boot)
+# and its resident GPU memory from the DRM fdinfo, once per DRM client. One find for the DRM
 # file descriptors (a readlink per descriptor took ~20 s a pass with Firefox open, GPU desktop test 9).
 gpu_user() {    # /proc/PID KiB
     printf ' %s[%s]{%s}=%sM' "$(cat $1/comm 2>/dev/null)" "${1#/proc/}" \
