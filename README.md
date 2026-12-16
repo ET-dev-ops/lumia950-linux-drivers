@@ -28,6 +28,7 @@ every test.
 | NFC (PN544), FM radio (Si470x) | | Detected |
 | Audio: WCD9330 codec, TAS2552 amplifier | | Not working |
 | Battery level and charging | `lumia-pmi8994-battery.ko` | Charge level, charging status, voltage, current and temperature work; charges at about 1.1 A from a wall charger (1500 mA input); charges on a PC port too (900 mA input, about 0.35 A into the battery with the desktop on); no Quick Charge or USB PD yet |
+| System bus and memory clocks | | Memory clock scales with GPU and display load (default; ~90 mA less at the idle desktop); the CPU does not vote yet |
 | Suspend | | Disabled on purpose |
 | Modem, GPS, cameras, vibration, LED | | Not working |
 

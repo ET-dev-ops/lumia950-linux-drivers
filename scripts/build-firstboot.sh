@@ -78,6 +78,9 @@ for k in mmcc-msm8994.ko panel-lumia-talkman.ko ubwc_config.ko msm.ko; do
 done
 # Patched OCMEM driver (scripts/build-ocmem.sh): optional; lumia-display falls back to the stock module without it.
 [ -f $OUT/ocmem.ko ] && install -m 644 $OUT/ocmem.ko usr/local/lib/lumia/ocmem.ko
+# MSM8992 interconnect providers (scripts/build-qnoc.sh; memory clock scaling): lumia-display loads it on the boots
+# whose device tree has the providers (talkman-memscale.dtb, memory test).
+[ -f $OUT/qnoc-msm8992.ko ] && install -m 644 $OUT/qnoc-msm8992.ko usr/local/lib/lumia/qnoc-msm8992.ko
 # Battery status driver (scripts/build-battery.sh; lumia-battery loads it)
 [ -f $OUT/lumia-pmi8994-battery.ko ] || { echo "missing $OUT/lumia-pmi8994-battery.ko" >&2; exit 1; }
 install -m 644 $OUT/lumia-pmi8994-battery.ko usr/local/lib/lumia/lumia-pmi8994-battery.ko

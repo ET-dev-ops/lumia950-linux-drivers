@@ -129,12 +129,15 @@ GPUTEST=0
 GPUDESK=0
 grep -qE '(^| )lumia\.gputest( |$)' /proc/cmdline && GPUTEST=1     # GRUB entry "GPU test" (one-shot flag)
 grep -qE '(^| )lumia\.gpudesk( |$)' /proc/cmdline && GPUDESK=1     # GRUB default desktop: on the GPU if it checks out
+MEMTEST=0
+grep -qE '(^| )lumia\.memtest( |$)' /proc/cmdline && MEMTEST=1     # GRUB entry "Memory test" (one-shot flag)
 if [ -d $B ]; then
     rm -f $B/msmdesktop.flag; sync
     [ $GPUTEST = 1 ] && grep -qi desktop $B/gputest.flag 2>/dev/null && GPUDESK=1    # read before the flag goes
     # GPU test 1 ran twice: the deletion was still only in the eMMC cache when the phone reset. fsync the
     # directory too (FAT fsync flushes the device cache).
     [ $GPUTEST = 1 ] && rm -f $B/gputest.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    [ $MEMTEST = 1 ] && rm -f $B/memtest.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
     mkdir -p $B/logs
     LOG=$B/logs/display-$(date +%Y%m%d-%H%M%S).txt
 else
@@ -254,6 +257,17 @@ fi
 [ $GPUTEST = 1 ] && [ $GPUDESK = 0 ] && MSMOPT="$MSMOPT separate_gpu_kms=1"
 [ $GPUDESK = 1 ] && echo "GPU desktop: the GPU stays in the display's DRM device"
 echo "msm options: lumia_min_core_clk=400000000 $MSMOPT"
+# Memory clock scaling (talkman-memscale.dtb, the GPU desktop's default since memory test 1): the GPU, the MDSS and
+# the CPU path are consumers of qnoc-msm8992.ko's interconnect providers, so it is bound before msm (else they
+# wait for it). DDR keeps its boot maximum until 10 s after all three have probed (sync_ms); memory test:
+# sync_ms=-1, until lumia-gpuclock-test (mode mem) writes "release".
+if grep -qs 'lumia,msm8992-bimc' /proc/device-tree/interconnect-bimc/compatible; then
+    QOPT=; [ $MEMTEST = 1 ] && QOPT=sync_ms=-1
+    insmod $L/qnoc-msm8992.ko $QOPT; rc=$?
+    echo "$(el) qnoc-msm8992 ${QOPT:-sync_ms=10000} rc=$rc; bound: $(ls /sys/bus/platform/drivers/qnoc-msm8992 /sys/bus/platform/drivers/lumia-msm8992-cpu-bw 2>/dev/null | grep -E 'interconnect|cpu-bw' | tr '\n' ' ')"
+else
+    echo "no interconnect providers in the device tree: memory clock stays at maximum"
+fi
 insmod $L/msm.ko lumia_min_core_clk=400000000 $MSMOPT; rc=$?; echo "$(el) msm rc=$rc"
 msmrc=$rc
 
@@ -329,10 +343,10 @@ if [ -f $B/kwintest.flag ]; then
 fi
 # GPU clock test (D:\linux\gpuclock.flag, one boot; frequency scaling, msm #39): lumia-gpuclock-test asks the RPM
 # for each vendor GPU level, measures the real clock and VDD_GFX, and ends with the boot's own request. The flag's
-# first word picks the mode: levels (test 1, the default), units (test 2), ocmem (test 3) or scale. GPU desktop only.
+# first word picks the mode: levels (test 1, the default), units (test 2), ocmem (test 3), scale, power or bus. GPU desktop only.
 if [ -f $B/gpuclock.flag ]; then
     CLKMODE=$(head -c 64 $B/gpuclock.flag | tr -d '\r' | awk 'NR == 1 { print $1 }')
-    case "$CLKMODE" in units|ocmem|scale) ;; *) CLKMODE=levels;; esac
+    case "$CLKMODE" in units|ocmem|scale|power|bus) ;; *) CLKMODE=levels;; esac
     rm -f $B/gpuclock.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
     if [ $GPUDESKTOP = 1 ]; then
         systemd-run --unit=lumia-gpuclock-test --no-block /usr/local/sbin/lumia-gpuclock-test $B/logs $CLKMODE
@@ -340,6 +354,12 @@ if [ -f $B/gpuclock.flag ]; then
     else
         echo "GPU clock test: the GPU desktop did not start this boot, so it did not run"
     fi
+fi
+# Memory test (GRUB entry, one boot): lumia-gpuclock-test in mode mem measures at the boot maximum, releases the
+# boot floor and measures the scaled memory clock.
+if [ $MEMTEST = 1 ]; then
+    systemd-run --unit=lumia-memtest --no-block /usr/local/sbin/lumia-gpuclock-test $B/logs mem
+    echo "memory test started (rc=$?): gpuclock-*.txt"
 fi
 # For the first desktop boots on msm: live log of the next 8 minutes (survives a freeze). Temporary.
 if [ $ok = 1 ] && [ -d $B/logs ]; then

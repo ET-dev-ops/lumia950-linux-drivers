@@ -32,7 +32,31 @@
 #    s = powered down); msm.ko #41 drops the clock to the lowest level while powered down (counts logged).
 #    Scaling test 1 (without #41): 600 MHz / 945 mV under full load, 180 MHz / 700 mV at 30 frames/s, both busy
 #    counters equal; but idle kept the level from before (600 MHz measured while devfreq showed 180).
-# Usage: lumia-gpuclock-test DIR [levels|units|ocmem|scale]
+#  power (GPU power management, step 1): what the GPU's power states cost in battery current. Needs the USB
+#    cable unplugged (USB powers the phone otherwise: idle readings of 45-80 mA with "Not charging"); waits up to
+#    10 min for that, keeps the screen on with kde-inhibit, then 150 s per state, the battery current at each
+#    fuel-gauge update (every ~30 s) and the mean of those 35 s or more into the state: 1 default, 2 OCMEM vote
+#    at the boot maximum (GPU at 600 MHz / 945 mV while powered down), 3 GPU kept powered (runtime PM "on"),
+#    4 kept powered at 600 MHz / 945 mV, 5 default again. Restores OCMEM 1 kHz and runtime PM "auto" on exit.
+#    Result (2026-12-16): powered idle GPU ~100 mA more; the rail level while powered down < ~5 mA.
+#  bus (system bus clocks, after GPU power management): the same battery measurement for the RPM bus clocks,
+#    which clk-smd-rpm's handoff leaves at their maximum (SNOC 240 MHz = the top CX corner; memory up to
+#    931.2 MHz). Votes through ocmem.lumia_rpm_bus (patch-ocmem.py #19; only the RPM's own levels):
+#    1 default; 2 NoCs low (pnoc 19.2 MHz = Windows' boot vote, snoc 50, cnoc 37.5, mmnoc_ahb 40 = Windows'
+#    display-on vote, ipa/ce1/ce2 19.2), memory at maximum; 3 + bimc 300 MHz; 4 + bimc 150 MHz; 5 default again.
+#    Each state also logs pm8994 s1/s2 (VDD_CX/VDD_MX on MSM8994) and, after it, a memory write speed (dd,
+#    1 GiB). Stops and restores at a failed vote or a new display error line. Restores every vote on exit.
+#  mem (memory test 1, memory clock scaling step 1; GRUB entry "Memory test" with talkman-memscale.dtb, started by
+#    lumia-display, not by the flag): qnoc-msm8992.ko's interconnect providers with sync_ms=-1, so every bus is
+#    still at its boot maximum. Logs the provider and msm #42 lines and the interconnect summary, then the same
+#    battery measurement as power/bus (USB unplugged, screen kept on): 1 boot maximum (DDR 931 MHz) 150 s; a full
+#    GL load at the maximum (frame times, the comparison); release (icc_sync_state: the GPU, display and CPU
+#    votes decide); 2 scaled, idle desktop 150 s; full and 30 frames/s GL loads with GPU and DDR MHz each second;
+#    3 the CPU path voting the maximum (cpu_kbps 7448000: DDR as before, same session) 120 s; 4 scaled again
+#    150 s. bimc time per rate and the GPU's bandwidth drops after each part. At a new display error line the
+#    CPU path votes the maximum for the rest of the boot and the test stops. The scaling stays on afterwards
+#    (this boot only).
+# Usage: lumia-gpuclock-test DIR [levels|units|ocmem|scale|power|bus|mem]
 set -u
 DIR=$1
 MODE=${2:-levels}
@@ -40,7 +64,7 @@ OUT=$DIR/gpuclock-$(date +%Y%m%d-%H%M%S).txt
 exec > >(tee -a "$OUT") 2>&1
 P=/sys/module/msm/parameters/lumia_gpu_clk
 up() { cut -d' ' -f1 /proc/uptime; }
-say() { echo "$(up) s: $*"; echo "lumia-gpuclock-test: $*" > /dev/kmsg; sync "$OUT"; }
+say() { local m="$*"; echo "$(up) s: $m"; echo "lumia-gpuclock-test: ${m:0:900}" > /dev/kmsg; sync "$OUT"; }   # kmsg takes ~1 KiB per write
 vgfx() { awk '$1 == "s2" && $NF == "980mV" { sub("mV", "", $6); print $6 }' /sys/kernel/debug/regulator/regulator_summary; }
 rpmirq() { grep smd-edge /proc/interrupts | awk '{ s = 0; for (i = 2; i <= 7; i++) s += $i; print s }'; }
 hangs() { dmesg | grep -v -E 'lumia-gpu-test|lumia-gpuclock-test|raid6' | grep -c -i -E 'hangcheck|recover|gpu fault|page fault'; }
@@ -96,6 +120,174 @@ for d in /sys/class/devfreq/*; do
     [ -e "$d/cur_freq" ] && say "devfreq $(basename $d): governor $(cat $d/governor) cur $(cat $d/cur_freq) min $(cat $d/min_freq) max $(cat $d/max_freq) available $(cat $d/available_frequencies)"
 done
 H0=$(hangs)
+
+if [ "$MODE" = power ] || [ "$MODE" = bus ] || [ "$MODE" = mem ]; then
+    D=$(ls -d /sys/class/devfreq/*.gpu 2>/dev/null | head -n 1)
+    O=/sys/module/ocmem/parameters/lumia_rpm_khz
+    BV=/sys/module/ocmem/parameters/lumia_rpm_bus
+    ALL="pnoc snoc cnoc mmnoc_ahb bimc ipa ce1 ce2"
+    C=$D/device/power/control
+    BAT=; USB=
+    for p in /sys/class/power_supply/*; do
+        case "$(cat $p/type 2>/dev/null)" in Battery) BAT=$p;; USB) USB=$p;; esac
+    done
+    [ -n "$D" ] && [ -n "$BAT" ] && [ -n "$USB" ] && [ -w $O ] && [ -w $C ] ||
+        { say "missing devfreq, battery, USB supply, ocmem.lumia_rpm_khz or runtime PM control: nothing tested"; exit 1; }
+    [ $MODE != bus ] || [ -w $BV ] || { say "no ocmem.lumia_rpm_bus (ocmem.ko without patch #19): nothing tested"; exit 1; }
+    Q=/sys/module/qnoc_msm8992/parameters
+    S=/sys/kernel/debug/interconnect/interconnect_summary
+    if [ $MODE = mem ]; then
+        say "provider and msm #42 lines: $(dmesg | grep -E 'Lumia ICC|#42\)|icc|interconnect' | sed 's/^\[ *[0-9.]*\] //' | tr '\n' ';')"
+        [ -w $Q/release ] || { say "no qnoc-msm8992 (module not loaded or providers not bound): nothing tested; the buses stay at their boot maximum"; exit 1; }
+        say "boot floor: bimc $(cat $Q/bimc_khz) kHz, synced $(cat $Q/synced), cpu_kbps $(cat $Q/cpu_kbps); GPU bandwidth drops so far $(cat /sys/module/msm/parameters/lumia_bw_off_count 2>/dev/null || echo '(no #42)')"
+    fi
+    rails() {   # pm8994 s1 and s2 (VDD_CX and VDD_MX on MSM8994): the voltage the PMIC is set to
+        local n r v out=""
+        for n in s1 s2; do
+            v="?"
+            for r in /sys/class/regulator/regulator.*; do
+                [ "$(cat $r/name 2>/dev/null)" = $n ] || continue
+                case "$(readlink -f $r)" in *pmic@0:*|*/0-00/*) v=$(( $(cat $r/microvolts 2>/dev/null || echo 0) / 1000 ));; esac
+            done
+            out="$out $n $v"
+        done
+        echo "pm8994${out} mV"
+    }
+    DPAT="mdp5_irq_error|errors: [0-9a-f]{8}|pp done time ?out|flip_done timed out|vblank time ?out|commit wait timed out|underrun"   # msm/mdp5 underrun, ping-pong and commit timeouts
+    disperr() { dmesg | grep -v -E "lumia-gpuclock-test" | grep -c -i -E "$DPAT"; }
+    membw() { dd if=/dev/zero of=/dev/null bs=8M count=128 2>&1 | tail -n 1 | sed "s/.*copied, //"; }
+    bus() {    # NAME KHZ ...: vote each; 1 if a vote failed
+        local v="" bad=0
+        while [ $# -ge 2 ]; do
+            if echo "$1 $2" > $BV 2>/dev/null; then v="$v $1 $2"; else v="$v $1 $2(FAILED)"; bad=1; fi
+            shift 2
+        done
+        say "votes (kHz):$v"
+        return $bad
+    }
+    busmax() { local n; for n in $ALL; do echo "$n 2147483647" > $BV 2>/dev/null; done; }
+    extra() {
+        case $MODE in
+        bus) echo " | $(rails) | display error lines $(disperr) (were $E0)";;
+        mem) echo " | DDR request now $(( $(cat $Q/bimc_khz) / 1000 )) MHz | display error lines $(disperr) (were $E0)";;
+        esac
+    }
+    [ $MODE = bus ] && say "start rails: $(rails); memory write speed $(membw); display error lines $(disperr)"
+    k=$(pgrep -x kwin_x11 | head -n 1); u=$(stat -c %U /proc/$k); uid=$(stat -c %u /proc/$k)
+    runuser -u "$u" -- env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus kde-inhibit --power --screenSaver sleep 1800 > /dev/null 2>&1 &
+    INH=$!
+    restore() { echo 1 > $O; echo auto > $C; [ $MODE = bus ] && busmax; kill $INH 2>/dev/null; }
+    trap restore EXIT
+    say "screen kept on (kde-inhibit, user $u, pid $INH); unplug the USB cable now: waiting up to 10 min"
+    for i in $(seq 1 300); do [ "$(cat $USB/online)" = 0 ] && break; sleep 2; done
+    [ "$(cat $USB/online)" = 0 ] || { say "USB still connected after 10 min: the battery current would not show the phone's load, nothing tested"; exit 1; }
+    say "USB unplugged; settling 30 s"
+    sleep 30
+    E0=$(disperr)
+    rt() { cat $D/device/power/runtime_$1_time; }
+    state() {    # label seconds: battery current at each fuel-gauge update (about every 30 s); mean of those >= 35 s in
+        local t0=$(date +%s) end last="" line="" c now n=0 sum=0 a0 s0 a1 s1 usb=0
+        a0=$(rt active); s0=$(rt suspended)
+        end=$(( t0 + $2 ))
+        while [ $(date +%s) -lt $end ]; do
+            c=$(cat $BAT/current_now 2>/dev/null); c=${c:-0}; now=$(date +%s)
+            if [ "$c" != "$last" ]; then
+                line="$line $(( -c / 1000 ))@$(( now - t0 ))s"
+                [ $(( now - t0 )) -ge 35 ] && { n=$((n + 1)); sum=$((sum - c / 1000)); }
+                last=$c
+            fi
+            [ "$(cat $USB/online)" = 1 ] && usb=1
+            sleep 2
+        done
+        a1=$(rt active); s1=$(rt suspended)
+        say "$1: discharge mA at each update:$line | mean of the $n after 35 s: $(( n ? sum / n : 0 )) mA | GPU powered $(( (a1 - a0) * 100 / ((a1 - a0) + (s1 - s0) + 1) ))% | devfreq $(( $(cat $D/cur_freq) / 1000000 )) MHz, VDD_GFX $(vgfx) mV$(extra)$( [ $usb = 1 ] && echo ' | USB was plugged in during this state: not valid')"
+    }
+    if [ $MODE = mem ]; then
+        G=/usr/local/bin/lumia-gl-test
+        ok() {
+            [ "$(disperr)" = "$E0" ] && return 0
+            echo 7448000 > $Q/cpu_kbps
+            say "new display error lines: the CPU path now votes the maximum (DDR 931 MHz) for the rest of this boot; stopping"
+            dmesg | grep -i -E "$DPAT" | tail -n 5
+            exit 1
+        }
+        stats() {    # label: bimc time per rate since the last reset, then reset
+            say "$1: bimc time per rate: $(tr '\n' ';' < $Q/stats) | changes $(cat $Q/changes), failed $(cat $Q/fails) | GPU bandwidth drops $(cat /sys/module/msm/parameters/lumia_bw_off_count 2>/dev/null || echo '?'), failed $(cat /sys/module/msm/parameters/lumia_bw_fails 2>/dev/null || echo '?')"
+            echo 1 > $Q/stats
+        }
+        summ() { say "interconnect summary ($1):"; grep -v '^ *$' $S 2>/dev/null | sed 's/^/    /'; sync "$OUT"; }
+        gl() {    # label seconds interval_ms: GL load; GPU MHz / DDR request MHz each second
+            local L=$DIR/gpuclock-load-$(date +%H%M%S).txt pid i line=""
+            echo 1 > $Q/stats
+            $G load $2 $3 > $L 2>&1 & pid=$!
+            for i in $(seq 1 $(( $2 - 1 ))); do
+                sleep 1
+                line="$line $(( $(cat $D/cur_freq) / 1000000 ))/$(( $(cat $Q/bimc_khz) / 1000 ))"
+            done
+            wait $pid
+            say "$1: lumia-gl-test rc=$? | GPU MHz/DDR MHz each second:$line | $(grep -E 'load (2|5|8|11|14) s:|load done|failed' $L | sed 's/^ *//' | tr '\n' ';')"
+            stats "$1"
+            [ "$(hangs)" = "$H0" ] || { say "GPU hang lines: stopping: $(dmesg | grep -i -E 'hangcheck|recover|gpu fault|page fault' | tail -n 3 | tr '\n' ';')"; exit 1; }
+            ok
+        }
+        [ -x $G ] || { say "no $G: nothing tested"; exit 1; }
+        summ "boot floor, before release"
+        state "1 boot maximum (every bus at clk-smd-rpm's handoff value, DDR 931 MHz)" 150
+        ok
+        gl "full GL load at the boot maximum" 15 0
+        echo 1 > $Q/release; sleep 3
+        say "released: synced $(cat $Q/synced), DDR request $(( $(cat $Q/bimc_khz) / 1000 )) MHz"
+        summ "after release"
+        echo 1 > $Q/stats
+        state "2 scaled, idle desktop (GPU powered down: display 1.6 GB/s = DDR 200 MHz)" 150
+        ok; stats "state 2"
+        gl "full GL load, scaled" 15 0
+        gl "30 frames/s GL load, scaled" 15 33
+        summ "after the loads"
+        echo 7448000 > $Q/cpu_kbps
+        state "3 the CPU path voting the maximum (cpu_kbps 7448000: DDR 931 MHz as before release)" 120
+        ok; stats "state 3"
+        echo 0 > $Q/cpu_kbps
+        state "4 scaled again (drift check)" 150
+        ok; stats "state 4"
+        summ "end"
+        say "done: scaling stays on for this boot; GPU hang lines $(hangs) (were $H0); display error lines $(disperr) (were $E0); battery $(cat $BAT/capacity)%"
+        exit 0
+    fi
+    if [ $MODE = bus ]; then
+        ok() { [ "$(disperr)" = "$E0" ] || { say "new display error lines: restoring every vote and stopping"; dmesg | grep -i -E "$DPAT" | tail -n 5; exit 1; }; }
+        state "1 default (every RPM bus clock at the handoff maximum)" 150
+        say "memory write speed: $(membw)"
+        bus pnoc 19200 snoc 50000 cnoc 37500 mmnoc_ahb 40000 ipa 19200 ce1 19200 ce2 19200 || { say "a vote failed: restoring and stopping"; exit 1; }
+        sleep 5; ok
+        state "2 NoCs low (pnoc 19.2, snoc 50, cnoc 37.5, mmnoc_ahb 40, ipa/ce1/ce2 19.2 MHz), memory at maximum" 150
+        ok; say "memory write speed: $(membw)"
+        bus bimc 300000 || { say "a vote failed: restoring and stopping"; exit 1; }
+        sleep 5; ok
+        state "3 NoCs low + bimc 300 MHz" 150
+        ok; say "memory write speed: $(membw)"
+        bus bimc 150000 || { say "a vote failed: restoring and stopping"; exit 1; }
+        sleep 5; ok
+        state "4 NoCs low + bimc 150 MHz" 150
+        ok; say "memory write speed: $(membw)"
+        busmax; say "every bus vote back at the handoff maximum"
+        state "5 default again (drift check)" 150
+        say "memory write speed: $(membw)"
+        say "done: every vote restored; GPU hang lines $(hangs) (were $H0); battery $(cat $BAT/capacity)%"
+        exit 0
+    fi
+    state "1 default (GPU powers down, lowest level while down, OCMEM 1 kHz)" 150
+    echo 2147483647 > $O
+    state "2 OCMEM at the boot maximum (GPU at 600 MHz / 945 mV while powered down: before frequency scaling)" 150
+    echo 1 > $O; echo on > $C
+    state "3 GPU kept powered, idle (OCMEM 1 kHz)" 150
+    echo 2147483647 > $O
+    state "4 GPU kept powered, idle, OCMEM at the boot maximum (600 MHz / 945 mV)" 150
+    echo 1 > $O; echo auto > $C
+    state "5 default again (drift check)" 150
+    say "done: settings restored (OCMEM 1 kHz, runtime PM auto); GPU hang lines $(hangs) (were $H0); battery $(cat $BAT/capacity)%"
+    exit 0
+fi
 
 if [ "$MODE" = scale ]; then
     D=$(ls -d /sys/class/devfreq/*.gpu 2>/dev/null | head -n 1)

@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Lumia 950 (Talkman, MSM8992): memory clock scaling, applied on top of talkman-gpu.dtb. The GPU desktop's
+ * default device tree since memory test 1 (D:\linux\nomemscale.flag: talkman-gpu.dtb instead).
+ *
+ * Interconnect providers of interconnect/qnoc-msm8992.ko (bimc with the RPM's /clk/bimc, mnoc as topology), the
+ * CPU's path (cpu-bw, same module) and the two driver consumers:
+ *  - the GPU: per-OPP peak bandwidth to DDR, the vendor kgsl bus levels (LineageOS bullhead msm8992-gpu.dtsi,
+ *    qcom,msm-bus vectors and qcom,bus-freq per power level): 180 MHz 2400000 kBps ... 600 MHz 7448000 kBps,
+ *    which icc-rpm turns into DDR 300 ... 931 MHz (kBps / 8). The OPP core sets it with every rate change;
+ *    msm #42 drops it while the GPU is powered down and drops a4xx's fixed 4.8 GB/s vote.
+ *  - the display: MDSS votes lumia,mdp-peak-kBps while powered (msm #42; upstream 400 MB/s), and DPU adds its
+ *    own vote per frame setup (peak: the catalog's min_dram_ib, 800 MB/s). The floor: 1440 x 2560 x 60 Hz x
+ *    4 bytes = 0.88 GB/s, x1.05 (vendor qcom,mdss-clk-factor) x1.5 margin = 1.4 GB/s, rounded up to 1.6 GB/s =
+ *    DDR 200 MHz. Bus test 1: 150 MHz ran the desktop without display errors.
+ * Every consumer of these providers must probe (msm.ko after qnoc-msm8992.ko) before anything leaves the
+ * boot maximum; lumia-display loads the provider first whenever the device tree has it.
+ */
+/dts-v1/;
+/plugin/;
+
+#include "lumia,msm8992-icc.h"
+
+&{/} {
+	lumia_bimc: interconnect-bimc {
+		compatible = "lumia,msm8992-bimc";
+		#interconnect-cells = <1>;
+	};
+
+	lumia_mnoc: interconnect-mnoc {
+		compatible = "lumia,msm8992-mnoc";
+		#interconnect-cells = <1>;
+	};
+
+	/* The CPU's path to DDR (qnoc-msm8992.ko: fixed vote cpu_kbps, 0 by default; load-based in step 2) */
+	cpu-bw {
+		compatible = "lumia,msm8992-cpu-bw";
+		interconnects = <&lumia_bimc MSM8992_BIMC_MAS_APPS_PROC &lumia_bimc MSM8992_BIMC_SLV_EBI>;
+	};
+};
+
+&gpu {
+	interconnects = <&lumia_bimc MSM8992_BIMC_MAS_OXILI &lumia_bimc MSM8992_BIMC_SLV_EBI>;
+	interconnect-names = "gfx-mem";
+};
+
+&gpu_opp_table {
+	opp-180000000 {
+		opp-peak-kBps = <2400000>;
+	};
+	opp-300000000 {
+		opp-peak-kBps = <3680000>;
+	};
+	opp-367000000 {
+		opp-peak-kBps = <4376000>;
+	};
+	opp-450000000 {
+		opp-peak-kBps = <5528000>;
+	};
+	opp-490000000 {
+		opp-peak-kBps = <6216000>;
+	};
+	opp-600000000 {
+		opp-peak-kBps = <7448000>;
+	};
+};
+
+&mdss {
+	interconnects = <&lumia_mnoc MSM8992_MNOC_MAS_MDP_P0 &lumia_bimc MSM8992_BIMC_SLV_EBI>;
+	interconnect-names = "mdp0-mem";
+	lumia,mdp-peak-kBps = <1600000>;
+};

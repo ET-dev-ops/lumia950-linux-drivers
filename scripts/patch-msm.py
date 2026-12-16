@@ -1924,3 +1924,106 @@ edit('msm_gpu.c',
      '\t\tdev_pm_opp_set_rate(&gpu->pdev->dev, 27000000);\n'
      '\telse if (gpu->core_clk && READ_ONCE(lumia_idle_low))\t/* Lumia #41 */\n'
      '\t\tlumia_clk_low(gpu);\n')
+
+# 42. Memory clock scaling, step 1 (2026-12-16; design in HANDOFF, GPU power management item 3). With
+#     talkman-memscale.dtb the GPU and MDSS are consumers of qnoc-msm8992.ko's interconnect providers:
+#     - GPU: the OPP table carries opp-peak-kBps (vendor kgsl bus levels), so the OPP core votes the DDR
+#       bandwidth with every rate change. a4xx's fixed vote (fast_rate x 8 = 4.8 GB/s, never changed) would
+#       hold DDR at 691 MHz, so it is skipped when the OPP table has bandwidth. #41 lowers the held core clock
+#       with clk_set_rate() at power-down, past the OPP core, so the bandwidth would stay; here the OPP table is
+#       disabled at power-down (rate 0: the OPP core votes 0 on every path, the clock is not touched) and
+#       enabled again at power-up (the same rate: the clock framework sends nothing, the OPP core votes again).
+#       msm.lumia_bw_off_count / lumia_bw_fails count it.
+#     - Display (DPU, #4): MDSS votes 400 MB/s peak while powered; DPU adds its own vote per frame setup (average
+#       from the planes, peak = the catalog's min_dram_ib, 800 MB/s = DDR 100 MHz) and 0 when suspended. With
+#       "lumia,mdp-peak-kBps" on the MDSS node, MDSS votes that value instead while powered (0 when not): a floor
+#       of 1.6 GB/s = DDR 200 MHz, inside the margin bus test 1 ran without display errors (150 MHz).
+#     Without these DT properties (talkman-gpu.dtb, talkman-display.dtb) nothing changes.
+edit('msm_gpu.c',
+     'static bool lumia_idle_low = true;\t/* Lumia #41 */\n',
+     'static bool lumia_opp_bw;\t/* Lumia #42: the GPU OPP table votes DDR bandwidth */\n'
+     'static bool lumia_bw_dropped;\n'
+     'static unsigned int lumia_bw_off_count, lumia_bw_fails;\n'
+     'module_param(lumia_bw_off_count, uint, 0444);\n'
+     'module_param(lumia_bw_fails, uint, 0444);\n'
+     '\n'
+     'static bool lumia_opp_has_bw(struct device *dev)\n'
+     '{\n'
+     '\tunsigned int bw = 0;\n'
+     '\tstruct dev_pm_opp *opp = dev_pm_opp_find_bw_ceil(dev, &bw, 0);\n'
+     '\n'
+     '\tif (IS_ERR(opp))\n'
+     '\t\treturn false;\n'
+     '\tdev_pm_opp_put(opp);\n'
+     '\treturn true;\n'
+     '}\n'
+     '\n'
+     'static void lumia_bw_off(struct msm_gpu *gpu)\n'
+     '{\n'
+     '\tif (!lumia_opp_bw || lumia_bw_dropped)\n'
+     '\t\treturn;\n'
+     '\tif (dev_pm_opp_set_rate(&gpu->pdev->dev, 0)) {\t/* rate 0: bandwidth 0 on every path, clock untouched */\n'
+     '\t\tlumia_bw_fails++;\n'
+     '\t\treturn;\n'
+     '\t}\n'
+     '\tlumia_bw_dropped = true;\n'
+     '\tif (lumia_bw_off_count++ == 0)\n'
+     '\t\tdev_info(&gpu->pdev->dev, "Lumia GPU: powered down, DDR bandwidth vote 0 until power-up (#42)\\n");\n'
+     '}\n'
+     '\n'
+     'static void lumia_bw_on(struct msm_gpu *gpu)\n'
+     '{\n'
+     '\tunsigned long rate = clk_get_rate(gpu->core_clk);\n'
+     '\n'
+     '\tif (!lumia_bw_dropped)\n'
+     '\t\treturn;\n'
+     '\tlumia_bw_dropped = false;\n'
+     '\tif (dev_pm_opp_set_rate(&gpu->pdev->dev, rate)) {\t/* same rate: only the bandwidth is voted again */\n'
+     '\t\tlumia_bw_fails++;\n'
+     '\t\tdev_warn_ratelimited(&gpu->pdev->dev, "Lumia GPU: bandwidth vote for %lu Hz failed at power-up\\n", rate);\n'
+     '\t}\n'
+     '}\n'
+     '\n'
+     'static bool lumia_idle_low = true;\t/* Lumia #41 */\n')
+edit('msm_gpu.c',
+     '\t\t\tWRITE_ONCE(lumia_held_gpu, gpu);\n',
+     '\t\t\tWRITE_ONCE(lumia_held_gpu, gpu);\n'
+     '\t\t\tlumia_opp_bw = lumia_opp_has_bw(&gpu->pdev->dev);\t/* Lumia #42 */\n'
+     '\t\t\tif (lumia_opp_bw)\n'
+     '\t\t\t\tdev_info(&gpu->pdev->dev, "Lumia GPU: the OPP table votes DDR bandwidth per level (#42)\\n");\n')
+edit('msm_gpu.c',
+     '\t\t\tlumia_clk_restore(gpu);\t/* Lumia #41 */\n',
+     '\t\t\tlumia_clk_restore(gpu);\t/* Lumia #41 */\n'
+     '\t\t\tlumia_bw_on(gpu);\t/* Lumia #42 */\n')
+edit('msm_gpu.c',
+     '\telse if (gpu->core_clk && READ_ONCE(lumia_idle_low))\t/* Lumia #41 */\n\t\tlumia_clk_low(gpu);\n',
+     '\telse if (gpu->core_clk && READ_ONCE(lumia_idle_low))\t/* Lumia #41 */\n\t\tlumia_clk_low(gpu);\n'
+     '\tif (gpu->core_clk && lumia_core_held)\t/* Lumia #42 */\n'
+     '\t\tlumia_bw_off(gpu);\n')
+edit('adreno/a4xx_gpu.c',
+     '\ticc_set_bw(icc_path, 0, Bps_to_icc(gpu->fast_rate) * 8);\n'
+     '\ticc_set_bw(ocmem_icc_path, 0, Bps_to_icc(gpu->fast_rate) * 8);\n',
+     '\t{\t/* Lumia #42: no fixed vote when the OPP table votes per level */\n'
+     '\t\tstruct dev_pm_opp *lumia_opp = dev_pm_opp_find_bw_ceil(&pdev->dev, &(unsigned int){ 0 }, 0);\n'
+     '\n'
+     '\t\tif (IS_ERR(lumia_opp)) {\n'
+     '\t\t\ticc_set_bw(icc_path, 0, Bps_to_icc(gpu->fast_rate) * 8);\n'
+     '\t\t\ticc_set_bw(ocmem_icc_path, 0, Bps_to_icc(gpu->fast_rate) * 8);\n'
+     '\t\t} else {\n'
+     '\t\t\tdev_pm_opp_put(lumia_opp);\n'
+     '\t\t\tdev_info(&pdev->dev, "Lumia: no fixed gfx-mem vote, the GPU OPP table votes DDR bandwidth (#42)\\n");\n'
+     '\t\t}\n'
+     '\t}\n')
+edit('msm_mdss.c',
+     'static int msm_mdss_parse_data_bus_icc_path(struct device *dev,\n',
+     'static u32 lumia_mdp_peak_kbps;\t/* Lumia #42: DT lumia,mdp-peak-kBps, voted while MDSS is powered */\n'
+     '\n'
+     'static int msm_mdss_parse_data_bus_icc_path(struct device *dev,\n')
+edit('msm_mdss.c',
+     '\tmsm_mdss->num_mdp_paths = 1;\n',
+     '\tmsm_mdss->num_mdp_paths = 1;\n'
+     '\tif (!of_property_read_u32(dev->of_node, "lumia,mdp-peak-kBps", &lumia_mdp_peak_kbps))\t/* Lumia #42 */\n'
+     '\t\tdev_info(dev, "Lumia: MDSS votes %u kBps peak to DDR while powered (#42)\\n", lumia_mdp_peak_kbps);\n')
+edit('msm_mdss.c',
+     '\t\ticc_set_bw(msm_mdss->mdp_path[i], 0, Bps_to_icc(MIN_IB_BW));\n',
+     '\t\ticc_set_bw(msm_mdss->mdp_path[i], 0, lumia_mdp_peak_kbps ?: Bps_to_icc(MIN_IB_BW));\t/* Lumia #42 */\n')

@@ -15,6 +15,9 @@
 # Battery and charger driver (PMI8994)
 !/battery/
 
+# Interconnect driver (MSM8992 memory clock scaling)
+!/interconnect/
+
 # Boot menu (the EFI binaries stay local)
 !/boot/
 /boot/*

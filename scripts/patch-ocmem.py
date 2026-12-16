@@ -217,7 +217,7 @@ edit('#include <linux/sizes.h>\n',
 edit('static int ocmem_dev_probe(struct platform_device *pdev)\n',
      'static struct ocmem *lumia_ocmem;\t/* Lumia: the MSM8992 instance, for lumia_rpm_khz */\n'
      '\n'
-     'static int lumia_rpm_ocmem_vote(struct ocmem *ocmem, unsigned long khz)\n'
+     'static int lumia_rpm_clk_vote(struct ocmem *ocmem, u32 type, u32 id, const char *name, unsigned long khz)\n'
      '{\n'
      '\tstruct { __le32 key, nbytes, value; } req;\n'
      '\tstruct of_phandle_args spec;\n'
@@ -246,13 +246,17 @@ edit('static int ocmem_dev_probe(struct platform_device *pdev)\n',
      '\treq.key = cpu_to_le32(QCOM_RPM_SMD_KEY_RATE);\n'
      '\treq.nbytes = cpu_to_le32(sizeof(u32));\n'
      '\treq.value = cpu_to_le32(khz);\n'
-     '\tret = qcom_rpm_smd_write(rpm, QCOM_SMD_RPM_ACTIVE_STATE, QCOM_SMD_RPM_MEM_CLK, 2, &req, sizeof(req));\n'
+     '\tret = qcom_rpm_smd_write(rpm, QCOM_SMD_RPM_ACTIVE_STATE, type, id, &req, sizeof(req));\n'
      '\tif (!ret)\n'
-     '\t\tret2 = qcom_rpm_smd_write(rpm, QCOM_SMD_RPM_SLEEP_STATE, QCOM_SMD_RPM_MEM_CLK, 2, &req, sizeof(req));\n'
+     '\t\tret2 = qcom_rpm_smd_write(rpm, QCOM_SMD_RPM_SLEEP_STATE, type, id, &req, sizeof(req));\n'
      '\tput_device(&rpmcc->dev);\n'
-     '\tdev_info(ocmem->dev, "Lumia: RPM /clk/ocmem (clk2 id 2) = %lu kHz: active set %d, sleep set %d\\n",\n'
-     '\t\t khz, ret, ret2);\n'
+     '\tdev_info(ocmem->dev, "Lumia: RPM %s = %lu kHz: active set %d, sleep set %d\\n", name, khz, ret, ret2);\n'
      '\treturn ret ? ret : ret2;\n'
+     '}\n'
+     '\n'
+     'static int lumia_rpm_ocmem_vote(struct ocmem *ocmem, unsigned long khz)\n'
+     '{\n'
+     '\treturn lumia_rpm_clk_vote(ocmem, QCOM_SMD_RPM_MEM_CLK, 2, "/clk/ocmem (clk2 id 2)", khz);\n'
      '}\n'
      '\n'
      'static int lumia_rpm_khz_set(const char *val, const struct kernel_param *kp)\n'
@@ -303,5 +307,64 @@ edit('\t\tWRITE_ONCE(lumia_ocmem, ocmem);\n\n\treturn 0;\n',
      '\t}\n'
      '\n\treturn 0;\n')
 
+# 19. Bus clock test (2026-12-16, after GPU power management). clk-smd-rpm's handoff also leaves every other RPM
+#     clock at INT_MAX (active and sleep set), and nothing lowers them: no MSM8992 interconnect provider, no
+#     consumers. RPM image: clk1 id 0/1/2/3 = NPA /clk/pnoc, /clk/snoc, /clk/cnoc, /clk/mmnoc_ahb; clk2 id 0 =
+#     /clk/bimc; "ipa" id 0 = /clk/ipa; "ce" id 0/1 = /clk/ce1, /clk/ce2 (resource setup at 0x10247a). Its clock
+#     tables (DAL props 0x198590: gcc_sys_noc_axi_clk, gcc_cfg_noc_ahb_clk, gcc_periph_noc_ahb_clk,
+#     mmss_mmssnoc_ahb_clk, gcc_ipa_clk, gcc_ce1/2_clk; the DDR plan at 0x191748) give the levels below, so the
+#     handoff puts SNOC at 240 MHz, the top CX corner. ocmem.lumia_rpm_bus (write-only) takes "NAME KHZ" and sends
+#     #17's request (key "KHz", active and sleep set) to that resource. Only the RPM's own levels and 2147483647
+#     (the handoff value) are accepted: never 0 (a bus clock off). Same RPM handle check as #17.
+edit('static int ocmem_dev_probe(struct platform_device *pdev)\n',
+     'static const struct lumia_rpm_bus {\t/* Lumia #19 */\n'
+     '\tconst char *name, *res;\n'
+     '\tu32 type, id;\n'
+     '\tu32 khz[10];\t/* the RPM\'s levels, 0-terminated */\n'
+     '} lumia_rpm_buses[] = {\n'
+     '\t{ "pnoc", "/clk/pnoc (clk1 id 0)", QCOM_SMD_RPM_BUS_CLK, 0, { 19200, 37500, 50000, 75000, 100000 } },\n'
+     '\t{ "snoc", "/clk/snoc (clk1 id 1)", QCOM_SMD_RPM_BUS_CLK, 1,\n'
+     '\t  { 19200, 50000, 100000, 150000, 171430, 200000, 240000 } },\n'
+     '\t{ "cnoc", "/clk/cnoc (clk1 id 2)", QCOM_SMD_RPM_BUS_CLK, 2, { 19200, 37500, 75000 } },\n'
+     '\t{ "mmnoc_ahb", "/clk/mmnoc_ahb (clk1 id 3)", QCOM_SMD_RPM_BUS_CLK, 3, { 19200, 40000, 60000, 80000 } },\n'
+     '\t{ "bimc", "/clk/bimc (clk2 id 0)", QCOM_SMD_RPM_MEM_CLK, 0,\n'
+     '\t  { 100000, 150000, 200000, 300000, 460800, 547200, 691200, 777600, 931200 } },\n'
+     '\t{ "ipa", "/clk/ipa (ipa id 0)", QCOM_SMD_RPM_IPA_CLK, 0, { 19200, 37500, 75000, 150000 } },\n'
+     '\t{ "ce1", "/clk/ce1 (ce id 0)", QCOM_SMD_RPM_CE_CLK, 0, { 19200, 42860, 85710, 171430 } },\n'
+     '\t{ "ce2", "/clk/ce2 (ce id 1)", QCOM_SMD_RPM_CE_CLK, 1, { 19200, 42860, 85710, 171430 } },\n'
+     '};\n'
+     '\n'
+     'static int lumia_rpm_bus_set(const char *val, const struct kernel_param *kp)\n'
+     '{\n'
+     '\tstruct ocmem *ocmem = READ_ONCE(lumia_ocmem);\n'
+     '\tconst struct lumia_rpm_bus *b;\n'
+     '\tchar name[16];\n'
+     '\tunsigned long khz;\n'
+     '\tint i, j;\n'
+     '\n'
+     '\tif (!ocmem)\n'
+     '\t\treturn -ENODEV;\n'
+     '\tif (sscanf(val, "%15s %lu", name, &khz) != 2)\n'
+     '\t\treturn -EINVAL;\n'
+     '\tfor (i = 0; i < ARRAY_SIZE(lumia_rpm_buses); i++) {\n'
+     '\t\tb = &lumia_rpm_buses[i];\n'
+     '\t\tif (strcmp(name, b->name))\n'
+     '\t\t\tcontinue;\n'
+     '\t\tfor (j = 0; j < ARRAY_SIZE(b->khz) && b->khz[j]; j++)\n'
+     '\t\t\tif (khz == b->khz[j])\n'
+     '\t\t\t\tbreak;\n'
+     '\t\tif (khz != INT_MAX && (j == ARRAY_SIZE(b->khz) || !b->khz[j]))\n'
+     '\t\t\treturn -EINVAL;\n'
+     '\t\treturn lumia_rpm_clk_vote(ocmem, b->type, b->id, b->res, khz);\n'
+     '\t}\n'
+     '\treturn -EINVAL;\n'
+     '}\n'
+     '\n'
+     'static const struct kernel_param_ops lumia_rpm_bus_ops = { .set = lumia_rpm_bus_set };\n'
+     'module_param_cb(lumia_rpm_bus, &lumia_rpm_bus_ops, NULL, 0200);\n'
+     'MODULE_PARM_DESC(lumia_rpm_bus, "Lumia: \\"NAME KHZ\\": RPM vote for pnoc, snoc, cnoc, mmnoc_ahb, bimc, ipa, ce1 or ce2 (its levels, or 2147483647 = the boot value)");\n'
+     '\n'
+     'static int ocmem_dev_probe(struct platform_device *pdev)\n')
+
 open(path, 'w', encoding='utf-8').write(src)
-print('patch-ocmem: 21 edits applied')
+print('patch-ocmem: 22 edits applied')

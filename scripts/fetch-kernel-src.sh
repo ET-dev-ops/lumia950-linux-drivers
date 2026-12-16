@@ -1,24 +1,61 @@
 #!/bin/sh
-# Stream linux-7.3.8 from kernel.org and keep only the directories needed for the display/GPU work.
+# Stream linux-7.3.8 from kernel.org and keep only the directories needed for the display/GPU work
+# (and, since 2026-12-16, the interconnect/OPP/devfreq/soc sources for memory clock scaling).
 set -eu
 K=/tmp/lumia-ksrc
 rm -rf $K && mkdir -p $K && cd $K
-# Resumable: on 2026-12-15 the link ran at about 120 KiB/s and the 155 MiB file outlasted one 30-minute curl.
-# A partial /tmp/linux-7.3.8.tar.xz from an interrupted run is continued, not fetched again.
-for try in 1 2 3 4 5; do
-    curl -fsSL --max-time 1800 -C - https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.8.tar.xz \
-        -o /tmp/linux-7.3.8.tar.xz && break
-    echo "download interrupted (try $try, $(stat -c %s /tmp/linux-7.3.8.tar.xz) bytes so far): resuming" >&2
-    [ $try = 5 ] && exit 1
-done
+# Resumable and parallel: on 2026-12-15 the link ran at about 120 KiB/s; on 2026-12-16 one connection got
+# 14-27 KiB/s while six together got about 115 KiB/s. A partial /tmp/linux-7.3.8.tar.xz from an interrupted run is
+# kept as the first part; the rest comes in NP byte ranges (each resumed on its own), then is appended in order.
+URL=https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.8.tar.xz
+F=/tmp/linux-7.3.8.tar.xz
+NP=12
+PD=/tmp/lumia-kparts
+LEN=$(curl -fsSIL --max-time 60 $URL | tr -d '\r' | awk 'tolower($1) == "content-length:" { n = $2 } END { print n }')
+[ -n "$LEN" ] && [ "$LEN" -gt 100000000 ] || { echo "no content length for $URL" >&2; exit 1; }
+touch $F
+HAVE=$(stat -c %s $F)
+if [ "$HAVE" -lt "$LEN" ]; then
+    mkdir -p $PD
+    CH=$(( (LEN - HAVE + NP - 1) / NP ))
+    getpart() {    # index start end: append the missing bytes of one range to its part file, retrying
+        local f=$PD/part.$1 got try
+        touch $f
+        for try in $(seq 1 30); do
+            got=$(stat -c %s $f)
+            [ $got -ge $(( $3 - $2 + 1 )) ] && return 0
+            curl -fsS --max-time 900 -r $(( $2 + got ))-$3 $URL >> $f || sleep 5
+        done
+        [ $(stat -c %s $f) -ge $(( $3 - $2 + 1 )) ]
+    }
+    [ -f $PD/layout ] && [ "$(cat $PD/layout)" != "$HAVE $LEN $NP" ] && rm -f $PD/part.* $PD/layout
+    echo "$HAVE $LEN $NP" > $PD/layout
+    echo "downloading bytes $HAVE..$((LEN - 1)) of $LEN in $NP parallel ranges"
+    pids=""
+    for i in $(seq 0 $((NP - 1))); do
+        st=$(( HAVE + i * CH )); en=$(( st + CH - 1 )); [ $en -ge $LEN ] && en=$(( LEN - 1 ))
+        [ $st -lt $LEN ] || continue
+        getpart $i $st $en & pids="$pids $!"
+    done
+    bad=0; for p in $pids; do wait $p || bad=1; done
+    [ $bad = 0 ] || { echo "a range did not complete: run again to resume" >&2; exit 1; }
+    for i in $(seq 0 $((NP - 1))); do [ -f $PD/part.$i ] && cat $PD/part.$i >> $F; done
+    rm -rf $PD
+fi
+[ "$(stat -c %s $F)" = "$LEN" ] || { echo "size $(stat -c %s $F), expected $LEN: delete $F and run again" >&2; exit 1; }
 curl -fsSL --max-time 120 https://cdn.kernel.org/pub/linux/kernel/v7.x/sha256sums.asc -o /tmp/k-sha256sums.asc
 want=$(grep ' linux-7.3.8.tar.xz$' /tmp/k-sha256sums.asc | cut -d' ' -f1)
-have=$(sha256sum /tmp/linux-7.3.8.tar.xz | cut -d' ' -f1)
+have=$(sha256sum $F | cut -d' ' -f1)
 echo "sha256 kernel.org list: $want"
 echo "sha256 downloaded     : $have"
 [ -n "$want" ] && [ "$want" = "$have" ] || { echo "CHECKSUM MISMATCH" >&2; exit 1; }
 tar -xJf /tmp/linux-7.3.8.tar.xz --wildcards \
     'linux-7.3.8/drivers/clk/qcom/*' \
+    'linux-7.3.8/drivers/interconnect/*' \
+    'linux-7.3.8/drivers/opp/*' \
+    'linux-7.3.8/drivers/devfreq/*' \
+    'linux-7.3.8/drivers/soc/qcom/*' \
+    'linux-7.3.8/drivers/mmc/host/sdhci-msm.c' \
     'linux-7.3.8/drivers/gpu/drm/msm/*' \
     'linux-7.3.8/drivers/gpu/drm/panel/*' \
     'linux-7.3.8/drivers/gpu/drm/drm_*' \

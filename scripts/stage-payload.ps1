@@ -18,6 +18,7 @@ $src = @{ 'initramfs-lumia.img' = "$Out\initramfs-lumia.img"; 'payload\overlay.t
           'payload\overlay.version' = "$Out\overlay.version"; 'payload\modules.tar' = "$Out\modules.tar"
           'dtbs\qcom\talkman-display.dtb' = "$Out\dtbs\talkman-display.dtb"
           'dtbs\qcom\talkman-gpu.dtb' = "$Out\dtbs\talkman-gpu.dtb"
+          'dtbs\qcom\talkman-memscale.dtb' = "$Out\dtbs\talkman-memscale.dtb"
           'dtbs\qcom\talkman-i2c-pio.dtb' = "$Out\dtbs\talkman-i2c-pio.dtb" }
 foreach ($f in $Files) {
     $s = if ($src.ContainsKey($f)) { $src[$f] } else { Join-Path $Out (Split-Path $f -Leaf) }
