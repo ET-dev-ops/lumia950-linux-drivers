@@ -1,0 +1,62 @@
+#!/bin/bash
+# Battery driver at boot (lumia-battery.service, before UPower): loads lumia-pmi8994-battery.ko (status of the
+# PMI8994 charger and fuel gauge: power supplies "battery", "usb", "wireless"; no charger setting is changed) when
+# the device tree has its node (talkman-gpu.dtb). D:\linux\nobattery.flag keeps it unloaded; D:\linux\nobattsram.flag
+# loads it without the fuel gauge memory reads (voltage, current, temperature); D:\linux\nocharger.flag loads it
+# without changing charger settings (float voltage, charge current, USB input limit). The flags stay until removed.
+# Logs to D:\linux\logs\batt-*.txt: the load, the power supplies, UPower's view 2 minutes later, and (charger
+# survey) the power supplies every 30 s for 10 minutes, with the driver's input lines (detection, input limit).
+# Usage: lumia-battery [check LOG | watch LOG]
+set -u
+B=/mnt/lumiaboot/linux
+K=/usr/local/lib/lumia/lumia-pmi8994-battery.ko
+N=/proc/device-tree/soc@0/spmi@fc4cf000/pmic@2/battery@1000
+supplies() {
+    local p
+    for p in /sys/class/power_supply/*; do
+        [ -e "$p/uevent" ] && echo "  $(basename $p): $(tr '\n' ' ' < $p/uevent)"
+    done
+}
+if [ "${1:-}" = watch ]; then
+    exec >> "$2" 2>&1
+    for i in $(seq 20); do
+        sleep 30
+        echo "== watch at $(cut -d' ' -f1 /proc/uptime) s"
+        for p in battery usb; do
+            [ -e /sys/class/power_supply/$p/uevent ] &&
+                echo "  $p: $(grep -E 'STATUS|ONLINE|VOLTAGE_NOW|CURRENT_NOW|POWER_NOW|CAPACITY=|TEMP|INPUT_CURRENT|USB_TYPE' /sys/class/power_supply/$p/uevent | sed 's/POWER_SUPPLY_//' | tr '\n' ' ')"
+        done
+        dmesg | grep -E 'pmi8994-battery.*(input|fuel gauge|status|float|fast-charge|interrupt|charging)' | awk -v t="${T:-0}" '{ s = substr($0, 2, index($0, "]") - 2) + 0; if (s > t) print }'
+        grep -i -E 'lumia-battery' /proc/interrupts | tr -s ' ' | sed 's/^/  irq:/'
+        T=$(cut -d' ' -f1 /proc/uptime)
+        sync "$2"
+    done
+    exit 0
+fi
+if [ "${1:-}" = check ]; then
+    exec >> "$2" 2>&1
+    echo "== check at $(cut -d' ' -f1 /proc/uptime) s"
+    supplies
+    upower -d 2>&1 | grep -v -E '^\s*$' | head -n 60
+    grep -i -E 'lumia-battery' /proc/interrupts | tr -s ' '
+    dmesg | grep -i 'pmi8994-battery\|lumia-pmi8994' | tail -n 10
+    sync "$2"
+    exit 0
+fi
+LOG=/dev/null
+[ -d $B/logs ] && LOG=$B/logs/batt-$(date +%Y%m%d-%H%M%S).txt
+exec > >(tee -a "$LOG") 2>&1
+echo "lumia-battery $(date +%T), uptime $(cut -d' ' -f1 /proc/uptime) s"
+if [ -f $B/nobattery.flag ]; then echo "nobattery.flag: driver not loaded"; exit 0; fi
+if [ ! -d $N ]; then echo "no battery node in this device tree ($N): driver not loaded"; exit 0; fi
+OPT=
+[ -f $B/nobattsram.flag ] && { OPT=sram=0; echo "nobattsram.flag: no fuel gauge memory reads"; }
+[ -f $B/nocharger.flag ] && { OPT="$OPT charger=0"; echo "nocharger.flag: charger settings left alone"; }
+lsmod | grep -q '^lumia_pmi8994_battery ' || { insmod $K $OPT; echo "insmod $OPT rc=$?"; }
+sleep 3	# the first fuel gauge memory read runs 2 s after probe
+dmesg | grep -i 'pmi8994-battery\|lumia-pmi8994' | tail -n 10
+supplies
+sync "$LOG" 2>/dev/null
+[ "$LOG" != /dev/null ] && systemd-run --unit=lumia-battery-check --on-active=120 /usr/local/sbin/lumia-battery check "$LOG" >/dev/null 2>&1
+[ "$LOG" != /dev/null ] && systemd-run --unit=lumia-battery-watch /usr/local/sbin/lumia-battery watch "$LOG" >/dev/null 2>&1
+exit 0

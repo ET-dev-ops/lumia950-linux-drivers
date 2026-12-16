@@ -69,12 +69,16 @@ ln -sf /etc/systemd/system/lumia-mdss-dump.service etc/systemd/system/multi-user
 ln -sf /etc/systemd/system/lumia-dsi-dump.service  etc/systemd/system/multi-user.target.wants/
 ln -sf /etc/systemd/system/lumia-kmstest.service   etc/systemd/system/multi-user.target.wants/
 ln -sf /etc/systemd/system/lumia-display.service   etc/systemd/system/multi-user.target.wants/
+ln -sf /etc/systemd/system/lumia-battery.service   etc/systemd/system/multi-user.target.wants/
 # Display bring-up modules, kept out of the module tree so nothing autoloads them; lumia-kmstest loads them.
 mkdir -p usr/local/lib/lumia
 for k in mmcc-msm8994.ko panel-lumia-talkman.ko ubwc_config.ko msm.ko; do
     [ -f $OUT/$k ] || { echo "missing $OUT/$k" >&2; exit 1; }
     install -m 644 $OUT/$k usr/local/lib/lumia/$k
 done
+# Battery status driver (scripts/build-battery.sh; lumia-battery loads it)
+[ -f $OUT/lumia-pmi8994-battery.ko ] || { echo "missing $OUT/lumia-pmi8994-battery.ko" >&2; exit 1; }
+install -m 644 $OUT/lumia-pmi8994-battery.ko usr/local/lib/lumia/lumia-pmi8994-battery.ko
 # Adreno 418 microcode: a420 PM4/PFP from linux-firmware (not in the image). Binary: installed here, after the
 # CR-stripping pass over the overlay sources.
 mkdir -p usr/lib/firmware/qcom

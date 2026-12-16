@@ -243,6 +243,15 @@ if [ $PANELTEST = 1 ] && [ $ok = 1 ] && [ -d $B/logs ]; then
     systemd-run --unit=lumia-panel-test --no-block /usr/local/sbin/lumia-panel-test $B/logs $PANELMODE
     echo "panel test started (rc=$?): from 100 s after boot (log: paneltest-*.txt)"
 fi
+# Battery survey (D:\linux\battest.flag, one boot): lumia-battery-test reads the PMI8994 charger and fuel gauge
+# registers every 30 s for 6 minutes. Read-only.
+if [ -f $B/battest.flag ]; then
+    rm -f $B/battest.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    if [ -d $B/logs ]; then
+        systemd-run --unit=lumia-battery-test --no-block /usr/local/sbin/lumia-battery-test $B/logs
+        echo "battery survey started (rc=$?): 30 s to 6.5 min after boot (log: battery-*.txt)"
+    fi
+fi
 dmesg | grep -i -E 'msm|dpu|dsi|panel|talkman|mmcc|drm|fbcon|underflow|timeout' | tail -n 80
 sync "$LOG" 2>/dev/null
 exit 0

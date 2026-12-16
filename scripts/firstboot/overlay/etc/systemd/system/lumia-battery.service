@@ -1,0 +1,14 @@
+[Unit]
+Description=Lumia 950 battery: PMI8994 charger and fuel gauge status (lumia-pmi8994-battery.ko, read-only)
+After=mnt-lumiaboot.mount systemd-modules-load.service
+Wants=mnt-lumiaboot.mount
+Before=upower.service display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/lumia-battery
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target

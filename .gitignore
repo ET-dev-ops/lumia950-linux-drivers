@@ -12,6 +12,9 @@
 /display/talkman-panel-stock.xml
 /display/talkman-panel-uefi.xml
 
+# Battery and charger driver (PMI8994)
+!/battery/
+
 # Boot menu (the EFI binaries stay local)
 !/boot/
 /boot/*

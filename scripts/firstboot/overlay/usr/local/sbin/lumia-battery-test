@@ -1,0 +1,87 @@
+#!/bin/bash
+# Battery and charger survey, one boot (armed by D:\linux\battest.flag; lumia-display starts it as a transient
+# unit). Read-only: no PMIC register is written.
+# The Lumia 950's battery is run by the PMI8994 PMIC (SPMI slave 2, regmap 0-02): its switch-mode charger
+# (SMBCHG: CHGR 0x1000, OTG 0x1100, BAT_IF 0x1200, USB_CHGPTH 0x1300, DC_CHGPTH 0x1400, MISC 0x1600) and its fuel
+# gauge (FG_SOC 0x4000, FG_BATT 0x4100, FG_MEMIF 0x4400; its battery voltage and current ADC results are at
+# 0x4254/0x4255 in the BCL peripheral 0x4200). Peripherals and offsets from the Nexus 5X (bullhead, MSM8992 +
+# PMI8994) msm-pmi8994.dtsi and qpnp-fg.c. Windows runs both with Qualcomm's qcbattmngr8994; Linux 7.3.8 has no
+# driver for either. Every 30 s for 6 minutes this logs their registers through the regmap's debugfs file,
+# PM8994's VPH_PWR (the system voltage, close to the battery's) from the VADC, and the power-supply, extcon and USB
+# device states. The FG memory interface is read only up to 0x4447: its write and read data registers
+# (0x4448-0x444f; CFG 0x40, CTL 0x41, ADDR 0x42) can advance an access in progress when read.
+# Unplugging the USB cable for a minute in the middle shows the charger in both states.
+# Only addresses of peripherals that exist are read: survey 1 (2026-12-15) reset the phone within a second of
+# reading PMI8994 0x0000-0x0006, where there is no peripheral (likely the SPMI arbiter driver's search for an
+# unknown peripheral running past the arbiter's real channel table). The kernel already reads REVID (0x0100) at
+# probe, so that comes first; in the first sample each peripheral's name is logged and synced before it is read.
+# Usage: lumia-battery-test DIR
+set -u
+DIR=$1
+OUT=$DIR/battery-$(date +%Y%m%d-%H%M%S).txt
+exec > >(tee -a "$OUT") 2>&1
+up() { cut -d' ' -f1 /proc/uptime; }
+mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug
+R=/sys/kernel/debug/regmap/0-02/registers
+echo "lumia-battery-test $(date +%T), uptime $(up) s; regmaps: $(ls /sys/kernel/debug/regmap | tr '\n' ' ')"
+[ -r $R ] || { echo "no PMI8994 regmap ($R): nothing to read"; exit 1; }
+# Bytes per line of the debugfs file, "rrrr: vv\n" (16-bit registers, 8-bit values: 4 + 2 + 3): register N starts
+# at N * LL, so dd reads only the wanted ones (no probe read: offset 0 is an address with no peripheral).
+LL=9
+FIRST=1
+dump() {    # BASE COUNT NAME: 16 registers a row; the first address is checked against BASE
+    [ $FIRST = 1 ] && { echo "  reading $3 at $1 (+$2)"; sync "$OUT"; }
+    dd if=$R iflag=skip_bytes,count_bytes bs=4096 skip=$(($1 * LL)) count=$(($2 * LL)) 2>/dev/null |
+        awk -v want="$(printf %04x $1):" -v name="$3" '
+            NR == 1 && $1 != want { print "  " name ": offset mismatch (got " $1 " wanted " want ")"; bad = 1; exit }
+            (NR - 1) % 16 == 0 { if (row != "") print row; row = sprintf("  %-10s %s", name, $1) }
+            { row = row " " $2 }
+            END { if (!bad && row != "") print row }'
+}
+iio() {
+    local d f
+    for d in /sys/bus/iio/devices/iio:device*; do
+        [ -e "$d/name" ] || continue
+        printf '  iio %s:' "$(cat $d/name)"
+        for f in "$d"/in_*_input "$d"/in_*_raw; do
+            [ -r "$f" ] && printf ' %s=%s' "$(basename $f)" "$(cat $f 2>/dev/null)"
+        done
+        echo
+    done
+}
+states() {
+    local p
+    for p in /sys/class/power_supply/*; do
+        [ -e "$p/uevent" ] && echo "  power_supply $(basename $p): $(tr '\n' ' ' < $p/uevent)"
+    done
+    for p in /sys/class/extcon/*; do
+        [ -e "$p/state" ] && echo "  extcon $(basename $p) ($(cat $p/name 2>/dev/null)): $(tr '\n' ' ' < $p/state)"
+    done
+    for p in /sys/class/udc/*; do
+        [ -e "$p/state" ] && echo "  udc $(basename $p): $(cat $p/state)"
+    done
+}
+echo "power supplies: $(ls /sys/class/power_supply 2>&1 | tr '\n' ' ')"
+dmesg | grep -i -E 'smbchg|charg|batt|fuel|qpnp|pmi8994|vadc|extcon|bif' | tail -n 20
+sync "$OUT"
+for i in $(seq 0 12); do
+    at=$((30 + i * 30))
+    while [ "$(cut -d. -f1 /proc/uptime)" -lt $at ]; do sleep 1; done
+    echo "== sample $i at $(up) s ($(date +%T)); load $(cut -d' ' -f1-3 /proc/loadavg)"
+    states
+    iio
+    dump 0x0100 256 REVID
+    dump 0x1000 256 CHGR
+    dump 0x1100 256 OTG
+    dump 0x1200 256 BAT_IF
+    dump 0x1300 256 USB_CHGPTH
+    dump 0x1400 256 DC_CHGPTH
+    dump 0x1600 256 MISC
+    dump 0x4000 256 FG_SOC
+    dump 0x4100 256 FG_BATT
+    dump 0x4200 256 BCL
+    dump 0x4400 72 FG_MEMIF
+    FIRST=0
+    sync "$OUT"
+done
+echo "done at $(up) s"
