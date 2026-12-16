@@ -9,8 +9,14 @@
  *  - power levels 600/490/450/367/300/180/27 MHz, initial level 300 MHz;
  *  - GPU IOMMU 0xfdb10000 (secure id 18, context banks at 0xfdb18000+): not used, see below.
  *
- * The core clock source is the RPM's GFX3D clock (msm8994 rpmcc), so every rate change is an RPM request:
- * one operating point only (300 MHz, the vendor's initial level) until RPM requests are known to be reliable.
+ * The core clock source is the RPM's GFX3D clock (msm8994 rpmcc), so every rate change is an RPM request. The
+ * RPM runs it and the OCMEM clock as one clock at the higher vote, and Linux left OCMEM's vote at its maximum
+ * until ocmem.ko #18 (1 kHz, Windows' vote): before that the GPU ran at 600 MHz whatever it asked for. GPU
+ * clock test 3 measured every level below exactly, with the RPM setting VDD_GFX itself (945 mV at 600 MHz,
+ * 900/850/800/765 mV, 700 mV at 180 MHz). Operating points: the vendor levels down to 180 MHz. The vendor's
+ * 27 MHz is left out: this RPM's lowest level is 50 MHz (a 27 MHz request measured 50 MHz) at the same 700 mV as
+ * 180 MHz, so it saves no voltage and only slows the first frames after idle. msm devfreq (simple_ondemand)
+ * picks the level from the A418's busy counter (msm.ko #40).
  * The GX GDSC needs VDD_GFX (pmi8994 s2). Linux drives it directly over SPMI, but the RPM manages it too: it
  * reads 945 mV although Linux set the fixed 980 mV. GPU test 2: Linux switched it off at each GPU power-down,
  * and after the second time the RPM never answered again. Every normal boot also switches it off (regulator
@@ -64,8 +70,23 @@
 		gpu_opp_table: opp-table {
 			compatible = "operating-points-v2";
 
+			opp-180000000 {
+				opp-hz = /bits/ 64 <180000000>;
+			};
 			opp-300000000 {
 				opp-hz = /bits/ 64 <300000000>;
+			};
+			opp-367000000 {
+				opp-hz = /bits/ 64 <367000000>;
+			};
+			opp-450000000 {
+				opp-hz = /bits/ 64 <450000000>;
+			};
+			opp-490000000 {
+				opp-hz = /bits/ 64 <490000000>;
+			};
+			opp-600000000 {
+				opp-hz = /bits/ 64 <600000000>;
 			};
 		};
 	};

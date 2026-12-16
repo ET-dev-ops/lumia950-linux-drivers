@@ -1,0 +1,247 @@
+#!/bin/bash
+# GPU clock test, one boot (armed by D:\linux\gpuclock.flag, whose first word picks the mode; lumia-display starts
+# this as a transient unit on a boot whose GPU desktop started). Frequency scaling. Uses msm.lumia_gpu_clk (msm
+# patch #39): writing a vendor GPU level, in Hz or Hz / 1000, sends it to the RPM (the RPM gets Hz / 1000), then msm
+# measures the real GPU clock with the GPU's cycle counter and logs one "Lumia GPU clock:" line. VDD_GFX (pmi8994
+# s2) is read from the regulator summary (Linux reads the PMIC's voltage register; Linux itself only set it once at
+# boot: fixed 980 mV, always on). Nothing here lasts past this boot.
+#  levels (test 1, 2026-12-16): the vendor levels in Hz (the RPM gets kHz): 300, 180, 27, 300, then up 367, 450,
+#    490, 600 held 10 s each, stopping at a failed request, a GPU hang line, or >= 450 MHz with VDD_GFX not above
+#    its 300 MHz value; 40 requests 180/300; ends at 300 MHz. Result: the RPM answered every request, but the GPU
+#    counted 600 MHz at every level and VDD_GFX stayed 945 mV.
+#  units (test 2): the same levels divided by 1000, which the RPM gets as 300, 180, 27, 300, 367, 450, 490, 600:
+#    if this RPM firmware reads the gfx3d value in MHz, the GPU now follows them (every one is at or below the
+#    600 MHz it ran at), and VDD_GFX follows the clock. Stops at a failed request, a GPU hang line, or VDD_GFX more
+#    than 30 mV above its start. 40 requests "180"/"300"; ends with the boot's own request (300000000 Hz), so the
+#    GPU goes back to the clock it had. Result: no change either (600 MHz at every value).
+#  ocmem (test 3): the cause, from the RPM firmware: the GPU and OCMEM clocks are one RPM clock at the higher of
+#    the two votes, and on MSM8992 Linux leaves OCMEM's vote at clk-smd-rpm's handoff maximum (no consumer, no
+#    interconnect driver). Measures the GPU (600 MHz expected), sends the RPM /clk/ocmem = 1 kHz, Windows' vote
+#    (ocmem.lumia_rpm_khz, patch-ocmem.py #17), checks that the GPU drops to its own 300 MHz vote, then 180 (2 s),
+#    27, 300, and up 367, 450, 490, 600 (4 s each): stops at a failed request, a GPU hang line, or at >= 450 MHz
+#    with VDD_GFX neither above its 300 MHz value nor at its 600 MHz value from the start. 40 requests 180/300 MHz.
+#    Ends with the GPU's 300 MHz vote and the OCMEM vote back at its maximum: the GPU at 600 MHz, as the boot had.
+#    Result: the GPU followed every vote and the RPM set VDD_GFX per level (written for a boot without
+#    ocmem.ko #18; since #18 the boot already votes 1 kHz).
+#  scale (frequency scaling, ocmem.ko #18 + msm.ko #40 + the 6-level OPP table): devfreq on its own. Logs the
+#    boot's OCMEM vote and the devfreq setup, then devfreq level / VDD_GFX each second: 20 s idle desktop, 15 s
+#    full GL load (lumia-gl-test load, back to back), 15 s idle, 15 s load at 30 frames/s, 10 s idle; measures
+#    the real clock and both busy counters (PWR_1, RBBM_1) at idle and under each load (msm.lumia_gpu_clk=0:
+#    no rate change), and the devfreq transition table at the start and the end. Stops at a GPU hang line.
+#    The load's own log: gpuclock-load-*.txt. Each sample also gives the GPU's runtime PM state (a = powered,
+#    s = powered down); msm.ko #41 drops the clock to the lowest level while powered down (counts logged).
+#    Scaling test 1 (without #41): 600 MHz / 945 mV under full load, 180 MHz / 700 mV at 30 frames/s, both busy
+#    counters equal; but idle kept the level from before (600 MHz measured while devfreq showed 180).
+# Usage: lumia-gpuclock-test DIR [levels|units|ocmem|scale]
+set -u
+DIR=$1
+MODE=${2:-levels}
+OUT=$DIR/gpuclock-$(date +%Y%m%d-%H%M%S).txt
+exec > >(tee -a "$OUT") 2>&1
+P=/sys/module/msm/parameters/lumia_gpu_clk
+up() { cut -d' ' -f1 /proc/uptime; }
+say() { echo "$(up) s: $*"; echo "lumia-gpuclock-test: $*" > /dev/kmsg; sync "$OUT"; }
+vgfx() { awk '$1 == "s2" && $NF == "980mV" { sub("mV", "", $6); print $6 }' /sys/kernel/debug/regulator/regulator_summary; }
+rpmirq() { grep smd-edge /proc/interrupts | awk '{ s = 0; for (i = 2; i <= 7; i++) s += $i; print s }'; }
+hangs() { dmesg | grep -v -E 'lumia-gpu-test|lumia-gpuclock-test|raid6' | grep -c -i -E 'hangcheck|recover|gpu fault|page fault'; }
+lastclk() { dmesg | grep 'Lumia GPU clock:' | tail -n 1 | sed 's/.*Lumia GPU clock: //'; }
+measured() { dmesg | grep 'Lumia GPU clock:' | tail -n 1 | sed -E 's/.*measured ([0-9]+) kHz.*/\1/'; }
+V=0
+req() {    # Hz: request it, log the answer, the measured clock and VDD_GFX; returns the write's status
+    local rc
+    echo $1 > $P; rc=$?
+    sleep 0.5
+    V=$(vgfx)
+    say "$1 Hz: write rc=$rc | VDD_GFX ${V:-?} mV | RPM interrupts $(rpmirq) | GPU hang lines $(hangs) | $(lastclk)"
+    return $rc
+}
+held() {   # seconds: wait, 2 s at a time; returns 1 at the first new GPU hang line
+    local s
+    for s in $(seq 2 2 $1); do
+        sleep 2
+        [ "$(hangs)" = "$H0" ] || return 1
+    done
+    return 0
+}
+summary() {    # the last 40 "Lumia GPU clock:" lines: answered, measured against the value read as kHz and as MHz
+    dmesg | grep 'Lumia GPU clock:' | tail -n 40 |
+        sed -E 's/.*clock: ([0-9]+) Hz requested, the RPM gets ([0-9]+): .* \((-?[0-9]+)\) in ([0-9]+) us.*measured ([0-9]+) kHz.*/\2 \3 \4 \5/' |
+        awk '{ n++; if ($2 != 0) bad++; us += $3; if ($3 > mx) mx = $3
+               d = $4 - $1; if (d < 0) d = -d; if (d * 50 <= $1) k++
+               d = $4 - $1 * 1000; if (d < 0) d = -d; if (d * 50 <= $1 * 1000) m++ }
+             END { printf "  of the last %d: %d answered; measured within 2%% of the value read as kHz: %d, as MHz: %d; RPM answer avg %d us, max %d us\n", n, n - bad, k, m, us / (n ? n : 1), mx }'
+}
+stress() {     # Hz Hz: 20 times each, alternating
+    local fail=0 t0 t1 i
+    t0=$(date +%s%N)
+    for i in $(seq 1 20); do
+        echo $1 > $P || fail=$((fail + 1))
+        echo $2 > $P || fail=$((fail + 1))
+    done
+    t1=$(date +%s%N)
+    say "40 requests ($1/$2 Hz) in $(( (t1 - t0) / 1000000 )) ms (each includes a 100 ms measurement): $fail failed | RPM interrupts $(rpmirq) | GPU hang lines $(hangs)"
+    summary
+}
+
+echo "lumia-gpuclock-test $(date +%T), uptime $(up) s, mode $MODE"
+sync "$OUT"
+for i in $(seq 1 90); do
+    pgrep -x plasmashell > /dev/null && break
+    sleep 2
+done
+sleep 30    # let the session settle
+[ -w $P ] || { say "no msm.lumia_gpu_clk: msm.ko without patch #39, nothing tested"; exit 1; }
+say "start ($MODE): regulator summary s2 lines: $(grep -E '^ *s2 ' /sys/kernel/debug/regulator/regulator_summary | tr -s ' ' | tr '\n' ';')"
+for d in /sys/class/devfreq/*; do
+    [ -e "$d/cur_freq" ] && say "devfreq $(basename $d): governor $(cat $d/governor) cur $(cat $d/cur_freq) min $(cat $d/min_freq) max $(cat $d/max_freq) available $(cat $d/available_frequencies)"
+done
+H0=$(hangs)
+
+if [ "$MODE" = scale ]; then
+    D=$(ls -d /sys/class/devfreq/*.gpu 2>/dev/null | head -n 1)
+    G=/usr/local/bin/lumia-gl-test
+    say "OCMEM vote at boot: $(dmesg | grep -E 'RPM /clk/ocmem|lumia_boot_vote' | tail -n 1 | sed 's/.*Lumia: //')"
+    [ -n "$D" ] || { say "no GPU devfreq device: nothing tested"; exit 1; }
+    [ -x $G ] || { say "no $G: nothing tested"; exit 1; }
+    say "devfreq $(basename $D): governor $(cat $D/governor), available $(cat $D/available_frequencies), min $(cat $D/min_freq), max $(cat $D/max_freq)"
+    meas() {    # label: measure only (msm.lumia_gpu_clk=0): real clock and both busy counters over 100 ms
+        echo 0 > $P
+        say "measured ($1): devfreq $(( $(cat $D/cur_freq) / 1000000 )) MHz, VDD_GFX $(vgfx) mV | $(lastclk | sed 's/.*measured/measured/')"
+    }
+    rs() { case "$(cat $D/device/power/runtime_status 2>/dev/null)" in active) echo a;; suspended) echo s;; *) echo '?';; esac; }
+    lows() { echo "power-down drops $(cat /sys/module/msm/parameters/lumia_idle_low_count 2>/dev/null || echo '?'), failed requests $(cat /sys/module/msm/parameters/lumia_idle_low_fails 2>/dev/null || echo '?')"; }
+    samples() {    # label seconds: devfreq MHz / VDD_GFX mV / GPU powered (a) or down (s), once a second
+        local i line=""
+        for i in $(seq 1 $2); do
+            sleep 1
+            line="$line $(( $(cat $D/cur_freq) / 1000000 ))/$(vgfx)/$(rs)"
+        done
+        say "$1, MHz/mV/state each second:$line | RPM interrupts $(rpmirq) | GPU hang lines $(hangs) | $(lows)"
+    }
+    loadrun() {    # label seconds interval_ms: GL load in the background, measure at 5 s, sample the rest
+        local L=$DIR/gpuclock-load-$(date +%H%M%S).txt pid
+        $G load $2 $3 > $L 2>&1 & pid=$!
+        sleep 5
+        meas "$1, at 5 s"
+        samples "$1" $(( $2 - 6 ))
+        wait $pid; say "$1: lumia-gl-test rc=$? | $(grep -E 'load (2|5|8|11|14) s:|load done|failed' $L | sed 's/^ *//' | tr '\n' ';')"
+        [ "$(hangs)" = "$H0" ]
+    }
+    trans() { say "devfreq trans_stat: $(tail -n +3 $D/trans_stat 2>/dev/null | tr -s ' ' | tr '\n' ';')"; }
+    say "lumia_idle_low $(cat /sys/module/msm/parameters/lumia_idle_low 2>/dev/null || echo '(no #41)'), $(lows)"
+    trans
+    meas "idle"
+    samples "idle desktop" 20
+    if loadrun "full load" 15 0; then
+        samples "idle after the full load" 15
+        loadrun "30 frames/s load" 15 33 || say "GPU hang lines during the 30 frames/s load: stopping"
+        samples "idle after the 30 frames/s load" 10
+    else
+        say "GPU hang lines during the full load: stopping: $(dmesg | grep -i -E 'hangcheck|recover|gpu fault|page fault' | tail -n 3 | tr '\n' ';')"
+    fi
+    meas "idle, end"
+    trans
+    say "done: GPU hang lines $(hangs) (were $H0)"
+    exit 0
+fi
+
+if [ "$MODE" = ocmem ]; then
+    O=/sys/module/ocmem/parameters/lumia_rpm_khz
+    ocm() {    # kHz: the RPM /clk/ocmem vote (1, or 2147483647 = the boot's handoff value)
+        local rc
+        echo $1 > $O; rc=$?
+        say "OCMEM vote $1 kHz: write rc=$rc | $(dmesg | grep 'RPM /clk/ocmem' | tail -n 1 | sed 's/.*Lumia: //')"
+        return $rc
+    }
+    near() { local m=$(measured); [ $(( (m - $1 * 1000) * (m - $1 * 1000) )) -le $(( $1 * $1 * 400 )) ]; }    # within 2 %
+    [ -w $O ] || { say "no ocmem.lumia_rpm_khz: ocmem.ko without patch #17, nothing tested"; exit 1; }
+    req 300000000 || { say "the first request failed: stopping"; exit 1; }
+    V600=${V:-0}
+    say "before: GPU $(measured) kHz with OCMEM at its maximum vote, VDD_GFX $V600 mV"
+    if ! ocm 1; then say "the OCMEM vote failed: stopping"; ocm 2147483647; exit 1; fi
+    sleep 0.5
+    req 300000000
+    V300=${V:-0}
+    if ! near 300; then
+        say "the GPU did not follow its own 300 MHz vote ($(measured) kHz): the OCMEM vote is not the cause, putting it back"
+        ocm 2147483647; req 300000000; exit 1
+    fi
+    say "the GPU follows its own vote: $(measured) kHz at 300 MHz with OCMEM at 1 kHz; VDD_GFX $V300 mV (was $V600 at 600 MHz)"
+    req 180000000; held 2
+    req 27000000
+    req 300000000
+    top=300
+    for f in 367 450 490 600; do
+        if ! req $((f * 1000000)); then say "the request for $f MHz failed: stopping the climb"; break; fi
+        near $f || say "  $f MHz requested, $(measured) kHz measured"
+        if [ $f -ge 450 ] && [ "${V:-0}" -le "$V300" ] && [ "${V:-0}" -lt "$V600" ]; then
+            say "VDD_GFX ${V:-?} mV at $f MHz is neither above its 300 MHz value ($V300) nor at its 600 MHz value ($V600): stopping the climb"
+            break
+        fi
+        if ! held 4; then
+            say "GPU hang lines at $f MHz: stopping the climb: $(dmesg | grep -i -E 'hangcheck|recover|gpu fault|page fault' | tail -n 3 | tr '\n' ';')"
+            break
+        fi
+        top=$f
+    done
+    req 300000000
+    say "highest level held without a problem: $top MHz"
+    stress 180000000 300000000
+    req 300000000
+    ocm 2147483647
+    req 300000000
+    say "done: OCMEM vote back at its maximum, GPU $(measured) kHz, VDD_GFX ${V:-?} mV; GPU hang lines $(hangs) (were $H0)"
+    exit 0
+fi
+
+if [ "$MODE" = units ]; then
+    req 300000000 || { say "the first request failed: stopping"; exit 1; }    # the boot's own request: no RPM message
+    V0=${V:-0}
+    mhz=no
+    for v in 300 180 27 300 367 450 490 600; do
+        if ! req $((v * 1000)); then say "the request \"$v\" failed: stopping"; break; fi
+        m=$(measured)
+        [ $v = 300 ] && [ $(( (m - 300000) * (m - 300000) )) -le 36000000 ] && mhz=yes    # within 6 MHz
+        if [ "${V:-0}" -gt $((V0 + 30)) ]; then
+            say "VDD_GFX ${V:-?} mV is more than 30 mV above its start ($V0 mV): stopping"
+            break
+        fi
+        case $v in 27) t=0;; 180) t=2;; *) t=4;; esac
+        if [ $t -gt 0 ] && ! held $t; then
+            say "GPU hang lines after \"$v\": stopping: $(dmesg | grep -i -E 'hangcheck|recover|gpu fault|page fault' | tail -n 3 | tr '\n' ';')"
+            break
+        fi
+    done
+    say "the RPM reads the gfx3d value in MHz: $mhz (\"300\" measured $(dmesg | grep 'the RPM gets 300:' | head -n 1 | sed -E 's/.*measured ([0-9]+) kHz.*/\1/') kHz)"
+    stress 180000 300000
+    req 300000000
+    say "done: back to the boot's own request; VDD_GFX ${V:-?} mV (was $V0 at the start), GPU hang lines $(hangs) (were $H0)"
+    exit 0
+fi
+
+# levels (test 1)
+req 300000000 || { say "the first request failed: stopping"; exit 1; }
+V300=${V:-0}
+req 180000000; sleep 2
+req 27000000
+req 300000000
+[ "$(hangs)" = "$H0" ] || say "GPU hang lines after the low levels: $(hangs) (were $H0)"
+top=300
+for f in 367 450 490 600; do
+    if ! req $((f * 1000000)); then say "the request for $f MHz failed: stopping the climb"; break; fi
+    if [ $f -ge 450 ] && [ "${V:-0}" -le "$V300" ]; then
+        say "VDD_GFX ${V:-?} mV at $f MHz is not above its 300 MHz value ($V300 mV): the RPM is not raising the voltage, stopping the climb"
+        break
+    fi
+    if ! held 10; then
+        say "GPU hang lines at $f MHz: stopping the climb: $(dmesg | grep -i -E 'hangcheck|recover|gpu fault|page fault' | tail -n 3 | tr '\n' ';')"
+        break
+    fi
+    top=$f
+    req $((f * 1000000))    # again after the 10 s hold: the clock and VDD_GFX under the desktop's load
+done
+req 300000000
+say "highest level held 10 s without a problem: $top MHz"
+stress 180000000 300000000
+req 300000000
+say "done: VDD_GFX ${V:-?} mV, GPU hang lines $(hangs) (were $H0 at the start)"

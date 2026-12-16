@@ -201,9 +201,13 @@ done
 # OCMEM, the GPU's tile memory (GMEM). msm needs the module's symbols either way. The patched driver
 # (scripts/patch-ocmem.py) matches the GPU DTB's "qcom,msm8992-ocmem" node; the stock one writes the region power
 # registers one byte apart (an alignment fault on arm64 at the first allocation) and matches only MSM8974.
+# The patched driver also sends the RPM the OCMEM clock vote Windows sends (1 kHz), so the GPU clock follows the
+# GPU's own vote (the RPM runs both as one clock at the higher vote); D:\linux\gpumax.flag keeps the GPU at
+# 600 MHz instead (the state before GPU frequency scaling).
+OCMEMOPT=; [ -f $B/gpumax.flag ] && OCMEMOPT=lumia_boot_vote=0
 if [ -f $L/ocmem.ko ]; then
     lsmod | grep -q '^ocmem ' && { rmmod ocmem && echo "stock ocmem removed" || echo "stock ocmem could not be removed"; }
-    insmod $L/ocmem.ko; rc=$?; echo "$(el) ocmem (patched) rc=$rc"
+    insmod $L/ocmem.ko $OCMEMOPT; rc=$?; echo "$(el) ocmem (patched${OCMEMOPT:+, $OCMEMOPT}) rc=$rc"
     # msm cannot load without the module's symbols: fall back to the stock module (it binds nothing on the GPU DTB)
     [ $rc = 0 ] || lsmod | grep -q '^ocmem ' || { modprobe ocmem; echo "$(el) ocmem: stock module as fallback rc=$?"; }
 else
@@ -322,6 +326,20 @@ if [ -f $B/kwintest.flag ]; then
     rm -f $B/kwintest.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
     systemd-run --unit=lumia-kwin-test --no-block /usr/local/sbin/lumia-kwin-test $B/logs
     echo "KWin compositing log started (rc=$?): kwintest-*.txt"
+fi
+# GPU clock test (D:\linux\gpuclock.flag, one boot; frequency scaling, msm #39): lumia-gpuclock-test asks the RPM
+# for each vendor GPU level, measures the real clock and VDD_GFX, and ends with the boot's own request. The flag's
+# first word picks the mode: levels (test 1, the default), units (test 2), ocmem (test 3) or scale. GPU desktop only.
+if [ -f $B/gpuclock.flag ]; then
+    CLKMODE=$(head -c 64 $B/gpuclock.flag | tr -d '\r' | awk 'NR == 1 { print $1 }')
+    case "$CLKMODE" in units|ocmem|scale) ;; *) CLKMODE=levels;; esac
+    rm -f $B/gpuclock.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    if [ $GPUDESKTOP = 1 ]; then
+        systemd-run --unit=lumia-gpuclock-test --no-block /usr/local/sbin/lumia-gpuclock-test $B/logs $CLKMODE
+        echo "GPU clock test ($CLKMODE) started (rc=$?): gpuclock-*.txt"
+    else
+        echo "GPU clock test: the GPU desktop did not start this boot, so it did not run"
+    fi
 fi
 # For the first desktop boots on msm: live log of the next 8 minutes (survives a freeze). Temporary.
 if [ $ok = 1 ] && [ -d $B/logs ]; then

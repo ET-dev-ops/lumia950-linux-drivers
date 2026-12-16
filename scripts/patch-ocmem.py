@@ -198,5 +198,110 @@ edit('static const struct of_device_id ocmem_of_match[] = {\n',
      'static const struct of_device_id ocmem_of_match[] = {\n'
      '\t{ .compatible = "qcom,msm8992-ocmem", .data = &ocmem_8992_config },\t/* Lumia */\n')
 
+# 17. GPU clock test 3 (2026-12-16). The RPM sets the GPU core clock and the OCMEM GX clock as ONE clock, at the
+#     higher of the two votes: clk2 id 1 = NPA /clk/oxili and clk2 id 2 = /clk/ocmem are the two resources of the
+#     node /node/clk/ocmem, whose driver (RPM image 0x103020) programs one clock domain to max(oxili, ocmem).
+#     On MSM8992 Linux never lowers /clk/ocmem: clk-smd-rpm lists ocmemgx only among the interconnect clocks
+#     (bimc_pcnoc_snoc_cnoc_ocmem_icc_clks), sends every RPM clock its handoff value at probe (INT_MAX, raw, in
+#     the active and the sleep set), and there is no MSM8992 interconnect driver to take it over. msm8992_clks has
+#     no RPM_SMD_OCMEMGX_CLK entry, so this driver's "core" clock is NULL (devm_clk_get_optional, -ENOENT) and
+#     its clk_set_rate(core_clk, 1000) and clk_prepare_enable() do nothing (test 3, first try: -ENODEV). So the
+#     GPU has run at 600 MHz on every boot (GPU clock tests 1 and 2). Windows' DSDT votes /clk/ocmem = 1 kHz while
+#     the GPU is active. ocmem.lumia_rpm_khz (write-only) sends the RPM the request clk-smd-rpm's handoff sends,
+#     with another value: resource clk2 id 2, key "KHz", active and sleep set. Only 1 (Windows' vote) and
+#     2147483647 (the handoff value, which puts the boot's state back) are accepted, and only when this node's
+#     first clock is <&rpmcc RPM_SMD_OCMEMGX_CLK> on "qcom,rpmcc-msm8992" (the RPM handle is its parent's drvdata,
+#     as clk-smd-rpm gets it).
+edit('#include <linux/sizes.h>\n',
+     '#include <linux/sizes.h>\n#include <linux/soc/qcom/smd-rpm.h>\t/* Lumia */\n')
+edit('static int ocmem_dev_probe(struct platform_device *pdev)\n',
+     'static struct ocmem *lumia_ocmem;\t/* Lumia: the MSM8992 instance, for lumia_rpm_khz */\n'
+     '\n'
+     'static int lumia_rpm_ocmem_vote(struct ocmem *ocmem, unsigned long khz)\n'
+     '{\n'
+     '\tstruct { __le32 key, nbytes, value; } req;\n'
+     '\tstruct of_phandle_args spec;\n'
+     '\tstruct platform_device *rpmcc;\n'
+     '\tstruct qcom_smd_rpm *rpm;\n'
+     '\tint ret, ret2 = 0;\n'
+     '\n'
+     '\tret = of_parse_phandle_with_args(ocmem->dev->of_node, "clocks", "#clock-cells", 0, &spec);\n'
+     '\tif (ret)\n'
+     '\t\treturn ret;\n'
+     '\tif (!of_device_is_compatible(spec.np, "qcom,rpmcc-msm8992") || spec.args_count != 1 ||\n'
+     '\t    spec.args[0] != 34) {\t/* RPM_SMD_OCMEMGX_CLK */\n'
+     '\t\tdev_err(ocmem->dev, "Lumia: the core clock is not RPM_SMD_OCMEMGX_CLK on qcom,rpmcc-msm8992: nothing sent\\n");\n'
+     '\t\tof_node_put(spec.np);\n'
+     '\t\treturn -ENODEV;\n'
+     '\t}\n'
+     '\trpmcc = of_find_device_by_node(spec.np);\n'
+     '\tof_node_put(spec.np);\n'
+     '\tif (!rpmcc)\n'
+     '\t\treturn -ENODEV;\n'
+     '\trpm = rpmcc->dev.parent ? dev_get_drvdata(rpmcc->dev.parent) : NULL;\n'
+     '\tif (!rpm) {\n'
+     '\t\tput_device(&rpmcc->dev);\n'
+     '\t\treturn -ENODEV;\n'
+     '\t}\n'
+     '\treq.key = cpu_to_le32(QCOM_RPM_SMD_KEY_RATE);\n'
+     '\treq.nbytes = cpu_to_le32(sizeof(u32));\n'
+     '\treq.value = cpu_to_le32(khz);\n'
+     '\tret = qcom_rpm_smd_write(rpm, QCOM_SMD_RPM_ACTIVE_STATE, QCOM_SMD_RPM_MEM_CLK, 2, &req, sizeof(req));\n'
+     '\tif (!ret)\n'
+     '\t\tret2 = qcom_rpm_smd_write(rpm, QCOM_SMD_RPM_SLEEP_STATE, QCOM_SMD_RPM_MEM_CLK, 2, &req, sizeof(req));\n'
+     '\tput_device(&rpmcc->dev);\n'
+     '\tdev_info(ocmem->dev, "Lumia: RPM /clk/ocmem (clk2 id 2) = %lu kHz: active set %d, sleep set %d\\n",\n'
+     '\t\t khz, ret, ret2);\n'
+     '\treturn ret ? ret : ret2;\n'
+     '}\n'
+     '\n'
+     'static int lumia_rpm_khz_set(const char *val, const struct kernel_param *kp)\n'
+     '{\n'
+     '\tstruct ocmem *ocmem = READ_ONCE(lumia_ocmem);\n'
+     '\tunsigned long khz;\n'
+     '\tint ret;\n'
+     '\n'
+     '\tif (!ocmem)\n'
+     '\t\treturn -ENODEV;\n'
+     '\tret = kstrtoul(val, 0, &khz);\n'
+     '\tif (ret)\n'
+     '\t\treturn ret;\n'
+     '\tif (khz != 1 && khz != INT_MAX)\n'
+     '\t\treturn -EINVAL;\n'
+     '\treturn lumia_rpm_ocmem_vote(ocmem, khz);\n'
+     '}\n'
+     '\n'
+     'static const struct kernel_param_ops lumia_rpm_khz_ops = { .set = lumia_rpm_khz_set };\n'
+     'module_param_cb(lumia_rpm_khz, &lumia_rpm_khz_ops, NULL, 0200);\n'
+     'MODULE_PARM_DESC(lumia_rpm_khz, "Lumia: RPM /clk/ocmem vote in kHz (1, or 2147483647 = the boot value)");\n'
+     '\n'
+     'static int ocmem_dev_probe(struct platform_device *pdev)\n')
+edit('\tplatform_set_drvdata(pdev, ocmem);\n\n\treturn 0;\n',
+     '\tplatform_set_drvdata(pdev, ocmem);\n'
+     '\tif (ocmem->config->lumia_checks)\t/* Lumia: lumia_rpm_khz */\n'
+     '\t\tWRITE_ONCE(lumia_ocmem, ocmem);\n\n\treturn 0;\n')
+
+# 18. GPU frequency scaling (2026-12-16). GPU clock test 3: with /clk/ocmem = 1 kHz the GPU runs at its own
+#     vote (600/490/450/367/300/180 MHz measured exactly) and the RPM sets VDD_GFX per level (945 down to
+#     700 mV); with the handoff value it runs at 600 MHz whatever it votes. Windows votes 1 kHz while the OCMEM
+#     device is active. So on MSM8992 the probe sends 1 kHz (#17's request) once the device is set up, unless
+#     ocmem.lumia_boot_vote=0 (lumia-display passes it when D:\linux\gpumax.flag exists: the GPU then stays at
+#     600 MHz, as before). A failed request is logged and changes nothing else.
+edit('static int ocmem_dev_probe(struct platform_device *pdev)\n',
+     'static bool lumia_boot_vote = true;\t/* Lumia #18 */\n'
+     'module_param(lumia_boot_vote, bool, 0444);\n'
+     'MODULE_PARM_DESC(lumia_boot_vote, "Lumia: send the RPM /clk/ocmem = 1 kHz at probe on MSM8992 (lets the GPU clock follow its own vote)");\n'
+     '\n'
+     'static int ocmem_dev_probe(struct platform_device *pdev)\n')
+edit('\t\tWRITE_ONCE(lumia_ocmem, ocmem);\n\n\treturn 0;\n',
+     '\t\tWRITE_ONCE(lumia_ocmem, ocmem);\n'
+     '\tif (ocmem->config->lumia_checks) {\t/* Lumia #18 */\n'
+     '\t\tif (lumia_boot_vote)\n'
+     '\t\t\tlumia_rpm_ocmem_vote(ocmem, 1);\n'
+     '\t\telse\n'
+     '\t\t\tdev_info(dev, "Lumia: lumia_boot_vote=0: RPM /clk/ocmem left at the boot value (GPU at 600 MHz)\\n");\n'
+     '\t}\n'
+     '\n\treturn 0;\n')
+
 open(path, 'w', encoding='utf-8').write(src)
-print('patch-ocmem: 16 edits applied')
+print('patch-ocmem: 21 edits applied')

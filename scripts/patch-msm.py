@@ -1733,3 +1733,194 @@ edit('adreno/a4xx_gpu.c',
      '#include <linux/firmware/qcom/qcom_scm.h>\t/* Lumia #34 */\n',
      '#include <linux/firmware/qcom/qcom_scm.h>\t/* Lumia #34 */\n'
      '#include <soc/qcom/ocmem.h>\t/* Lumia #38 */\n')
+
+# 39. GPU clock test (frequency scaling, step 1). The core clock is the RPM's gfx3d_clk_src, held since #33 at
+#     300 MHz, the vendor's initial level. The vendor MSM8992 tables (bullhead msm8992-gpu.dtsi) have
+#     600/490/450/367/300/180/27 MHz, and the vendor kernel votes no VDD_GFX corner per GPU level: the GPU's
+#     rail is only switched on (gdsc_oxili_gx parent-supply = pmi8994_s2_corner), so the RPM picks the voltage
+#     from the gfx3d rate itself. The boot logs agree: Linux set pmi8994 s2 to 980 mV at 0.6 s and it read
+#     945 mV after the 300 MHz request. Writing a vendor level in Hz to msm.lumia_gpu_clk sends that rate to the
+#     RPM (clk_set_rate on the held clock: one active-set and one sleep-set request), keeps the GPU powered,
+#     and measures the rate the GPU really runs at: CP perf counter 0 counts core cycles (CP_ALWAYS_COUNT,
+#     selected by hw_init) over 100 ms of ktime, next to the 19.2 MHz always-on counter. Only vendor levels are
+#     accepted, in Hz or divided by 1000 (GPU clock test 1: the counter read 600 MHz at every level and VDD_GFX
+#     never moved; if this RPM firmware reads the gfx3d value in MHz, every kHz value clamps to its maximum, and
+#     600000..27000 Hz reach it as 600..27). Nothing else changes: devfreq still has the single 300 MHz OPP (its OPP state stays at 300 MHz,
+#     so it never sends the clock anywhere itself).
+edit('adreno/a4xx_gpu.c',
+     'static int lumia_gpu_stop;\t/* Lumia #32 */\n',
+     'static struct msm_gpu *lumia_clk_gpu;\t/* Lumia #39: set by the first A418 hw_init (core clock held) */\n'
+     'static const unsigned long lumia_gpu_levels[] = {\t/* vendor msm8992-gpu.dtsi, Hz */\n'
+     '\t600000000, 490000000, 450000000, 367000000, 300000000, 180000000, 27000000\n'
+     '};\n'
+     '\n'
+     'static int lumia_gpu_clk_set(const char *val, const struct kernel_param *kp)\n'
+     '{\n'
+     '\tstruct msm_gpu *gpu = READ_ONCE(lumia_clk_gpu);\n'
+     '\tu64 c0 = 0, c1 = 0, a0 = 0, a1 = 0;\n'
+     '\tktime_t t, t0 = 0, t1 = 0;\n'
+     '\ts64 req_us, dt_us = 1;\n'
+     '\tunsigned long rate;\n'
+     '\tint i, ret, hw;\n'
+     '\n'
+     '\tif (!gpu)\n'
+     '\t\treturn -ENODEV;\n'
+     '\tret = kstrtoul(val, 0, &rate);\n'
+     '\tif (ret)\n'
+     '\t\treturn ret;\n'
+     '\tfor (i = 0; i < ARRAY_SIZE(lumia_gpu_levels) && lumia_gpu_levels[i] != rate &&\n'
+     '\t\t    lumia_gpu_levels[i] / 1000 != rate; i++)\n'
+     '\t\t;\n'
+     '\tif (i == ARRAY_SIZE(lumia_gpu_levels))\n'
+     '\t\treturn -EINVAL;\t/* vendor levels only (Hz, or Hz / 1000) */\n'
+     '\n'
+     '\tpm_runtime_get_sync(&gpu->pdev->dev);\n'
+     '\tmutex_lock(&gpu->lock);\n'
+     '\thw = msm_gpu_hw_init(gpu);\t/* after a power collapse: counters selected again */\n'
+     '\tmutex_unlock(&gpu->lock);\n'
+     '\tt = ktime_get();\n'
+     '\tret = clk_set_rate(gpu->core_clk, rate);\n'
+     '\treq_us = ktime_us_delta(ktime_get(), t);\n'
+     '\tif (!hw) {\n'
+     '\t\tusleep_range(2000, 3000);\n'
+     '\t\tc0 = gpu_read64(gpu, REG_A4XX_RBBM_PERFCTR_CP_0_LO);\n'
+     '\t\ta0 = gpu_read64(gpu, REG_A4XX_RBBM_ALWAYSON_COUNTER_LO);\n'
+     '\t\tt0 = ktime_get();\n'
+     '\t\tmsleep(100);\n'
+     '\t\tc1 = gpu_read64(gpu, REG_A4XX_RBBM_PERFCTR_CP_0_LO);\n'
+     '\t\ta1 = gpu_read64(gpu, REG_A4XX_RBBM_ALWAYSON_COUNTER_LO);\n'
+     '\t\tt1 = ktime_get();\n'
+     '\t\tdt_us = max_t(s64, ktime_us_delta(t1, t0), 1);\n'
+     '\t}\n'
+     '\tpm_runtime_mark_last_busy(&gpu->pdev->dev);\n'
+     '\tpm_runtime_put_autosuspend(&gpu->pdev->dev);\n'
+     '\n'
+     '\tdev_info(&gpu->pdev->dev, "Lumia GPU clock: %lu Hz requested, the RPM gets %lu: %s (%d) in %lld us; clock framework %lu Hz; "\n'
+     '\t\t "measured %llu kHz (CP cycles %llu in %lld us), always-on counter %llu kHz (hw_init %d)\\n",\n'
+     '\t\t rate, DIV_ROUND_UP(rate, 1000), ret ? "the RPM did NOT answer" : "the RPM answered", ret, req_us,\n'
+     '\t\t clk_get_rate(gpu->core_clk), div64_u64((c1 - c0) * 1000, dt_us), c1 - c0, dt_us,\n'
+     '\t\t div64_u64((a1 - a0) * 1000, dt_us), hw);\n'
+     '\treturn ret;\n'
+     '}\n'
+     '\n'
+     'static const struct kernel_param_ops lumia_gpu_clk_ops = { .set = lumia_gpu_clk_set };\n'
+     'module_param_cb(lumia_gpu_clk, &lumia_gpu_clk_ops, NULL, 0200);\n'
+     'MODULE_PARM_DESC(lumia_gpu_clk, "Lumia: request a vendor GPU level (Hz, or Hz / 1000) from the RPM and measure the GPU clock");\n'
+     '\n'
+     'static int lumia_gpu_stop;\t/* Lumia #32 */\n')
+edit('adreno/a4xx_gpu.c',
+     '\tgpu_write(gpu, REG_A4XX_CP_PERFCTR_CP_SEL_0, CP_ALWAYS_COUNT);\n',
+     '\tgpu_write(gpu, REG_A4XX_CP_PERFCTR_CP_SEL_0, CP_ALWAYS_COUNT);\n'
+     '\tif (adreno_is_a418(adreno_gpu) && !lumia_clk_gpu)\t/* Lumia #39 */\n'
+     '\t\tWRITE_ONCE(lumia_clk_gpu, gpu);\n')
+
+# 40. GPU frequency scaling (2026-12-16). With ocmem.ko #18 the RPM runs the GPU at its own vote, so devfreq
+#     (simple_ondemand, 50 ms, upthreshold 50) picks the level from the vendor OPP table in talkman-gpu.dtso. Its
+#     load comes from gpu_busy(). Upstream a4xx reads RBBM_PERFCTR_RBBM_1 without selecting what it counts
+#     (RBBM_PERFCTR_RBBM_SEL_1 is never written); the vendor kernel (kgsl a3xx/a4xx) takes busy cycles from
+#     power counter 1, RBBM_PERFCTR_PWR_1, which hw_init already enables (RBBM_RBBM_CTL = 0x30). The A418 reads
+#     PWR_1. Scaling test 1: both count busy cycles (55567702 vs 55485781 in 100 ms under full load, 0 / 0 idle),
+#     so upstream's counter works too; PWR_1 is what that test ran. msm.lumia_gpu_clk=0 measures only (no rate
+#     change) and #39's log line gives both counters over the 100 ms.
+edit('adreno/a4xx_gpu.c',
+     '\tbusy_cycles = gpu_read64(gpu, REG_A4XX_RBBM_PERFCTR_RBBM_1_LO);\n',
+     '\tif (adreno_is_a418(to_adreno_gpu(gpu)))\t/* Lumia #40: the vendor busy counter */\n'
+     '\t\tbusy_cycles = gpu_read64(gpu, REG_A4XX_RBBM_PERFCTR_PWR_1_LO);\n'
+     '\telse\n'
+     '\t\tbusy_cycles = gpu_read64(gpu, REG_A4XX_RBBM_PERFCTR_RBBM_1_LO);\n')
+edit('adreno/a4xx_gpu.c',
+     '\tu64 c0 = 0, c1 = 0, a0 = 0, a1 = 0;\n',
+     '\tu64 c0 = 0, c1 = 0, a0 = 0, a1 = 0, p0 = 0, p1 = 0, r0 = 0, r1 = 0;\n')
+edit('adreno/a4xx_gpu.c',
+     '\tif (i == ARRAY_SIZE(lumia_gpu_levels))\n\t\treturn -EINVAL;\t/* vendor levels only (Hz, or Hz / 1000) */\n',
+     '\tif (i == ARRAY_SIZE(lumia_gpu_levels) && rate)\t/* Lumia #40: 0 = measure only */\n'
+     '\t\treturn -EINVAL;\t/* vendor levels only (Hz, or Hz / 1000) */\n')
+edit('adreno/a4xx_gpu.c',
+     '\tret = clk_set_rate(gpu->core_clk, rate);\n\treq_us',
+     '\tret = rate ? clk_set_rate(gpu->core_clk, rate) : 0;\n\treq_us')
+edit('adreno/a4xx_gpu.c',
+     '\t\tc0 = gpu_read64(gpu, REG_A4XX_RBBM_PERFCTR_CP_0_LO);\n',
+     '\t\tc0 = gpu_read64(gpu, REG_A4XX_RBBM_PERFCTR_CP_0_LO);\n'
+     '\t\tp0 = gpu_read64(gpu, REG_A4XX_RBBM_PERFCTR_PWR_1_LO);\n'
+     '\t\tr0 = gpu_read64(gpu, REG_A4XX_RBBM_PERFCTR_RBBM_1_LO);\n')
+edit('adreno/a4xx_gpu.c',
+     '\t\tc1 = gpu_read64(gpu, REG_A4XX_RBBM_PERFCTR_CP_0_LO);\n',
+     '\t\tc1 = gpu_read64(gpu, REG_A4XX_RBBM_PERFCTR_CP_0_LO);\n'
+     '\t\tp1 = gpu_read64(gpu, REG_A4XX_RBBM_PERFCTR_PWR_1_LO);\n'
+     '\t\tr1 = gpu_read64(gpu, REG_A4XX_RBBM_PERFCTR_RBBM_1_LO);\n')
+edit('adreno/a4xx_gpu.c',
+     '\t\t "measured %llu kHz (CP cycles %llu in %lld us), always-on counter %llu kHz (hw_init %d)\\n",\n',
+     '\t\t "measured %llu kHz (CP cycles %llu in %lld us), always-on counter %llu kHz (hw_init %d); "\n'
+     '\t\t "busy counters: PWR_1 %llu, RBBM_1 %llu cycles\\n",\n')
+edit('adreno/a4xx_gpu.c',
+     '\t\t div64_u64((a1 - a0) * 1000, dt_us), hw);\n',
+     '\t\t div64_u64((a1 - a0) * 1000, dt_us), hw, p1 - p0, r1 - r0);\n')
+
+# 41. GPU frequency scaling, idle (scaling test 1, 2026-12-16). devfreq scaled as expected under load (600 MHz at
+#     945 mV under full load, 180 MHz at 700 mV at 30 frames/s), but an idle GPU kept the level it had when it
+#     went idle: msm_devfreq_target() only stashes a new target while the GPU is idle (applied at the next
+#     submit), and upstream drops the clock at power-down instead (disable_clk: 27 MHz), which #33 skips while
+#     the core clock is held. After the full load devfreq showed 180 MHz while the GPU measured 600 MHz at
+#     945 mV for 15 s of idle. So, while held: at power-down the core clock goes to the lowest OPP (clk_set_rate,
+#     past the OPP core, which keeps the old rate as its current rate), and at power-up the saved rate comes back
+#     the same way, so the OPP core and the clock agree again before devfreq resumes. That is two RPM requests
+#     per power cycle (the GPU powers down about twice a second when idle). msm.lumia_idle_low=0 turns it off at
+#     run time; lumia_idle_low_count and lumia_idle_low_fails count the power-down drops and failed requests.
+edit('msm_gpu.c',
+     'static int enable_clk(struct msm_gpu *gpu)\n{\n',
+     'static bool lumia_idle_low = true;\t/* Lumia #41 */\n'
+     'module_param(lumia_idle_low, bool, 0644);\n'
+     'MODULE_PARM_DESC(lumia_idle_low, "Lumia: lowest GPU clock level (and voltage) while the GPU is powered down");\n'
+     'static unsigned int lumia_idle_low_count, lumia_idle_low_fails;\n'
+     'module_param(lumia_idle_low_count, uint, 0444);\n'
+     'module_param(lumia_idle_low_fails, uint, 0444);\n'
+     'static unsigned long lumia_saved_rate;\n'
+     '\n'
+     'static void lumia_clk_low(struct msm_gpu *gpu)\n'
+     '{\n'
+     '\tstruct device *dev = &gpu->pdev->dev;\n'
+     '\tunsigned long low = 0, rate = clk_get_rate(gpu->core_clk);\n'
+     '\tstruct dev_pm_opp *opp = dev_pm_opp_find_freq_ceil(dev, &low);\t/* the lowest OPP */\n'
+     '\n'
+     '\tif (IS_ERR(opp))\n'
+     '\t\treturn;\n'
+     '\tdev_pm_opp_put(opp);\n'
+     '\tif (rate <= low)\n'
+     '\t\treturn;\n'
+     '\tif (clk_set_rate(gpu->core_clk, low)) {\n'
+     '\t\tlumia_idle_low_fails++;\n'
+     '\t\treturn;\n'
+     '\t}\n'
+     '\tlumia_saved_rate = rate;\n'
+     '\tif (lumia_idle_low_count++ == 0)\n'
+     '\t\tdev_info(dev, "Lumia GPU: powered down, core clock %lu -> %lu Hz until power-up (lumia_idle_low)\\n", rate, low);\n'
+     '}\n'
+     '\n'
+     'static void lumia_clk_restore(struct msm_gpu *gpu)\n'
+     '{\n'
+     '\tunsigned long rate = lumia_saved_rate;\n'
+     '\n'
+     '\tif (!rate)\n'
+     '\t\treturn;\n'
+     '\tlumia_saved_rate = 0;\n'
+     '\tif (clk_set_rate(gpu->core_clk, rate)) {\n'
+     '\t\tlumia_idle_low_fails++;\n'
+     '\t\tdev_warn_ratelimited(&gpu->pdev->dev, "Lumia GPU: core clock not restored to %lu Hz at power-up\\n", rate);\n'
+     '\t}\n'
+     '}\n'
+     '\n'
+     'static int enable_clk(struct msm_gpu *gpu)\n{\n')
+edit('msm_gpu.c',
+     '\t\t\t\t clk_get_rate(gpu->core_clk), ret);\n\t\t}\n\t} else if (gpu->core_clk && gpu->fast_rate)\n',
+     '\t\t\t\t clk_get_rate(gpu->core_clk), ret);\n'
+     '\t\t} else {\n'
+     '\t\t\tlumia_clk_restore(gpu);\t/* Lumia #41 */\n'
+     '\t\t}\n'
+     '\t} else if (gpu->core_clk && gpu->fast_rate)\n')
+edit('msm_gpu.c',
+     '\tif (gpu->core_clk && !lumia_core_held)\t/* Lumia #33: no RPM request while held */\n'
+     '\t\tdev_pm_opp_set_rate(&gpu->pdev->dev, 27000000);\n',
+     '\tif (gpu->core_clk && !lumia_core_held)\t/* Lumia #33: no RPM request while held */\n'
+     '\t\tdev_pm_opp_set_rate(&gpu->pdev->dev, 27000000);\n'
+     '\telse if (gpu->core_clk && READ_ONCE(lumia_idle_low))\t/* Lumia #41 */\n'
+     '\t\tlumia_clk_low(gpu);\n')

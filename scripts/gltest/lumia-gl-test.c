@@ -14,6 +14,13 @@
  *          centres; then a 2560x1440 texture rendered to through a framebuffer object (as a Qt Quick layer is) and
  *          drawn the same way. Added when the GPU desktop showed Plasma's wallpaper black.
  *
+ *   lumia-gl-test load SECONDS INTERVAL_MS [render node]
+ *
+ *   load   GPU load for frequency scaling tests: a 512x512 framebuffer object, a fragment shader with an ALU
+ *          loop, one draw + glFinish per frame; INTERVAL_MS 0 draws back to back (full load), otherwise one
+ *          frame per interval (a fixed frame rate, like a desktop). A line per second: frames and the GPU time
+ *          per frame (draw to glFinish), which scales with the GPU clock. No pixels are checked.
+ *
  * Every line is written and synced before the GPU call it announces, so a hang or a reset leaves the last
  * call in the log. Exit code: 0 passed, 1 wrong pixels, 2 setup failed or not running on the GPU.
  * Built by build-firstboot.sh against the image's Mesa and glibc (sysroot = the image rootfs).
@@ -459,12 +466,96 @@ static int do_depth(unsigned char *px)
 	return nred == W * H ? 0 : 1;
 }
 
+static int do_load(int secs, int interval_ms)
+{
+	static const char *vs = "attribute vec2 p;\nvarying vec2 v;\n"
+		"void main() { v = p; gl_Position = vec4(p, 0.0, 1.0); }\n";
+	static const char *fs = "precision highp float;\nvarying vec2 v;\nuniform float t;\n"
+		"void main() {\n  vec2 z = v + t;\n  for (int i = 0; i < 32; i++)\n"
+		"    z = vec2(sin(z.x * 1.7 + z.y), cos(z.y * 1.3 - z.x));\n"
+		"  gl_FragColor = vec4(z * 0.5 + 0.5, 0.0, 1.0);\n}\n";
+	static const GLfloat quad[] = { -1, -1, 1, -1, -1, 1, 1, 1 };
+	double start, next, sec_start, t0, ft, sum = 0, mx = 0, mn = 1e9, w;
+	int frames = 0, total = 0, sec = 1, i;
+	GLuint prog, vsh, fsh, tex, fbo;
+	GLenum err;
+	GLint ok = 0, loc;
+
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 512, 512, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glGenFramebuffers(1, &fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+	i = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+	if (i != GL_FRAMEBUFFER_COMPLETE) {
+		say("  framebuffer object incomplete: 0x%04x", i);
+		return 2;
+	}
+	vsh = shader(GL_VERTEX_SHADER, vs);
+	fsh = shader(GL_FRAGMENT_SHADER, fs);
+	if (!vsh || !fsh)
+		return 2;
+	prog = glCreateProgram();
+	glAttachShader(prog, vsh);
+	glAttachShader(prog, fsh);
+	glBindAttribLocation(prog, 0, "p");
+	glLinkProgram(prog);
+	glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+	if (!ok) {
+		say("  program link failed");
+		return 2;
+	}
+	glUseProgram(prog);
+	loc = glGetUniformLocation(prog, "t");
+	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
+	glEnableVertexAttribArray(0);
+	glViewport(0, 0, 512, 512);
+	say("  load: %d s, %s", secs, interval_ms > 0 ? "one frame per interval" : "back to back");
+	start = next = sec_start = now_ms();
+	while (now_ms() - start < secs * 1000.0) {
+		glUniform1f(loc, (float)total * 0.01f);
+		t0 = now_ms();
+		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+		glFinish();
+		ft = now_ms() - t0;
+		sum += ft;
+		mx = ft > mx ? ft : mx;
+		mn = ft < mn ? ft : mn;
+		frames++;
+		total++;
+		if (now_ms() - sec_start >= 1000.0) {
+			say("  load %d s: %d frames, GPU time per frame %.2f ms (min %.2f, max %.2f)", sec++, frames,
+			    sum / frames, mn, mx);
+			frames = 0;
+			sum = mx = 0;
+			mn = 1e9;
+			sec_start = now_ms();
+		}
+		if (interval_ms > 0) {
+			next += interval_ms;
+			w = next - now_ms();
+			if (w > 0)
+				usleep((useconds_t)(w * 1000));
+			else
+				next = now_ms();
+		}
+	}
+	err = glGetError();
+	say("  load done: %d frames in %d s, GL error 0x%04x", total, secs, err);
+	return err == GL_NO_ERROR ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
 	static const EGLint ctx_attr[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
 	static const unsigned char green[4] = { 0, 255, 0, 255 };
 	const char *mode = argc > 1 ? argv[1] : "info";
-	const char *node = argc > 2 ? argv[2] : "/dev/dri/renderD128";
+	const int load = argc > 1 && !strcmp(argv[1], "load");
+	const char *node = argc > (load ? 4 : 2) ? argv[load ? 4 : 2] : "/dev/dri/renderD128";
+	int secs = load && argc > 2 ? atoi(argv[2]) : 10, interval_ms = load && argc > 3 ? atoi(argv[3]) : 0;
 	const char *dbg = getenv("FD_MESA_DEBUG");
 	PFNEGLGETPLATFORMDISPLAYEXTPROC get_display;
 	struct gbm_device *gbm;
@@ -477,8 +568,13 @@ int main(int argc, char **argv)
 	int fd, i, n, ret = 0;
 
 	if (strcmp(mode, "info") && strcmp(mode, "clear") && strcmp(mode, "draw") && strcmp(mode, "tex") &&
-	    strcmp(mode, "depth")) {
-		fprintf(stderr, "usage: %s info|clear|draw|tex|depth [render node]\n", argv[0]);
+	    strcmp(mode, "depth") && !load) {
+		fprintf(stderr, "usage: %s info|clear|draw|tex|depth [render node]\n"
+			"       %s load SECONDS INTERVAL_MS [render node]\n", argv[0], argv[0]);
+		return 2;
+	}
+	if (load && (secs < 1 || secs > 120 || interval_ms < 0 || interval_ms > 1000)) {
+		fprintf(stderr, "load: SECONDS 1..120, INTERVAL_MS 0..1000\n");
 		return 2;
 	}
 	say("lumia-gl-test %s on %s (FD_MESA_DEBUG=%s)", mode, node, dbg ? dbg : "");
@@ -530,6 +626,10 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(mode, "info"))
 		goto done;
+	if (load) {
+		ret = do_load(secs, interval_ms);
+		goto done;
+	}
 
 	px = calloc(W * H, 4);
 	glGenTextures(1, &tex);
