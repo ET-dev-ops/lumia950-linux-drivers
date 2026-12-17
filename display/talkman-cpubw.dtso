@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Lumia 950 (Talkman, MSM8992): memory clock scaling step 2, the CPU's load-based vote. Applied on top of
+ * talkman-memscale.dtb (CPU memory test).
+ *
+ * An OPP table on the CPU path (cpu-bw) makes qnoc-msm8992.ko add a devfreq device there with its governor
+ * "lumia_cpu_load" (the busiest CPU's load picks the level). The levels are the RPM's DDR plan: opp-hz is the
+ * DDR rate (devfreq shows it as the device's frequency; there is no clock behind it) and opp-peak-kBps is that
+ * rate in kHz x 8, which icc-rpm turns back into exactly that /clk/bimc rate (slv_ebi: 8 bytes wide). The vendor
+ * CPU table (cpubw, 1525 ... 7102 MB/s) spans the same 200 ... 931 MHz. The lowest level is below the display's
+ * own need (279 MHz), so an idle CPU adds nothing while the screen is on.
+ */
+/dts-v1/;
+/plugin/;
+
+&{/cpu-bw} {
+	operating-points-v2 = <&cpu_bw_opp_table>;
+
+	cpu_bw_opp_table: opp-table {
+		compatible = "operating-points-v2";
+
+		opp-200000000 {
+			opp-hz = /bits/ 64 <200000000>;
+			opp-peak-kBps = <1600000>;
+		};
+		opp-300000000 {
+			opp-hz = /bits/ 64 <300000000>;
+			opp-peak-kBps = <2400000>;
+		};
+		opp-460800000 {
+			opp-hz = /bits/ 64 <460800000>;
+			opp-peak-kBps = <3686400>;
+		};
+		opp-547200000 {
+			opp-hz = /bits/ 64 <547200000>;
+			opp-peak-kBps = <4377600>;
+		};
+		opp-691200000 {
+			opp-hz = /bits/ 64 <691200000>;
+			opp-peak-kBps = <5529600>;
+		};
+		opp-777600000 {
+			opp-hz = /bits/ 64 <777600000>;
+			opp-peak-kBps = <6220800>;
+		};
+		opp-931200000 {
+			opp-hz = /bits/ 64 <931200000>;
+			opp-peak-kBps = <7449600>;
+		};
+	};
+};

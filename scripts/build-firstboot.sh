@@ -98,6 +98,9 @@ aarch64-linux-gnu-gcc --sysroot=$M -O2 -s -Wall -Wextra -Werror -o usr/local/bin
     $SRC/scripts/gltest/lumia-gl-test.c -lEGL -lGLESv2 -lgbm
 aarch64-linux-gnu-gcc --sysroot=$M -O2 -s -Wall -Wextra -Werror -o usr/local/bin/lumia-xshot \
     $SRC/scripts/gltest/lumia-xshot.c -lX11
+# CPU and memory numbers for the CPU memory test (lumia-gpuclock-test mode cpubw)
+aarch64-linux-gnu-gcc --sysroot=$M -O2 -s -Wall -Wextra -Werror -pthread -o usr/local/bin/lumia-membench \
+    $SRC/scripts/cputest/lumia-membench.c
 chmod 644 usr/local/share/lumia/authorized_keys
 ln -sf /etc/systemd/system/lumia-bootlog.timer     etc/systemd/system/timers.target.wants/
 # Masks: the image's sfdisk-running resize.service and oem cleanup; and all sleep states (suspend on this

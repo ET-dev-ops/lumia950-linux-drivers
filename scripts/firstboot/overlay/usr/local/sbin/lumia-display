@@ -131,6 +131,8 @@ grep -qE '(^| )lumia\.gputest( |$)' /proc/cmdline && GPUTEST=1     # GRUB entry 
 grep -qE '(^| )lumia\.gpudesk( |$)' /proc/cmdline && GPUDESK=1     # GRUB default desktop: on the GPU if it checks out
 MEMTEST=0
 grep -qE '(^| )lumia\.memtest( |$)' /proc/cmdline && MEMTEST=1     # GRUB entry "Memory test" (one-shot flag)
+CPUBWTEST=0
+grep -qE '(^| )lumia\.cpubwtest( |$)' /proc/cmdline && CPUBWTEST=1     # GRUB entry "CPU memory test" (one-shot flag)
 if [ -d $B ]; then
     rm -f $B/msmdesktop.flag; sync
     [ $GPUTEST = 1 ] && grep -qi desktop $B/gputest.flag 2>/dev/null && GPUDESK=1    # read before the flag goes
@@ -138,6 +140,7 @@ if [ -d $B ]; then
     # directory too (FAT fsync flushes the device cache).
     [ $GPUTEST = 1 ] && rm -f $B/gputest.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
     [ $MEMTEST = 1 ] && rm -f $B/memtest.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    [ $CPUBWTEST = 1 ] && rm -f $B/cpubwtest.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
     mkdir -p $B/logs
     LOG=$B/logs/display-$(date +%Y%m%d-%H%M%S).txt
 else
@@ -360,6 +363,12 @@ fi
 if [ $MEMTEST = 1 ]; then
     systemd-run --unit=lumia-memtest --no-block /usr/local/sbin/lumia-gpuclock-test $B/logs mem
     echo "memory test started (rc=$?): gpuclock-*.txt"
+fi
+# CPU memory test (GRUB entry, one boot, talkman-cpubw.dtb): lumia-gpuclock-test in mode cpubw measures the CPU at
+# each DDR level and under the load-based CPU vote, then the battery at the idle desktop.
+if [ $CPUBWTEST = 1 ]; then
+    systemd-run --unit=lumia-cpubwtest --no-block /usr/local/sbin/lumia-gpuclock-test $B/logs cpubw
+    echo "CPU memory test started (rc=$?): gpuclock-*.txt"
 fi
 # For the first desktop boots on msm: live log of the next 8 minutes (survives a freeze). Temporary.
 if [ $ok = 1 ] && [ -d $B/logs ]; then

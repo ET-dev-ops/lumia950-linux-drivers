@@ -56,7 +56,15 @@
 #    150 s. bimc time per rate and the GPU's bandwidth drops after each part. At a new display error line the
 #    CPU path votes the maximum for the rest of the boot and the test stops. The scaling stays on afterwards
 #    (this boot only).
-# Usage: lumia-gpuclock-test DIR [levels|units|ocmem|scale|power|bus|mem]
+#  cpubw (CPU memory test, memory clock scaling step 2; GRUB entry "CPU memory test" with talkman-cpubw.dtb,
+#    started by lumia-display): the CPU path's devfreq device (/sys/class/devfreq/cpu-bw, governor lumia_cpu_load).
+#    Waits for the boot floor's release, then (USB unplugged, screen kept on) the CPU clocks; at each DDR level
+#    (userspace governor) copy bandwidth on CPU 4 (A57) and on all CPUs, latency on CPU 4 and CPU 0 (A53), gzip
+#    -1 of 32 MiB on CPU 4 and CPU 0; the same under lumia_cpu_load, with time per level; periodic loads of 20,
+#    50 and 80 % on CPU 4 under the governor; then the battery: 1 governor, idle 150 s; 2 the CPU path at its
+#    lowest (step 1's idle) 150 s; 3 governor again 150 s. At a new display error line the CPU path goes to the
+#    performance governor (DDR 931 MHz) for the rest of the boot and the test stops.
+# Usage: lumia-gpuclock-test DIR [levels|units|ocmem|scale|power|bus|mem|cpubw]
 set -u
 DIR=$1
 MODE=${2:-levels}
@@ -121,7 +129,7 @@ for d in /sys/class/devfreq/*; do
 done
 H0=$(hangs)
 
-if [ "$MODE" = power ] || [ "$MODE" = bus ] || [ "$MODE" = mem ]; then
+if [ "$MODE" = power ] || [ "$MODE" = bus ] || [ "$MODE" = mem ] || [ "$MODE" = cpubw ]; then
     D=$(ls -d /sys/class/devfreq/*.gpu 2>/dev/null | head -n 1)
     O=/sys/module/ocmem/parameters/lumia_rpm_khz
     BV=/sys/module/ocmem/parameters/lumia_rpm_bus
@@ -140,6 +148,19 @@ if [ "$MODE" = power ] || [ "$MODE" = bus ] || [ "$MODE" = mem ]; then
         say "provider and msm #42 lines: $(dmesg | grep -E 'Lumia ICC|#42\)|icc|interconnect' | sed 's/^\[ *[0-9.]*\] //' | tr '\n' ';')"
         [ -w $Q/release ] || { say "no qnoc-msm8992 (module not loaded or providers not bound): nothing tested; the buses stay at their boot maximum"; exit 1; }
         say "boot floor: bimc $(cat $Q/bimc_khz) kHz, synced $(cat $Q/synced), cpu_kbps $(cat $Q/cpu_kbps); GPU bandwidth drops so far $(cat /sys/module/msm/parameters/lumia_bw_off_count 2>/dev/null || echo '(no #42)')"
+    fi
+    F=/sys/class/devfreq/cpu-bw
+    M=/usr/local/bin/lumia-membench
+    Z=/tmp/lumia-gz.bin
+    if [ $MODE = cpubw ]; then
+        say "provider and CPU path lines: $(dmesg | grep -E 'Lumia ICC|qnoc-msm8992' | sed 's/^\[ *[0-9.]*\] //' | tr '\n' ';')"
+        [ -e $F/governor ] && [ "$(cat $F/governor)" = lumia_cpu_load ] ||
+            { say "no CPU devfreq device with governor lumia_cpu_load ($(cat $F/governor 2>/dev/null || echo 'no cpu-bw')): nothing tested"; exit 1; }
+        [ -x $M ] || { say "no $M: nothing tested"; exit 1; }
+        for i in $(seq 1 30); do [ "$(cat $Q/synced)" = 1 ] && break; sleep 2; done
+        [ "$(cat $Q/synced)" = 1 ] || { say "the boot floor was not released within 60 s: nothing tested"; exit 1; }
+        head -c 33554432 /usr/lib/libLLVM-15.so > $Z || { say "could not make $Z: nothing tested"; exit 1; }
+        say "boot floor released; CPU path: governor $(cat $F/governor), levels $(cat $F/available_frequencies), polling $(cat $F/polling_interval) ms, lo/hi $(cat $Q/cpu_lo_pct)/$(cat $Q/cpu_hi_pct) %, hold $(cat $Q/cpu_hold_ms) ms; DDR request $(( $(cat $Q/bimc_khz) / 1000 )) MHz"
     fi
     rails() {   # pm8994 s1 and s2 (VDD_CX and VDD_MX on MSM8994): the voltage the PMIC is set to
         local n r v out=""
@@ -170,13 +191,18 @@ if [ "$MODE" = power ] || [ "$MODE" = bus ] || [ "$MODE" = mem ]; then
         case $MODE in
         bus) echo " | $(rails) | display error lines $(disperr) (were $E0)";;
         mem) echo " | DDR request now $(( $(cat $Q/bimc_khz) / 1000 )) MHz | display error lines $(disperr) (were $E0)";;
+        cpubw) echo " | CPU level $(( $(cat $F/cur_freq) / 1000000 )) MHz, DDR request now $(( $(cat $Q/bimc_khz) / 1000 )) MHz | display error lines $(disperr) (were $E0)";;
         esac
     }
     [ $MODE = bus ] && say "start rails: $(rails); memory write speed $(membw); display error lines $(disperr)"
     k=$(pgrep -x kwin_x11 | head -n 1); u=$(stat -c %U /proc/$k); uid=$(stat -c %u /proc/$k)
     runuser -u "$u" -- env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus kde-inhibit --power --screenSaver sleep 1800 > /dev/null 2>&1 &
     INH=$!
-    restore() { echo 1 > $O; echo auto > $C; [ $MODE = bus ] && busmax; kill $INH 2>/dev/null; }
+    restore() {
+        echo 1 > $O; echo auto > $C; [ $MODE = bus ] && busmax
+        [ $MODE = cpubw ] && [ "$(cat $F/governor)" = userspace ] && echo lumia_cpu_load > $F/governor
+        rm -f $Z; kill $INH 2>/dev/null
+    }
     trap restore EXIT
     say "screen kept on (kde-inhibit, user $u, pid $INH); unplug the USB cable now: waiting up to 10 min"
     for i in $(seq 1 300); do [ "$(cat $USB/online)" = 0 ] && break; sleep 2; done
@@ -252,6 +278,55 @@ if [ "$MODE" = power ] || [ "$MODE" = bus ] || [ "$MODE" = mem ]; then
         ok; stats "state 4"
         summ "end"
         say "done: scaling stays on for this boot; GPU hang lines $(hangs) (were $H0); display error lines $(disperr) (were $E0); battery $(cat $BAT/capacity)%"
+        exit 0
+    fi
+    if [ $MODE = cpubw ]; then
+        ok() {
+            [ "$(disperr)" = "$E0" ] && return 0
+            echo performance > $F/governor
+            say "new display error lines: the CPU path now keeps DDR at 931 MHz (performance governor) for the rest of this boot; stopping"
+            dmesg | grep -i -E "$DPAT" | tail -n 5
+            exit 1
+        }
+        tstat() {    # label: the CPU path's time per level (devfreq trans_stat) and bimc time per rate since the last reset, then reset both
+            say "$1: CPU level ms: $(awk '{ gsub(/\*/, "") } $1 ~ /^[0-9]+:$/ { f = $1; sub(":", "", f); printf "%.1f:%s ", f / 1e6, $NF } /^Total transition/ { printf "| transitions %s", $NF }' $F/trans_stat) | bimc: $(tr '\n' ';' < $Q/stats) changes $(cat $Q/changes), failed $(cat $Q/fails) | cpu_load now $(cat $Q/cpu_load) %"
+            echo 0 > $F/trans_stat; echo 1 > $Q/stats
+        }
+        gz() { local TIMEFORMAT=%R; { time taskset -c $1 gzip -1 -c $Z > /dev/null; } 2>&1; }
+        bench() {    # label: the CPU numbers at the current level (or governor)
+            local b0=$(( $(cat $Q/bimc_khz) / 1000 )) c4 ca l4 l0 z4 z0
+            c4=$($M copy 4 3 2>&1); ca=$($M copy all 3 2>&1); l4=$($M lat 4 64 2>&1); l0=$($M lat 0 64 2>&1)
+            z4=$(gz 4); z0=$(gz 0)
+            say "$1: DDR request $b0 -> $(( $(cat $Q/bimc_khz) / 1000 )) MHz | $c4 | $ca | $l4 | $l0 | gzip -1 of 32 MiB: CPU 4 $z4 s, CPU 0 $z0 s"
+            [ "$(hangs)" = "$H0" ] || { say "GPU hang lines: stopping"; exit 1; }
+            ok
+        }
+        say "$($M clock 0 2>&1); $($M clock 4 2>&1)"
+        echo userspace > $F/governor || { say "could not select the userspace governor: stopping"; exit 1; }
+        for f in $(cat $F/available_frequencies); do
+            [ $f -lt 300000000 ] && continue    # 200 MHz: below the display's own need (279 MHz), same as 300
+            echo $f > $F/userspace/set_freq || { say "set_freq $f failed: stopping"; exit 1; }
+            sleep 1
+            bench "CPU path at $(( f / 1000000 )) MHz (userspace)"
+        done
+        echo lumia_cpu_load > $F/governor || { say "could not select lumia_cpu_load again: stopping"; exit 1; }
+        sleep 1; tstat "before the governor run"
+        bench "governor lumia_cpu_load"
+        tstat "during the governor run"
+        for pct in 20 50 80; do
+            say "$($M duty 4 $pct 8 2>&1) under lumia_cpu_load"
+            tstat "periodic load $pct %"
+        done
+        sleep 5; tstat "5 s after the loads"
+        state "1 governor lumia_cpu_load, idle desktop" 150
+        ok; tstat "state 1"
+        echo userspace > $F/governor; echo 200000000 > $F/userspace/set_freq
+        state "2 CPU path at its lowest (userspace 200 MHz: the display decides, as step 1)" 150
+        ok; tstat "state 2"
+        echo lumia_cpu_load > $F/governor
+        state "3 governor lumia_cpu_load again (drift check)" 150
+        ok; tstat "state 3"
+        say "done: governor $(cat $F/governor) stays on for this boot; GPU hang lines $(hangs) (were $H0); display error lines $(disperr) (were $E0); battery $(cat $BAT/capacity)%"
         exit 0
     fi
     if [ $MODE = bus ]; then
