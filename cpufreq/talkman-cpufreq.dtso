@@ -1,15 +1,30 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Lumia 950 (Talkman, MSM8992): CPU frequency scaling step 1, frequency only. Applied on top of
- * talkman-memscale.dtb (CPU frequency test).
+ * Lumia 950 (Talkman, MSM8992): CPU frequency scaling, step 1 (frequency at the boot voltages) and step 2 (the
+ * A57 rail's voltage: A57 768, 864, 960 MHz at 1000 mV). Applied on top of talkman-memscale.dtb (CPU frequency
+ * test).
  *
  * The CPU cluster clocks (clk-cpu-msm8992.ko, "lumia,msm8992-cpu-clock") and one shared OPP table per cluster.
  * CPU 0 having operating-points-v2 makes the kernel's cpufreq-dt-platdev add the cpufreq-dt device at boot (the
  * MSM8994/8992 are on neither of its lists); cpufreq-dt waits (probe deferral) until the clock module is loaded.
- * The tables hold only the levels the rail voltages the UEFI set already cover (A53 + CCI rail 1000 mV, A57 rail
- * 900 mV) and whose PLL VCO stays at or below 1593.6 MHz; the clock driver refuses any other rate. No
- * opp-microvolt and no cpu-supply: the voltages are not changed in this step. clock-latency-ns: the PLL enable
- * sequence takes about 220 us; 400 us leaves room for the lock wait.
+ * The clock driver refuses any rate not in its own list. A53: only levels the A53 + CCI rail (PM8994 S8, 1000 mV
+ * from the UEFI) already covers; no cpu-supply, so S8 is never written. A57: cpu-supply = PM8994 S11, the
+ * controlling phase of the three-phase A57 rail (S9 + S10 + S11), with constraints 900-1000 mV (the boot voltage
+ * and the vendor ceiling for 768-960 MHz) and always on; opp-microvolt <target min max> = the vendor ceilings:
+ * 900 mV for 384 / 633.6 MHz, 1000 mV for 768 / 864 / 960 MHz. The OPP core raises the voltage before a faster
+ * clock and lowers it after a slower one; the clock driver also reads the rail and refuses 768 MHz and up below
+ * 1000 mV. The clock node votes MX NOMINAL through rpmpd (active-only MX), which the PLLs need above a 1593.6 MHz
+ * VCO (864 and 960 MHz). clock-latency-ns: the PLL enable sequence takes about 220 us; 400 us leaves room for the
+ * lock wait.
+ *
+ * Heat limit (A57 only): after about 1.5-2 min of a two-core load at 960 MHz, at the moment pm8994-thermal (the
+ * PM8994 die, which also carries the A57 rail's buck phases) reads 57 C, something below Linux (TrustZone's
+ * limits hardware, presumably) slows both A57 cores to 0.83 x their clock and keeps them there until reboot. The
+ * pm8994-thermal zone (interrupt only until now; trips 95 C passive, 125 C critical) is polled every second and
+ * gets two passive trips that cap the A57 policy through its cpufreq cooling device (state 3 = 633.6 MHz at
+ * 900 mV, state 4 = 384 MHz; lower = upper, so a trip applies its cap at once and lifts it when the zone falls
+ * below the trip minus the hysteresis): 52 C -> 633.6 MHz (lifted below 49 C), 55 C -> 384 MHz (lifted below
+ * 52 C). The A53s are not capped (they were never slowed).
  */
 /dts-v1/;
 /plugin/;
@@ -22,7 +37,21 @@
 		/* the clusters' aux input: GCC GPLL0 (dt-bindings qcom,gcc-msm8994.h GPLL0 = 1), 600 MHz */
 		clocks = <&gcc 1>;
 		clock-names = "aux";
+		/* MX, active only (dt-bindings qcom-rpmpd.h MSM8994_VDDMX_AO = 4): voted NOMINAL by the driver */
+		power-domains = <&rpmpd 4>;
+		/* the A57 rail, read only by the driver (interlock) */
+		vdd-apc1-supply = <&vdd_apc1>;
 		#clock-cells = <1>;
+	};
+};
+
+/* PM8994 S11 (SPMI USID 1, 0x3200): FTS2.5, the A57 rail's controlling phase; the UEFI leaves it at 900 mV. */
+&{/soc@0/spmi@fc4cf000/pmic@1/regulators} {
+	vdd_apc1: s11 {
+		regulator-name = "vdd_apc1";
+		regulator-min-microvolt = <900000>;
+		regulator-max-microvolt = <1000000>;
+		regulator-always-on;
 	};
 };
 
@@ -55,10 +84,27 @@
 
 		opp-384000000 {
 			opp-hz = /bits/ 64 <384000000>;
+			opp-microvolt = <900000 900000 900000>;
 			clock-latency-ns = <400000>;
 		};
 		opp-633600000 {
 			opp-hz = /bits/ 64 <633600000>;
+			opp-microvolt = <900000 900000 900000>;
+			clock-latency-ns = <400000>;
+		};
+		opp-768000000 {
+			opp-hz = /bits/ 64 <768000000>;
+			opp-microvolt = <1000000 1000000 1000000>;
+			clock-latency-ns = <400000>;
+		};
+		opp-864000000 {
+			opp-hz = /bits/ 64 <864000000>;
+			opp-microvolt = <1000000 1000000 1000000>;
+			clock-latency-ns = <400000>;
+		};
+		opp-960000000 {
+			opp-hz = /bits/ 64 <960000000>;
+			opp-microvolt = <1000000 1000000 1000000>;
 			clock-latency-ns = <400000>;
 		};
 	};
@@ -87,9 +133,42 @@
 &cpu4 {
 	clocks = <&cpu_clk 1>;
 	operating-points-v2 = <&cpu_opp_c1>;
+	cpu-supply = <&vdd_apc1>;
+	#cooling-cells = <2>;
 };
 
 &cpu5 {
 	clocks = <&cpu_clk 1>;
 	operating-points-v2 = <&cpu_opp_c1>;
+	cpu-supply = <&vdd_apc1>;
+	#cooling-cells = <2>;
+};
+
+/* the heat limit (see the top): the policy's cooling device is registered on the policy's first CPU */
+&{/thermal-zones/pm8994-thermal} {
+	polling-delay = <1000>;
+
+	trips {
+		a57_hot: a57-hot {
+			temperature = <52000>;
+			hysteresis = <3000>;
+			type = "passive";
+		};
+		a57_hotter: a57-hotter {
+			temperature = <55000>;
+			hysteresis = <3000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			trip = <&a57_hot>;
+			cooling-device = <&cpu4 3 3>, <&cpu5 3 3>;
+		};
+		map1 {
+			trip = <&a57_hotter>;
+			cooling-device = <&cpu4 4 4>, <&cpu5 4 4>;
+		};
+	};
 };

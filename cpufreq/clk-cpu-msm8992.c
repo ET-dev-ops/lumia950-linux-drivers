@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * clk-cpu-msm8992: CPU cluster clocks of the Qualcomm MSM8992 (Snapdragon 808, Lumia 950), the clock provider for
- * cpufreq-dt. CPU frequency scaling step 1: frequency only, at the rail voltages the UEFI left.
+ * cpufreq-dt. CPU frequency scaling step 1: frequency only, at the rail voltages the UEFI left; step 2: the A57s'
+ * levels at their nominal voltage, set by cpufreq-dt and the OPP core on PM8994 S11 (the A57 rail's controlling
+ * phase) through the kernel's SPMI regulator driver.
  *
  * Hardware (vendor bullhead kernel clock-cpu-8994.c and clock-pll.c; this phone's boot state read by
  * lumia-cpuprobe on 2026-12-17):
@@ -17,11 +19,16 @@
  * sequence, switches the mux to it only after the lock is confirmed twice, then turns the other PLL off
  * (ping-pong). A PLL that does not lock is turned off again and the cluster stays where it was (-ETIMEDOUT).
  *
- * Levels: only rates whose PLL VCO is at most 1593.6 MHz (so the PLLs' MX supply needs no more than the LOW
- * corner, as for the UEFI's own 1574.4 and 1536 MHz) and whose vendor voltage ceiling is covered by the rail
- * voltage the UEFI set (A53 + CCI rail PM8994 S8 at 1000 mV, A57 rail S9-S11 at 900 mV; no CPR loop runs):
- * A53 384, 600 (aux), 672, 787.2 MHz; A57 384, 633.6 MHz. Any other rate is refused here, whatever the OPP table
- * asks for. The CCI is not touched (its mux is behind TrustZone).
+ * Levels (no CPR loop runs, so the vendor's per-level voltage ceilings apply): A53 384, 600 (aux), 672, 787.2 MHz,
+ * all covered by the A53 + CCI rail (PM8994 S8) at the 1000 mV the UEFI set, which nothing changes; A57 384 and
+ * 633.6 MHz (ceiling 900 mV, the A57 rail's boot voltage) and 768, 864, 960 MHz (ceiling 1000 mV). Any other rate is
+ * refused here, whatever the OPP table asks for. Interlock: an A57 level above 633.6 MHz is refused unless the
+ * A57 rail ("vdd-apc1" in the DT) reads at least 1000 mV at that moment (the OPP core raises the voltage before
+ * it changes the clock and lowers it after). PLLs with a VCO above 1593.6 MHz (864 and 960 MHz) need MX at the
+ * NOMINAL corner: with "power-domains" (rpmpd MX, active only) the driver votes NOMINAL at probe and keeps it
+ * (MX reads 1010 mV at boot, with CX, so NOMINAL is taken to be where it already is; a lower vote would replace
+ * whatever vote the UEFI left for the CPU side); without it those levels are refused. The CCI is not touched (its
+ * mux is behind TrustZone).
  *
  * No cpuidle power collapse runs on this phone (WFI only), so the vendor's idle handshakes are not needed. A
  * cluster's registers are only read or written while one of its CPUs is online (the A57 cluster may be powered
@@ -47,10 +54,16 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_domain.h>
+#include <linux/regulator/consumer.h>
 #include <linux/seq_file.h>
 
 #define XO_HZ		19200000UL
 #define AUX_HZ		600000000UL
+/* the highest PLL VCO the MX supply's LOW corner covers (vendor clock-cpu-8994.c) */
+#define MX_LOW_VCO_MAX	1593600000UL
+/* rpmpd performance state for MX NOMINAL (the DT's rpmpd_opp_nom, opp-level 4 = RPM corner "normal") */
+#define MX_NOM		4
 
 #define PLLA_OFFSET	0x40
 #define PLL_MODE	0x00
@@ -93,9 +106,11 @@ struct cpu_level {
 	unsigned long rate;
 	u8 l;		/* 0: aux */
 	u8 div;		/* main output post-divider, 2 or 4 */
+	int min_uv;	/* the cluster's rail must read at least this (0: what the boot voltage covers) */
 };
 
-/* Ascending. Vendor ceilings: A53 384 800 mV, 600 900 mV, 672 and 787.2 1000 mV; A57 384 and 633.6 900 mV. */
+/* Ascending. Vendor ceilings: A53 384 800 mV, 600 900 mV, 672 and 787.2 1000 mV; A57 384 and 633.6 900 mV, 768 to
+ * 960 1000 mV. */
 static const struct cpu_level a53_levels[] = {
 	{ 384000000, 80, 4 },	/* 1536 MHz / 4 */
 	{ 600000000, 0, 0 },	/* aux */
@@ -104,8 +119,11 @@ static const struct cpu_level a53_levels[] = {
 };
 
 static const struct cpu_level a57_levels[] = {
-	{ 384000000, 80, 4 },	/* 1536 MHz / 4, the UEFI's */
-	{ 633600000, 66, 2 },	/* 1267.2 MHz / 2 */
+	{ 384000000, 80, 4 },		/* 1536 MHz / 4, the UEFI's */
+	{ 633600000, 66, 2 },		/* 1267.2 MHz / 2 */
+	{ 768000000, 80, 2, 1000000 },	/* 1536 MHz / 2 */
+	{ 864000000, 90, 2, 1000000 },	/* 1728 MHz / 2, MX NOMINAL */
+	{ 960000000, 100, 2, 1000000 },	/* 1920 MHz / 2, MX NOMINAL */
 };
 
 struct cpu_cluster {
@@ -118,9 +136,12 @@ struct cpu_cluster {
 	unsigned int nlevels;
 	unsigned int first_cpu, ncpus;
 	unsigned long rate;	/* last rate read from or set in the hardware */
-	unsigned int switches, lock_failures, transient_locks, max_lock_polls, max_start_us;
+	struct regulator *supply;	/* the cluster's rail, read only (NULL: levels with min_uv refused) */
+	unsigned int switches, lock_failures, transient_locks, max_lock_polls, max_start_us, refused;
 	int last_error;
 };
+
+static bool mx_nom;	/* MX NOMINAL voted (levels with a VCO above MX_LOW_VCO_MAX allowed) */
 
 #define to_cluster(_hw) container_of(_hw, struct cpu_cluster, hw)
 
@@ -317,6 +338,24 @@ static int cpu_clk_set_rate(struct clk_hw *hw, unsigned long rate, unsigned long
 		ret = -EBUSY;
 		goto out;
 	}
+	if (lv->l && (unsigned long)lv->l * XO_HZ > MX_LOW_VCO_MAX && !mx_nom) {
+		dev_err(c->dev, "%s: %lu Hz needs MX NOMINAL, which is not voted (no power-domains): refused\n",
+			c->name, rate);
+		c->refused++;
+		ret = -EPERM;
+		goto out;
+	}
+	if (lv->min_uv) {
+		int uv = c->supply ? regulator_get_voltage(c->supply) : -ENODEV;
+
+		if (uv < lv->min_uv) {
+			dev_err(c->dev, "%s: %lu Hz needs the rail at %d uV or more, it reads %d: refused\n",
+				c->name, rate, lv->min_uv, uv);
+			c->refused++;
+			ret = -EPERM;
+			goto out;
+		}
+	}
 	mux = readl(c->glb + GLB_MUX);
 	old = mux_src(mux);
 	if (old > SRC_AUX) {
@@ -432,10 +471,14 @@ static int state_show(struct seq_file *sf, void *unused)
 		}
 		/* lock polls: 1 us polls after the 200 us wait (0: locked at the first look); the start time is wall
 		 * time from reset release to lock and includes any preemption */
-		seq_printf(sf, " switches %u, lock failures %u, transient locks %u, most lock polls %u, longest PLL start %u us, last error %d\n",
+		seq_printf(sf, " switches %u, lock failures %u, transient locks %u, most lock polls %u, longest PLL start %u us, refused %u, last error %d",
 			   c->switches, c->lock_failures, c->transient_locks, c->max_lock_polls, c->max_start_us,
-			   c->last_error);
+			   c->refused, c->last_error);
+		if (c->supply)
+			seq_printf(sf, "; rail %d uV", regulator_get_voltage(c->supply));
+		seq_puts(sf, "\n");
 	}
+	seq_printf(sf, "MX: %s\n", mx_nom ? "NOMINAL voted" : "no vote (levels with a VCO above 1593.6 MHz refused)");
 	mutex_unlock(&cpu_clk_lock);
 	return 0;
 }
@@ -494,6 +537,21 @@ static int cpu_clk_probe(struct platform_device *pdev)
 		if (ret)
 			return ret;
 	}
+	/* the A57 rail, only read here (cpufreq-dt and the OPP core set it); none: A57 above 633.6 MHz refused */
+	cl[1].supply = devm_regulator_get_optional(dev, "vdd-apc1");
+	if (IS_ERR(cl[1].supply)) {
+		ret = PTR_ERR(cl[1].supply);
+		cl[1].supply = NULL;
+		if (ret != -ENODEV)
+			return dev_err_probe(dev, ret, "getting the A57 rail (vdd-apc1)\n");
+	}
+	/* MX: the last step before registering, so a failed probe never leaves a vote behind */
+	if (of_property_present(dev->of_node, "power-domains")) {
+		ret = dev_pm_genpd_set_performance_state(dev, MX_NOM);
+		if (ret)
+			return dev_err_probe(dev, ret, "voting MX NOMINAL: nothing registered\n");
+		mx_nom = true;
+	}
 	for (i = 0; i < 2; i++) {
 		struct clk_init_data init = {
 			.name = i ? "a57_cluster_clk" : "a53_cluster_clk",
@@ -515,8 +573,9 @@ static int cpu_clk_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, remove_debugfs, d);
 	if (ret)
 		return ret;
-	dev_info(dev, "CPU cluster clocks registered (aux %lu kHz; step 1 levels: A53 384/600/672/787.2 MHz, A57 384/633.6 MHz)\n",
-		 aux_rate / 1000);
+	dev_info(dev, "CPU cluster clocks registered (aux %lu kHz; A53 384/600/672/787.2 MHz; A57 384/633.6 MHz, 768 MHz with the rail at 1000 mV (%s), 864/960 MHz also with MX NOMINAL (%s))\n",
+		 aux_rate / 1000, cl[1].supply ? "rail found" : "no rail: refused",
+		 mx_nom ? "voted" : "no power-domains: refused");
 	return 0;
 }
 
