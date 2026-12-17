@@ -2027,3 +2027,57 @@ edit('msm_mdss.c',
 edit('msm_mdss.c',
      '\t\ticc_set_bw(msm_mdss->mdp_path[i], 0, Bps_to_icc(MIN_IB_BW));\n',
      '\t\ticc_set_bw(msm_mdss->mdp_path[i], 0, lumia_mdp_peak_kbps ?: Bps_to_icc(MIN_IB_BW));\t/* Lumia #42 */\n')
+
+# 44. Buffers under memory pressure (GPU IOMMU test 1 boot, 2026-12-17). The shrinker purges Mesa's cached
+#     (DONTNEED) buffers with msm_gem_purge, which unmaps their VMAs but keeps them (put_iova_spaces, close=false:
+#     the GPU address range stays reserved until userspace closes the handle) and then gives the pages back.
+#     With #31 the GPU address is the physical address: CMA hands that memory to the next buffer, which needs that
+#     exact GPU address, and msm_gem_vma_new fails with -ENOSPC (kwin: "submit failed: -28", 11 times, CMA at
+#     33 MiB free, then a GPU lockup). A purged buffer never comes back (one-way __MSM_MADV_PURGED), so on the
+#     physical VM purge closes the VMAs too. with_vm_locks holds each VM's reservation (msm_gem_vma_close
+#     asserts it) and the object lock, as msm_gem_close does. Evict already skips contiguous buffers (#24).
+edit('msm_gem.c',
+     '\tput_iova_spaces(obj, NULL, false, "purge");\n',
+     '\tput_iova_spaces(obj, NULL, lumia_gpu_phys_vm != NULL, "purge");\t/* Lumia #44: free the range too */\n')
+
+# 45. GPU hang recovery (same boot): recover_worker -> msm_gpu_crashstate_capture -> adreno_gpu_state_get read
+#     a4xx_registers and the read of 0x1000 (VMIDMT, byte offset 0x4000, TrustZone's) was a synchronous external
+#     abort: an oops in gpu-worker, no recovery, the GPU stuck until a restart. On the A418 the crash dump (and
+#     debugfs/hang_debug dumps, adreno_dump) read only the ranges that read fine in that hung state: RBBM, CP,
+#     VSC, GRAS, RB, PC, VFD, VPC, UCHE (0x0000-0x0E95). Not VMIDMT, GRAS/PC/VFD context, XPU, VBIF, 0x4000+, 0x6000+.
+edit('adreno/a4xx_gpu.c',
+     'static const unsigned int a405_registers[] = {\n',
+     '/* Lumia #45: the A418 ranges that read without an abort (a4xx_registers up to UCHE) */\n'
+     'static const unsigned int lumia_a418_registers[] = {\n'
+     '\t/* RBBM */\n'
+     '\t0x0000, 0x0002, 0x0004, 0x0021, 0x0023, 0x0024, 0x0026, 0x0026,\n'
+     '\t0x0028, 0x002B, 0x002E, 0x0034, 0x0037, 0x0044, 0x0047, 0x0066,\n'
+     '\t0x0068, 0x0095, 0x009C, 0x0170, 0x0174, 0x01AF,\n'
+     '\t/* CP */\n'
+     '\t0x0200, 0x0233, 0x0240, 0x0250, 0x04C0, 0x04DD, 0x0500, 0x050B,\n'
+     '\t0x0578, 0x058F,\n'
+     '\t/* VSC */\n'
+     '\t0x0C00, 0x0C03, 0x0C08, 0x0C41, 0x0C50, 0x0C51,\n'
+     '\t/* GRAS */\n'
+     '\t0x0C80, 0x0C81, 0x0C88, 0x0C8F,\n'
+     '\t/* RB */\n'
+     '\t0x0CC0, 0x0CC0, 0x0CC4, 0x0CD2,\n'
+     '\t/* PC */\n'
+     '\t0x0D00, 0x0D0C, 0x0D10, 0x0D17, 0x0D20, 0x0D23,\n'
+     '\t/* VFD */\n'
+     '\t0x0E40, 0x0E4A,\n'
+     '\t/* VPC */\n'
+     '\t0x0E60, 0x0E61, 0x0E63, 0x0E68,\n'
+     '\t/* UCHE */\n'
+     '\t0x0E80, 0x0E84, 0x0E88, 0x0E95,\n'
+     '\t~0 /* sentinel */\n'
+     '};\n'
+     '\n'
+     'static const unsigned int a405_registers[] = {\n')
+edit('adreno/a4xx_gpu.c',
+     '\tadreno_gpu->registers = adreno_is_a405(adreno_gpu) ? a405_registers :\n'
+     '\t\t\t\t\t\t\t     a4xx_registers;\n',
+     '\tadreno_gpu->registers = adreno_is_a405(adreno_gpu) ? a405_registers :\n'
+     '\t\t\t\t\t\t\t     a4xx_registers;\n'
+     '\tif (adreno_is_a418(adreno_gpu))\t/* Lumia #45: no TrustZone registers in crash dumps */\n'
+     '\t\tadreno_gpu->registers = lumia_a418_registers;\n')
