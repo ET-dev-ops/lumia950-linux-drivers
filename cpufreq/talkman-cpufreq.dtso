@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Lumia 950 (Talkman, MSM8992): CPU frequency scaling step 1, frequency only. Applied on top of
+ * talkman-memscale.dtb (CPU frequency test).
+ *
+ * The CPU cluster clocks (clk-cpu-msm8992.ko, "lumia,msm8992-cpu-clock") and one shared OPP table per cluster.
+ * CPU 0 having operating-points-v2 makes the kernel's cpufreq-dt-platdev add the cpufreq-dt device at boot (the
+ * MSM8994/8992 are on neither of its lists); cpufreq-dt waits (probe deferral) until the clock module is loaded.
+ * The tables hold only the levels the rail voltages the UEFI set already cover (A53 + CCI rail 1000 mV, A57 rail
+ * 900 mV) and whose PLL VCO stays at or below 1593.6 MHz; the clock driver refuses any other rate. No
+ * opp-microvolt and no cpu-supply: the voltages are not changed in this step. clock-latency-ns: the PLL enable
+ * sequence takes about 220 us; 400 us leaves room for the lock wait.
+ */
+/dts-v1/;
+/plugin/;
+
+&{/soc@0} {
+	cpu_clk: clock-controller@f9015000 {
+		compatible = "lumia,msm8992-cpu-clock";
+		reg = <0xf9015000 0x1000>, <0xf9016000 0x1000>, <0xf900d000 0x1000>, <0xf900f000 0x1000>;
+		reg-names = "c0-pll", "c1-pll", "c0-glb", "c1-glb";
+		/* the clusters' aux input: GCC GPLL0 (dt-bindings qcom,gcc-msm8994.h GPLL0 = 1), 600 MHz */
+		clocks = <&gcc 1>;
+		clock-names = "aux";
+		#clock-cells = <1>;
+	};
+};
+
+&{/} {
+	cpu_opp_c0: opp-table-cluster0 {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-384000000 {
+			opp-hz = /bits/ 64 <384000000>;
+			clock-latency-ns = <400000>;
+		};
+		opp-600000000 {
+			opp-hz = /bits/ 64 <600000000>;
+			clock-latency-ns = <400000>;
+		};
+		opp-672000000 {
+			opp-hz = /bits/ 64 <672000000>;
+			clock-latency-ns = <400000>;
+		};
+		opp-787200000 {
+			opp-hz = /bits/ 64 <787200000>;
+			clock-latency-ns = <400000>;
+		};
+	};
+
+	cpu_opp_c1: opp-table-cluster1 {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-384000000 {
+			opp-hz = /bits/ 64 <384000000>;
+			clock-latency-ns = <400000>;
+		};
+		opp-633600000 {
+			opp-hz = /bits/ 64 <633600000>;
+			clock-latency-ns = <400000>;
+		};
+	};
+};
+
+&cpu0 {
+	clocks = <&cpu_clk 0>;
+	operating-points-v2 = <&cpu_opp_c0>;
+};
+
+&cpu1 {
+	clocks = <&cpu_clk 0>;
+	operating-points-v2 = <&cpu_opp_c0>;
+};
+
+&cpu2 {
+	clocks = <&cpu_clk 0>;
+	operating-points-v2 = <&cpu_opp_c0>;
+};
+
+&cpu3 {
+	clocks = <&cpu_clk 0>;
+	operating-points-v2 = <&cpu_opp_c0>;
+};
+
+&cpu4 {
+	clocks = <&cpu_clk 1>;
+	operating-points-v2 = <&cpu_opp_c1>;
+};
+
+&cpu5 {
+	clocks = <&cpu_clk 1>;
+	operating-points-v2 = <&cpu_opp_c1>;
+};

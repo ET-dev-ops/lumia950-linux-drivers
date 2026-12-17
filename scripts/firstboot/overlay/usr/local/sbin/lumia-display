@@ -133,6 +133,8 @@ MEMTEST=0
 grep -qE '(^| )lumia\.memtest( |$)' /proc/cmdline && MEMTEST=1     # GRUB entry "Memory test" (one-shot flag)
 CPUBWTEST=0
 grep -qE '(^| )lumia\.cpubwtest( |$)' /proc/cmdline && CPUBWTEST=1     # GRUB entry "CPU memory test" (one-shot flag)
+CPUFREQTEST=0
+grep -qE '(^| )lumia\.cpufreqtest( |$)' /proc/cmdline && CPUFREQTEST=1     # GRUB entry "CPU frequency test" (one-shot flag)
 if [ -d $B ]; then
     rm -f $B/msmdesktop.flag; sync
     [ $GPUTEST = 1 ] && grep -qi desktop $B/gputest.flag 2>/dev/null && GPUDESK=1    # read before the flag goes
@@ -141,6 +143,7 @@ if [ -d $B ]; then
     [ $GPUTEST = 1 ] && rm -f $B/gputest.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
     [ $MEMTEST = 1 ] && rm -f $B/memtest.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
     [ $CPUBWTEST = 1 ] && rm -f $B/cpubwtest.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    [ $CPUFREQTEST = 1 ] && rm -f $B/cpufreqtest.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
     mkdir -p $B/logs
     LOG=$B/logs/display-$(date +%Y%m%d-%H%M%S).txt
 else
@@ -370,6 +373,12 @@ if [ $CPUBWTEST = 1 ]; then
     systemd-run --unit=lumia-cpubwtest --no-block /usr/local/sbin/lumia-gpuclock-test $B/logs cpubw
     echo "CPU memory test started (rc=$?): gpuclock-*.txt"
 fi
+# CPU frequency test (GRUB entry, one boot, talkman-cpufreq.dtb; CPU frequency scaling step 1): lumia-cpufreq-test
+# loads clk-cpu-msm8992.ko, steps both clusters through their levels and checks every switch.
+if [ $CPUFREQTEST = 1 ]; then
+    systemd-run --unit=lumia-cpufreq-test --no-block /usr/local/sbin/lumia-cpufreq-test $B/logs
+    echo "CPU frequency test started (rc=$?): cpufreq-*.txt"
+fi
 # For the first desktop boots on msm: live log of the next 8 minutes (survives a freeze). Temporary.
 if [ $ok = 1 ] && [ -d $B/logs ]; then
     systemd-run --unit=lumia-desktop-log --no-block /usr/local/sbin/lumia-desktop-log $B/logs 480
@@ -391,6 +400,16 @@ if [ -f $B/battest.flag ]; then
     if [ -d $B/logs ]; then
         systemd-run --unit=lumia-battery-test --no-block /usr/local/sbin/lumia-battery-test $B/logs
         echo "battery survey started (rc=$?): 30 s to 6.5 min after boot (log: battery-*.txt)"
+    fi
+fi
+# CPU probe (D:\linux\cpuprobe.flag, one boot; CPU frequency scaling step 0): lumia-cpu-probe measures each CPU's
+# clock and reads the CPU PLLs and muxes, the CCI PLL, the SAWs, the CPR blocks, the speed-bin and voltage fuses
+# and the PM8994 CPU rails. Read-only.
+if [ -f $B/cpuprobe.flag ]; then
+    rm -f $B/cpuprobe.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    if [ -d $B/logs ]; then
+        systemd-run --unit=lumia-cpu-probe --no-block /usr/local/sbin/lumia-cpu-probe $B/logs
+        echo "CPU probe started (rc=$?): from 90 s after boot (log: cpuprobe-*.txt)"
     fi
 fi
 dmesg | grep -i -E 'msm|dpu|dsi|panel|talkman|mmcc|drm|fbcon|underflow|timeout' | tail -n 80

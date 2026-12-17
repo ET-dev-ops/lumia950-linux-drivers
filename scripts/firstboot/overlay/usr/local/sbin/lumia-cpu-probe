@@ -1,0 +1,118 @@
+#!/bin/bash
+# CPU clock and voltage probe, one boot (CPU frequency scaling step 0; armed by D:\linux\cpuprobe.flag,
+# lumia-display starts it as a transient unit). Read-only: nothing is written to any register.
+# - Each CPU's real clock (lumia-membench clock, three runs per CPU).
+# - lumia-cpuprobe.ko, loaded once per part and unloaded again, the log synced before and after each part, so a
+#   read that hangs the phone still leaves everything read before it on disk: speed-bin and voltage fuses, the
+#   A53 cluster's mux and PLLs, the CCI PLL, the A53/CCI rail's SAW, then the same for the A57 cluster, and the two
+#   CPR blocks last (the least certain reads).
+# - PM8994 S8 (VDD_APC0: A53 + CCI) and S9-S11 (VDD_APC1: A57; S11 leads): the regulator framework's voltage and
+#   their control registers (TYPE/SUBTYPE 0x04/0x05, VOLTAGE_RANGE 0x40, VSET 0x41, MODE 0x45, ENABLE 0x46, STEP_CTRL
+#   0x61) through the regmap's debugfs file. Only for a regulator the kernel's SPMI regulator driver registered
+#   under pmic@1: it registers one only after reading that peripheral's type, so the peripheral exists (reading
+#   an absent PMIC peripheral reset the phone in battery survey 1).
+# Usage: lumia-cpu-probe DIR
+set -u
+DIR=$1
+OUT=$DIR/cpuprobe-$(date +%Y%m%d-%H%M%S).txt
+exec > >(tee -a "$OUT") 2>&1
+K=/usr/local/lib/lumia/lumia-cpuprobe.ko
+M=/usr/local/bin/lumia-membench
+up() { cut -d' ' -f1 /proc/uptime; }
+flush() { sync "$OUT"; }
+echo "lumia-cpu-probe $(date +%T), uptime $(up) s, kernel $(uname -r)"
+echo "cmdline: $(cat /proc/cmdline)"
+flush
+# After the desktop has started, so the clock runs are not competing with the login.
+while [ "$(cut -d. -f1 /proc/uptime)" -lt 90 ]; do sleep 1; done
+echo "== state at $(up) s; load $(cut -d' ' -f1-3 /proc/loadavg)"
+echo "online CPUs: $(cat /sys/devices/system/cpu/online), offline: $(cat /sys/devices/system/cpu/offline)"
+awk -F': ' '/^processor/ { c = $2 } /^CPU part/ { printf "  CPU %s part %s\n", c, $2 }' /proc/cpuinfo
+echo "cpufreq: $(ls /sys/devices/system/cpu/cpufreq 2>&1 | tr '\n' ' ')"
+for c in 0 4; do
+    d=/sys/devices/system/cpu/cpu$c/cpuidle
+    printf '  cpu%s idle states:' $c
+    for s in $d/state*; do [ -e $s/name ] && printf ' %s(%s us, used %s)' "$(cat $s/name)" "$(cat $s/latency)" "$(cat $s/usage)"; done
+    echo " (driver $(cat /sys/devices/system/cpu/cpuidle/current_driver 2>/dev/null))"
+done
+dmesg | grep -i -E 'psci|cpuidle|cpufreq|arch_timer|smp: |CPU[0-9]+: Booted|spmi|regulator' | sed 's/^/  /' | head -n 40
+flush
+
+echo "== CPU clocks (lumia-membench: 100 dependent adds a loop, 1 cycle each)"
+if [ -x $M ]; then
+    for c in 0 1 2 3 4 5; do
+        r=""
+        for i in 1 2 3; do r="$r $($M clock $c 2>&1 | sed 's/.*clock: //')"; done
+        echo "  CPU $c:$r"
+    done
+else
+    echo "  no $M"
+fi
+flush
+
+mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug
+part() {    # PART: one load of the module
+    local p=$1 rc
+    echo "== part $p at $(up) s"
+    flush
+    insmod $K part=$p
+    rc=$?
+    dmesg | grep -E "lumia-cpuprobe: $p[ :]" | sed 's/^\[ *[0-9.]*\] lumia-cpuprobe: /  /'
+    [ $rc = 0 ] && rmmod lumia_cpuprobe
+    echo "  (insmod rc=$rc)"
+    flush
+}
+if [ -f $K ]; then
+    for p in fuse a53 cci saw-cci a57 saw-a57; do part $p; done
+else
+    echo "no $K: no register reads"
+fi
+
+echo "== PM8994 CPU rails at $(up) s"
+echo "regulator summary:"
+sed 's/^/  /' /sys/kernel/debug/regulator/regulator_summary 2>&1
+R=/sys/kernel/debug/regmap/0-01/registers
+echo "regmaps: $(ls /sys/kernel/debug/regmap | tr '\n' ' ')"
+# Bytes per line of the debugfs file, "rrrr: vv\n" (4 + 2 + 3): register N starts at N * LL.
+LL=9
+dump() {    # BASE COUNT NAME: one row; the first address is checked against BASE
+    echo "  reading $3 at $1 (+$2)"
+    flush
+    dd if=$R iflag=skip_bytes,count_bytes bs=4096 skip=$(($1 * LL)) count=$(($2 * LL)) 2>/dev/null |
+        awk -v want="$(printf %04x $1):" -v name="$3" '
+            NR == 1 && $1 != want { print "  " name ": offset mismatch (got " $1 " wanted " want ")"; bad = 1; exit }
+            NR == 1 { row = sprintf("  %-12s %s", name, $1) }
+            { row = row " " $2 }
+            END { if (!bad && row != "") print row }'
+}
+for n in s8:0x2900 s9:0x2c00 s10:0x2f00 s11:0x3200; do
+    name=${n%%:*}; base=${n##*:}
+    reg=""
+    for r in /sys/class/regulator/regulator.*; do
+        [ "$(cat $r/name 2>/dev/null)" = $name ] || continue
+        case "$(readlink -f $r)" in *pmic@1:regulators*) reg=$r;; esac
+    done
+    if [ -z "$reg" ]; then
+        echo "  pm8994 $name: no regulator registered under pmic@1: not read"
+        continue
+    fi
+    echo "  pm8994 $name: $(basename $reg), $(cat $reg/microvolts 2>/dev/null || echo '?') uV, state $(cat $reg/state 2>/dev/null || echo '?'), status $(cat $reg/status 2>/dev/null || echo '?'), mode $(cat $reg/opmode 2>/dev/null || echo '?')"
+    if [ -r $R ]; then
+        dump $((base)) 16 "$name+00"
+        dump $((base + 0x40)) 16 "$name+40"
+        dump $((base + 0x60)) 8 "$name+60"
+    fi
+done
+flush
+
+echo "== power domains (Linux's own votes):"
+sed 's/^/  /' /sys/kernel/debug/pm_genpd/pm_genpd_summary 2>&1 | head -n 40
+flush
+
+if [ -f $K ]; then
+    for p in cpr-a53 cpr-a57; do part $p; done
+fi
+echo "== CPU clocks again at $(up) s"
+[ -x $M ] && for c in 0 4; do echo "  CPU $c: $($M clock $c 2>&1 | sed 's/.*clock: //')"; done
+echo "done at $(up) s"
+flush

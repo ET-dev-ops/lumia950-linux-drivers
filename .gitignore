@@ -18,6 +18,9 @@
 # Interconnect driver (MSM8992 memory clock scaling)
 !/interconnect/
 
+# CPU frequency scaling (MSM8992): probe and drivers
+!/cpufreq/
+
 # Boot menu (the EFI binaries stay local)
 !/boot/
 /boot/*

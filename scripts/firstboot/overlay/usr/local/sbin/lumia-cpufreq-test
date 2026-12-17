@@ -1,0 +1,286 @@
+#!/bin/bash
+# CPU frequency test, step 1 (GRUB entry "CPU frequency test", one boot: talkman-cpufreq.dtb, lumia.cpufreqtest,
+# cpufreq.default_governor=userspace; lumia-display deletes D:\linux\cpufreqtest.flag first and starts this as a
+# transient unit). Frequency only, at the rail voltages the UEFI left (A53 + CCI 1000 mV, A57 900 mV): no voltage,
+# PMIC or SAW register is written. Levels: A53 384 / 600 / 672 / 787.2 MHz, A57 384 / 633.6 MHz.
+# 1. Once the desktop is up (90 s or more): each CPU's clock and a gzip reference checksum (gzip -1 of 32 MiB on
+#    CPU 0 at the boot clocks).
+# 2. Loads clk-cpu-msm8992.ko; cpufreq-dt (built in, waiting for the clocks) then makes one policy per cluster with
+#    the userspace governor, which keeps the boot clocks until a level is asked for.
+# 3. A57 first (CPU 0, which runs this, is an A53): 633.6, 384, 633.6, 384 MHz. Then the A53s: 672 (PLLA), 600
+#    (aux), 384 (from aux, PLL0), 787.2 (PLLA), 384 (PLL0), 672 (PLLA), 787.2 (PLL0, the UEFI's setup). At each
+#    level: cpuinfo_cur_freq (read back from the hardware), each CPU's measured clock, gzip on every CPU of the
+#    cluster at once with the checksums compared to the reference, and the clock driver's register state.
+# 4. 32 000 quick switches through scaling_setspeed (A57 20 000, A53 12 000) with gzip loops running on the
+#    cluster; the loops finish their current run before they are checked (at least one whole run each), then the
+#    loops' checksums, the driver's switch and lock-failure counters and cpufreq's transition counts. No gzip may
+#    still be running when the next part starts (it would share a CPU with the clock measurement).
+# 5. Hotplug with the other A57 core online: CPU 5 off, switches on CPU 4 alone, CPU 5 on; the same for CPU 4.
+# 6. Battery (once the USB cable is unplugged; waits up to 5 min, then measures anyway, marked not valid), 60 s
+#    each: userspace at the top levels, at 384 / 384 MHz, then schedutil for 120 s with a 4 s gzip burst on CPU 4
+#    in the middle; battery current and voltage every 10 s, time per level.
+# 7. Last: CPU 4 and 5 both offline (the A57 cluster may power down), 3 s, both online again; their clock and the
+#    driver state after. schedutil stays on both clusters for the rest of the boot.
+# Stops at the first failed switch, wrong readback, clock off its level, wrong checksum, clock driver error or new
+# display error line, and then puts both clusters back at the boot levels (787.2 / 384 MHz, userspace governor).
+# Log: cpufreq-*.txt; every line also goes to kmsg.
+# Usage: lumia-cpufreq-test DIR
+set -u
+DIR=$1
+OUT=$DIR/cpufreq-$(date +%Y%m%d-%H%M%S).txt
+exec > >(tee -a "$OUT") 2>&1
+K=/usr/local/lib/lumia/clk-cpu-msm8992.ko
+M=/usr/local/bin/lumia-membench
+ST=/sys/kernel/debug/lumia-cpuclk
+CF=/sys/devices/system/cpu/cpufreq
+Z=/tmp/lumia-cf.bin
+up() { cut -d' ' -f1 /proc/uptime; }
+say() { local m="$*"; echo "$(up) s: $m"; echo "lumia-cpufreq-test: ${m:0:900}" > /dev/kmsg; sync "$OUT"; }   # kmsg takes ~1 KiB per write
+DPAT="mdp5_irq_error|errors: [0-9a-f]{8}|pp done time ?out|flip_done timed out|vblank time ?out|commit wait timed out|underrun"
+disperr() { dmesg | grep -v -E "lumia-cpufreq-test|lumia-gpuclock-test" | grep -c -i -E "$DPAT"; }
+drverr() { dmesg | grep -c -E "lumia-msm8992-cpu-clk.*(did not lock|not a state|not set up|registering|no CPU)"; }
+state() { sed 's/^/    /' $ST 2>/dev/null; sync "$OUT"; }
+sw() { awk -v n="$1:" '$1 == n { for (i = 1; i < NF; i++) if ($i == "switches") { sub(",", "", $(i + 1)); print $(i + 1) } }' $ST; }
+lf() { awk -v n="$1:" '$1 == n { for (i = 1; i < NF; i++) if ($i == "lock" && $(i + 1) == "failures") { sub(",", "", $(i + 2)); print $(i + 2) } }' $ST; }
+mhz() { $M clock $1 2>&1 | sed -E 's/.*clock: ([0-9]+) MHz.*/\1/'; }
+online() { echo $2 > /sys/devices/system/cpu/cpu$1/online; }
+
+DONE=0
+INH=
+LPIDS=
+finish() {
+    [ -n "$LPIDS" ] && { touch /tmp/lumia-cf.stop; kill $LPIDS 2>/dev/null; }
+    if [ $DONE = 0 ] && [ -d $CF/policy0 ]; then
+        for c in 4 5; do [ "$(cat /sys/devices/system/cpu/cpu$c/online)" = 1 ] || online $c 1; done
+        for p in policy4:384000 policy0:787200; do
+            [ -d $CF/${p%%:*} ] || continue
+            echo userspace > $CF/${p%%:*}/scaling_governor
+            echo ${p##*:} > $CF/${p%%:*}/scaling_setspeed
+        done
+        say "stopped: both clusters back at the boot levels: policy0 $(cat $CF/policy0/cpuinfo_cur_freq 2>/dev/null) kHz, policy4 $(cat $CF/policy4/cpuinfo_cur_freq 2>/dev/null) kHz"
+        state
+    fi
+    [ -n "$INH" ] && kill $INH 2>/dev/null
+    rm -f $Z /tmp/lumia-cf.*
+    sync "$OUT"
+}
+trap finish EXIT
+fail() { say "STOP: $*"; dmesg | grep -E 'lumia-msm8992-cpu-clk|cpufreq' | tail -n 10 | sed 's/^/    /'; exit 1; }
+
+echo "lumia-cpufreq-test $(date +%T), uptime $(up) s"
+echo "cmdline: $(cat /proc/cmdline)"
+sync "$OUT"
+for i in $(seq 1 90); do pgrep -x plasmashell > /dev/null && break; sleep 2; done
+while [ "$(cut -d. -f1 /proc/uptime)" -lt 90 ]; do sleep 1; done
+sleep 15
+mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug
+k=$(pgrep -x kwin_x11 | head -n 1)
+if [ -n "$k" ]; then
+    u=$(stat -c %U /proc/$k); uid=$(stat -c %u /proc/$k)
+    runuser -u "$u" -- env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus kde-inhibit --power --screenSaver sleep 1800 > /dev/null 2>&1 &
+    INH=$!
+fi
+[ -x $M ] || fail "no $M"
+[ -f $K ] || fail "no $K"
+head -c 33554432 /usr/lib/libLLVM-15.so > $Z || fail "could not make $Z"
+E0=$(disperr)
+t0=$(date +%s%N)
+REF=$(taskset -c 0 sh -c "gzip -1 -c $Z | md5sum" | cut -c1-32)
+t1=$(date +%s%N)
+say "start: screen kept on (pid ${INH:-none}); boot clocks: $(for c in 0 1 2 3 4 5; do printf 'CPU %s %s MHz; ' $c "$(mhz $c)"; done)gzip reference $REF ($(( (t1 - t0) / 1000000 )) ms on CPU 0); display error lines $E0; cpufreq before the module: $(ls $CF 2>&1 | tr '\n' ' ')"
+say "cpufreq-dt before the module: $(dmesg | grep -i -E 'cpufreq|deferred' | tail -n 5 | sed 's/^\[ *[0-9.]*\] //' | tr '\n' ';')"
+
+say "loading clk-cpu-msm8992.ko"
+insmod $K; rc=$?
+for i in $(seq 1 20); do [ -d $CF/policy0 ] && [ -d $CF/policy4 ] && break; sleep 1; done
+if ! [ -d $CF/policy0 ] || ! [ -d $CF/policy4 ]; then
+    say "no policies after 20 s: asking the platform bus to probe cpufreq-dt again"
+    echo cpufreq-dt > /sys/bus/platform/drivers_probe 2>/dev/null
+    sleep 3
+fi
+say "insmod rc=$rc; driver lines: $(dmesg | grep -E 'lumia-msm8992-cpu-clk|cpufreq' | tail -n 8 | sed 's/^\[ *[0-9.]*\] //' | tr '\n' ';')"
+state
+[ $rc = 0 ] || fail "insmod failed"
+[ -d $CF/policy0 ] && [ -d $CF/policy4 ] || fail "no cpufreq policies (deferred devices: $(tr '\n' ';' < /sys/kernel/debug/devices_deferred 2>/dev/null))"
+for p in policy0 policy4; do
+    say "$p: CPUs $(cat $CF/$p/affected_cpus), driver $(cat $CF/$p/scaling_driver), governor $(cat $CF/$p/scaling_governor), levels $(cat $CF/$p/scaling_available_frequencies), latency $(cat $CF/$p/cpuinfo_transition_latency) ns, cur $(cat $CF/$p/scaling_cur_freq) kHz, hardware $(cat $CF/$p/cpuinfo_cur_freq) kHz"
+    if [ "$(cat $CF/$p/scaling_governor)" != userspace ]; then
+        echo userspace > $CF/$p/scaling_governor
+        say "$p: governor set to userspace (it was not the default: cpufreq.default_governor not taken?)"
+    fi
+done
+[ "$(cat $CF/policy0/cpuinfo_cur_freq)" = 787200 ] && [ "$(cat $CF/policy4/cpuinfo_cur_freq)" = 384000 ] ||
+    say "note: the clusters are not at the boot levels before any switch"
+
+offlevel() {    # MHZ KHZ: true if the measured clock is not within -10 % / +3 % of the level
+    ! [ "$1" -eq "$1" ] 2>/dev/null || [ $(( $1 * 100000 )) -lt $(( $2 * 90 )) ] || [ $(( $1 * 100000 )) -gt $(( $2 * 103 )) ]
+}
+noloads() {    # wait until no test gzip is left (up to 60 s)
+    local i
+    for i in $(seq 1 60); do pgrep -f "gzip -1 -c $Z" > /dev/null || return 0; sleep 1; done
+    fail "test gzip processes still running after 60 s: $(pgrep -a -f "gzip -1 -c $Z" | tr '\n' ';')"
+}
+level() {    # POLICY KHZ CPU...: one switch, checked
+    local p=$1 f=$2 rc cur c m s line="" sums="" bad=0 pids="" t0 t1
+    shift 2
+    echo $f > $CF/$p/scaling_setspeed; rc=$?
+    cur=$(cat $CF/$p/cpuinfo_cur_freq 2>/dev/null)
+    for c in "$@"; do
+        m=$(mhz $c)
+        # membench reads about 2 % low: within -10 % / +3 % of the level; one more try if off (another task may
+        # have shared the CPU), both shown
+        if offlevel "$m" $f; then
+            line="$line CPU $c $m then"
+            m=$(mhz $c)
+        fi
+        line="$line CPU $c $m MHz;"
+        offlevel "$m" $f && bad=1
+    done
+    t0=$(date +%s%N)
+    for c in "$@"; do
+        taskset -c $c sh -c "gzip -1 -c $Z | md5sum" > /tmp/lumia-cf.sum.$c &
+        pids="$pids $!"
+    done
+    wait $pids
+    t1=$(date +%s%N)
+    for c in "$@"; do
+        s=$(cut -c1-32 /tmp/lumia-cf.sum.$c)
+        [ "$s" = "$REF" ] || { sums="$sums CPU $c $s"; [ $bad = 0 ] && bad=2; }
+    done
+    say "$p $f kHz: rc $rc, hardware $cur kHz,$line gzip on CPU $* in $(( (t1 - t0) / 1000000 )) ms: $([ -z "$sums" ] && echo 'checksums match' || echo "WRONG CHECKSUM:$sums")"
+    state
+    [ $rc = 0 ] || fail "$p: the switch to $f kHz failed (rc $rc)"
+    [ "$cur" = "$f" ] || fail "$p: the hardware reads $cur kHz, not $f"
+    [ $bad = 1 ] && fail "$p: a measured clock is off the level"
+    [ $bad = 2 ] && fail "$p: wrong gzip checksum"
+    [ "$(drverr)" = 0 ] || fail "clock driver error lines"
+    [ "$(disperr)" = "$E0" ] || fail "new display error lines"
+    return 0
+}
+say "== levels: A57"
+for f in 633600 384000 633600 384000; do level policy4 $f 4 5; done
+say "== levels: A53"
+for f in 672000 600000 384000 787200 384000 672000 787200; do level policy0 $f 0 1 2 3; done
+
+loads() {    # CPU...: gzip loops until /tmp/lumia-cf.stop exists
+    local c
+    rm -f /tmp/lumia-cf.stop
+    LPIDS=
+    for c in "$@"; do
+        taskset -c $c sh -c "while [ ! -e /tmp/lumia-cf.stop ]; do gzip -1 -c $Z | md5sum; done" > /tmp/lumia-cf.loop.$c &
+        LPIDS="$LPIDS $!"
+    done
+}
+LRES=
+loadcheck() {    # CPU...: stop the loops, wait for their current runs (in this shell: wait only works on its own
+                 # children); every checksum must be the reference. Result in LRES.
+    local c n b
+    touch /tmp/lumia-cf.stop
+    wait $LPIDS
+    LPIDS=
+    LRES=
+    for c in "$@"; do
+        n=$(wc -l < /tmp/lumia-cf.loop.$c)
+        b=$(cut -c1-32 /tmp/lumia-cf.loop.$c | grep -c -v -x "$REF")
+        LRES="$LRES CPU $c $n runs, $b wrong;"
+    done
+}
+rapid() {    # NAME POLICY ROUNDS LEVELS (kHz, comma-separated) CPU...
+    local n=$1 p=$2 r=$3 lv=${4//,/ } s0 t0 tr0 l0 fails=0 i f res runs
+    shift 4
+    s0=$(sw $n); l0=$(lf $n); tr0=$(cat $CF/$p/stats/total_trans)
+    loads "$@"
+    sleep 1
+    t0=$(date +%s%N)
+    for ((i = 0; i < r; i++)); do
+        for f in $lv; do echo $f > $CF/$p/scaling_setspeed 2> /dev/null || fails=$((fails + 1)); done
+    done
+    t1=$(date +%s%N)
+    loadcheck "$@"
+    res=$LRES
+    noloads
+    say "$n: $(( r * $(echo $lv | wc -w) )) switches ($lv) in $(( (t1 - t0) / 1000000 )) ms: $fails failed, driver switches +$(( $(sw $n) - s0 )), lock failures +$(( $(lf $n) - l0 )), cpufreq transitions +$(( $(cat $CF/$p/stats/total_trans) - tr0 )); hardware now $(cat $CF/$p/cpuinfo_cur_freq) kHz; gzip loops:$res"
+    state
+    [ $fails = 0 ] || fail "$n: $fails switches failed"
+    echo "$res" | grep -q -E ' [1-9][0-9]* wrong' && fail "$n: wrong gzip checksums under switching"
+    echo "$res" | grep -q -E ' 0 runs' && fail "$n: a gzip loop finished no run"
+    [ "$(drverr)" = 0 ] || fail "clock driver error lines"
+    [ "$(disperr)" = "$E0" ] || fail "new display error lines"
+    return 0
+}
+say "== 32 000 quick switches"
+rapid a57 policy4 10000 633600,384000 4 5
+rapid a53 policy0 3000 384000,600000,672000,787200 0 1 2 3
+
+say "== hotplug (the other A57 core stays online)"
+online 5 0; say "CPU 5 offline: rc $?, online CPUs $(cat /sys/devices/system/cpu/online)"
+level policy4 633600 4
+level policy4 384000 4
+online 5 1; say "CPU 5 online: rc $?, online CPUs $(cat /sys/devices/system/cpu/online), CPU 5 $(mhz 5) MHz, policy4 hardware $(cat $CF/policy4/cpuinfo_cur_freq) kHz"
+online 4 0; say "CPU 4 offline: rc $?, online CPUs $(cat /sys/devices/system/cpu/online)"
+level policy4 633600 5
+level policy4 384000 5
+online 4 1; say "CPU 4 online: rc $?, online CPUs $(cat /sys/devices/system/cpu/online), CPU 4 $(mhz 4) MHz, policy4 hardware $(cat $CF/policy4/cpuinfo_cur_freq) kHz"
+state
+[ "$(cat /sys/devices/system/cpu/online)" = 0-5 ] || fail "not every CPU came back online"
+
+say "== battery"
+BAT=; USB=
+for p in /sys/class/power_supply/*; do
+    case "$(cat $p/type 2>/dev/null)" in Battery) BAT=$p;; USB) USB=$p;; esac
+done
+VALID=1
+if [ -n "$USB" ] && [ "$(cat $USB/online)" = 1 ]; then
+    say "USB connected: unplug the cable for the battery numbers (waiting up to 5 min)"
+    for i in $(seq 1 150); do [ "$(cat $USB/online)" = 0 ] && break; sleep 2; done
+    if [ "$(cat $USB/online)" = 0 ]; then say "USB unplugged; settling 20 s"; sleep 20; else VALID=0; say "USB still connected: measuring anyway, the numbers are not valid"; fi
+fi
+tis() { for p in policy0 policy4; do printf '%s: %s; ' $p "$(awk '{ printf "%d MHz %d s, ", $1 / 1000, $2 / 100 }' $CF/$p/stats/time_in_state)"; done; }
+pw() {    # LABEL SECONDS: battery current and voltage every 10 s
+    local i line="" c v usb=0
+    for p in policy0 policy4; do echo 1 > $CF/$p/stats/reset; done
+    for i in $(seq 10 10 $2); do
+        sleep 10
+        c=$(cat $BAT/current_now 2>/dev/null); v=$(cat $BAT/voltage_now 2>/dev/null)
+        line="$line $(( -${c:-0} / 1000 ))mA/$(( ${v:-0} / 1000 ))mV"
+        [ -n "$USB" ] && [ "$(cat $USB/online)" = 1 ] && usb=1
+    done
+    say "$1: discharge every 10 s:$line | time per level: $(tis)| transitions policy0 $(cat $CF/policy0/stats/total_trans), policy4 $(cat $CF/policy4/stats/total_trans) | $( [ $VALID = 1 ] && [ $usb = 0 ] && echo valid || echo 'NOT VALID (USB connected)')"
+}
+echo 787200 > $CF/policy0/scaling_setspeed; echo 633600 > $CF/policy4/scaling_setspeed
+pw "userspace, top levels (787.2 / 633.6 MHz)" 60
+echo 384000 > $CF/policy0/scaling_setspeed; echo 384000 > $CF/policy4/scaling_setspeed
+pw "userspace, lowest levels (384 / 384 MHz)" 60
+for p in policy0 policy4; do echo schedutil > $CF/$p/scaling_governor; done
+say "schedutil on both clusters: rate limit $(cat $CF/policy0/schedutil/rate_limit_us $CF/policy4/schedutil/rate_limit_us $CF/schedutil/rate_limit_us 2>/dev/null | tr '\n' ' ')us"
+pw "schedutil, idle (first 60 s)" 60
+line=""
+taskset -c 4 sh -c "gzip -1 -c $Z > /dev/null; gzip -1 -c $Z > /dev/null" & bp=$!
+for i in $(seq 1 12); do sleep 0.5; line="$line $(( $(cat $CF/policy4/scaling_cur_freq) / 1000 ))"; done
+kill $bp 2>/dev/null; wait $bp 2>/dev/null
+for i in $(seq 1 6); do sleep 0.5; line="$line $(( $(cat $CF/policy4/scaling_cur_freq) / 1000 ))"; done
+say "schedutil, gzip burst on CPU 4 for 6 s then idle: policy4 MHz every 0.5 s:$line"
+pw "schedutil, idle (next 60 s)" 60
+state
+[ "$(drverr)" = 0 ] || fail "clock driver error lines"
+[ "$(disperr)" = "$E0" ] || fail "new display error lines"
+
+say "== both A57 cores offline, then online again"
+# 384 MHz: with two levels switched in turn, 384 MHz always runs from PLL0, as the UEFI leaves the cluster
+echo userspace > $CF/policy4/scaling_governor
+echo 384000 > $CF/policy4/scaling_setspeed
+say "before: $(grep '^a57' $ST)$(grep -q '^a57: 384000 kHz from PLL0 main' $ST || echo ' (note: not the boot setup, 384 MHz from PLL0)')"
+online 5 0; r5=$?; online 4 0; r4=$?
+say "CPU 5 and 4 offline: rc $r5 $r4, online CPUs $(cat /sys/devices/system/cpu/online)"
+state
+sleep 3
+online 4 1; r4=$?; online 5 1; r5=$?
+say "CPU 4 and 5 online: rc $r4 $r5, online CPUs $(cat /sys/devices/system/cpu/online), CPU 4 $(mhz 4) MHz, CPU 5 $(mhz 5) MHz, policy4 hardware $(cat $CF/policy4/cpuinfo_cur_freq 2>/dev/null) kHz"
+state
+dmesg | grep -i -E 'psci|cpu[45]|lumia-msm8992-cpu-clk|cpufreq' | tail -n 8 | sed 's/^/    /'
+[ "$(cat /sys/devices/system/cpu/online)" = 0-5 ] || fail "CPU 4 / 5 did not come back online"
+level policy4 633600 4 5
+level policy4 384000 4 5
+for p in policy0 policy4; do echo schedutil > $CF/$p/scaling_governor; done
+DONE=1
+say "done: every check passed; schedutil on both clusters for the rest of this boot (policy0 $(cat $CF/policy0/scaling_cur_freq) kHz, policy4 $(cat $CF/policy4/scaling_cur_freq) kHz); display error lines $(disperr) (were $E0)"
