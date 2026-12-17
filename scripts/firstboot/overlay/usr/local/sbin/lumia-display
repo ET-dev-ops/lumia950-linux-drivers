@@ -274,6 +274,24 @@ if grep -qs 'lumia,msm8992-bimc' /proc/device-tree/interconnect-bimc/compatible;
 else
     echo "no interconnect providers in the device tree: memory clock stays at maximum"
 fi
+# CPU frequency scaling (talkman-cpufreq.dtb, the GPU desktop's default since CPU frequency scaling step 2): the CPU
+# cluster clocks for cpufreq-dt (built in, waiting for them), which then makes one policy per cluster with the
+# governor from the command line (schedutil on the desktop entry); the A57 policy gets its voltage (PM8994 S11) and
+# its cooling device (the pm8994-thermal heat limit). The CPU frequency test loads the module itself (after its
+# boot-clock measurements), so not here then.
+if grep -qs 'lumia,msm8992-cpu-clock' /proc/device-tree/soc@0/clock-controller@f9015000/compatible; then
+    if [ $CPUFREQTEST = 1 ]; then
+        echo "CPU frequency test boot: lumia-cpufreq-test loads clk-cpu-msm8992.ko"
+    else
+        insmod $L/clk-cpu-msm8992.ko; rc=$?
+        CF=/sys/devices/system/cpu/cpufreq
+        for i in $(seq 1 20); do [ -d $CF/policy0 ] && [ -d $CF/policy4 ] && break; sleep 0.25; done
+        cd_=$(grep -l '^cpufreq-cpu4$' /sys/class/thermal/cooling_device*/type 2>/dev/null | head -n 1)
+        echo "$(el) clk-cpu-msm8992 rc=$rc; $(for p in policy0 policy4; do printf '%s: %s %s kHz (%s); ' $p "$(cat $CF/$p/scaling_governor 2>/dev/null)" "$(cat $CF/$p/scaling_cur_freq 2>/dev/null)" "$(cat $CF/$p/scaling_available_frequencies 2>/dev/null | tr -s ' ' | sed 's/ $//')"; done)A57 cooling device: ${cd_:+$(dirname $cd_)}$( [ -z "$cd_" ] && echo none)"
+    fi
+else
+    echo "no CPU cluster clocks in the device tree: CPU clocks stay at the UEFI's"
+fi
 insmod $L/msm.ko lumia_min_core_clk=400000000 $MSMOPT; rc=$?; echo "$(el) msm rc=$rc"
 msmrc=$rc
 
@@ -373,8 +391,9 @@ if [ $CPUBWTEST = 1 ]; then
     systemd-run --unit=lumia-cpubwtest --no-block /usr/local/sbin/lumia-gpuclock-test $B/logs cpubw
     echo "CPU memory test started (rc=$?): gpuclock-*.txt"
 fi
-# CPU frequency test (GRUB entry, one boot, talkman-cpufreq.dtb; CPU frequency scaling step 1): lumia-cpufreq-test
-# loads clk-cpu-msm8992.ko, steps both clusters through their levels and checks every switch.
+# CPU frequency test (GRUB entry, one boot, talkman-cpufreq.dtb; CPU frequency scaling steps 1-2):
+# lumia-cpufreq-test loads clk-cpu-msm8992.ko, steps both clusters through their levels (the A57s also through
+# their two voltages) and checks every switch.
 if [ $CPUFREQTEST = 1 ]; then
     systemd-run --unit=lumia-cpufreq-test --no-block /usr/local/sbin/lumia-cpufreq-test $B/logs
     echo "CPU frequency test started (rc=$?): cpufreq-*.txt"

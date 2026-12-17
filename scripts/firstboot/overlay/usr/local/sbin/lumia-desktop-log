@@ -56,12 +56,26 @@ xshot() {
     echo "X screenshot ($1): $(stat -c %s "$DIR/xshot-$S-$1.ppm.gz") bytes gzip"
     sync "$DIR/xshot-$S-$1.ppm.gz"
 }
+# CPU frequency scaling (talkman-cpufreq.dtb): every 10 s each policy's governor and rate, the A57 cap (the
+# pm8994-thermal heat limit), the A57 rail and the zone's temperature.
+CF=/sys/devices/system/cpu/cpufreq
+cpu_line() {
+    [ -d $CF/policy4 ] || return 0
+    local r z
+    r=$(grep -l '^vdd_apc1$' /sys/class/regulator/regulator.*/name 2>/dev/null | head -n 1)
+    z=$(grep -l '^pm8994-thermal$' /sys/class/thermal/thermal_zone*/type 2>/dev/null | head -n 1)
+    echo "CPU: policy0 $(cat $CF/policy0/scaling_governor) $(( $(cat $CF/policy0/scaling_cur_freq) / 1000 )) MHz," \
+         "policy4 $(cat $CF/policy4/scaling_governor) $(( $(cat $CF/policy4/scaling_cur_freq) / 1000 )) MHz (cap $(( $(cat $CF/policy4/scaling_max_freq) / 1000 )) MHz)," \
+         "transitions $(cat $CF/policy0/stats/total_trans 2>/dev/null) / $(cat $CF/policy4/stats/total_trans 2>/dev/null)," \
+         "A57 rail $(cat ${r%/name}/microvolts 2>/dev/null) uV, pm8994-thermal $(awk -v t="$(cat ${z%/type}/temp 2>/dev/null)" 'BEGIN { printf "%.1f C", t / 1000 }')"
+}
 XS=
 loops=0
 end=$(( $(date +%s) + SECS ))
 while [ "$(date +%s)" -lt $end ]; do
     {
         [ $((loops % 2)) = 0 ] && gpu_line
+        [ $((loops % 2)) = 0 ] && cpu_line
         up=$(cut -d. -f1 /proc/uptime)
         case "$XS" in
             "") [ $up -ge 75 ] && { xshot a; XS=a; } ;;

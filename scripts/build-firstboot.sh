@@ -87,8 +87,9 @@ install -m 644 $OUT/lumia-pmi8994-battery.ko usr/local/lib/lumia/lumia-pmi8994-b
 # Read-only CPU probe (scripts/build-cpuprobe.sh; CPU frequency scaling step 0): lumia-cpu-probe loads it on a
 # cpuprobe.flag boot. Optional: without it the probe only measures the clocks and reads the PMIC.
 [ -f $OUT/lumia-cpuprobe.ko ] && install -m 644 $OUT/lumia-cpuprobe.ko usr/local/lib/lumia/lumia-cpuprobe.ko
-# CPU cluster clocks (scripts/build-cpufreq.sh; CPU frequency scaling step 1): lumia-cpufreq-test loads it on the
-# CPU frequency test boot (talkman-cpufreq.dtb). Optional: without it that test stops before any switch.
+# CPU cluster clocks (scripts/build-cpufreq.sh; CPU frequency scaling steps 1-2): lumia-display loads it on the GPU
+# desktop (talkman-cpufreq.dtb, the default), lumia-cpufreq-test on the CPU frequency test boot. Optional: without
+# it the CPU clocks stay at the UEFI's (and that test stops before any switch).
 [ -f $OUT/clk-cpu-msm8992.ko ] && install -m 644 $OUT/clk-cpu-msm8992.ko usr/local/lib/lumia/clk-cpu-msm8992.ko
 # Adreno 418 microcode: a420 PM4/PFP from linux-firmware (not in the image). Binary: installed here, after the
 # CR-stripping pass over the overlay sources.
