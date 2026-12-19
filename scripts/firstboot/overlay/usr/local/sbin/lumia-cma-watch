@@ -1,0 +1,54 @@
+#!/bin/bash
+# Exact use of the reserved contiguous memory (CMA: cma=768M on the GRUB line), for sizing a smaller cma=. Since GPU
+# IOMMU step 2 (msm #50) only scanout buffers and other drivers' contiguous allocations come from it. Reads
+# /sys/kernel/debug/cma/<area>/used: the pages cma_alloc has handed out. Unlike CmaFree in /proc/meminfo it does not
+# count the movable pages the kernel lends out of the area to ordinary programs. Every second for 10 minutes, then
+# every 5 s, for the whole boot. The current and peak figures are kept in /run/lumia-cma (lumia-bootlog,
+# lumia-gpusmmu-test). D:\linux\logs\cma-*.txt gets the start, each new peak (1 MiB or more above the last one
+# logged), a line every 10 minutes and a last line at power-off.
+# Read-only: debugfs counters, no hardware access. Never writes to the area's alloc/free files (they allocate).
+# Usage: lumia-cma-watch LOGDIR (lumia-display starts it before msm loads)
+set -u
+D=/sys/kernel/debug/cma
+R=/run/lumia-cma
+mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+LOG=/dev/null
+[ -d "${1:-}" ] && LOG=$1/cma-$(date +%Y%m%d-%H%M%S).txt
+exec >> "$LOG" 2>&1
+PS=$(getconf PAGESIZE 2>/dev/null || echo 4096)
+up() { local u r; read -r u r < /proc/uptime; echo "$u"; }
+# the largest area is the cma= one
+A=; C=0; areas=
+for a in $D/*/; do
+    [ -r "${a}count" ] || continue
+    read -r n < "${a}count" || continue
+    areas="$areas $(basename "$a") $(( n * PS / 1048576 )) MiB;"
+    [ "$n" -gt "$C" ] && { C=$n; A=${a%/}; }
+done
+if [ -z "$A" ] || [ ! -r "$A/used" ]; then
+    echo "$(up) s: lumia-cma-watch: no readable CMA area under $D: $(ls -d $D/* $D/*/* 2>&1 | tr '\n' ' ' | cut -c1-600)"
+    echo "no readable CMA area under $D" > $R
+    exit 0
+fi
+N=$(basename "$A")
+CM=$(( C * PS / 1048576 ))
+P=0; PT=0; L=0; U=-1; NEXT=600
+fig() { echo "used $(( U * PS / 1024 )) KiB, peak $(( P * PS / 1024 )) KiB ($(( P * PS / 1048576 )) MiB) at $PT s, of $CM MiB (area $N)"; }
+stop() { echo "$(up) s: stopping: $(fig)"; sync "$LOG" 2>/dev/null; exit 0; }
+trap stop TERM INT
+echo "$(up) s: lumia-cma-watch $(date +%T): area $N, $CM MiB ($C pages of $PS bytes); areas:$areas"
+sync "$LOG" 2>/dev/null
+while :; do
+    if ! read -r u < "$A/used"; then echo "$(up) s: cannot read $A/used: stopping"; sync "$LOG" 2>/dev/null; exit 0; fi
+    read -r t r < /proc/uptime; t=${t%.*}
+    [ "$u" -gt "$P" ] && { P=$u; PT=$t; }
+    if [ "$u" != "$U" ]; then U=$u; fig > $R; fi
+    if [ $(( (P - L) * PS )) -ge 1048576 ]; then
+        L=$P; echo "$t s: new peak: $(fig)"; sync "$LOG" 2>/dev/null
+    fi
+    if [ "$t" -ge "$NEXT" ]; then
+        NEXT=$(( NEXT + 600 )); echo "$t s: $(fig)"; sync "$LOG" 2>/dev/null
+    fi
+    if [ "$t" -lt 600 ]; then sleep 1 & else sleep 5 & fi
+    wait $!
+done

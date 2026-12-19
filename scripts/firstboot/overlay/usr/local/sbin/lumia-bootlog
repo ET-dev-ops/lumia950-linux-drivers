@@ -13,6 +13,10 @@ out="$dir/boot-$(date +%Y%m%d-%H%M%S).txt"
     echo "### pending jobs";     systemctl list-jobs --no-pager
     echo "### default target";   systemctl get-default
     echo "### display";          ls -l /dev/fb* /dev/dri 2>&1; cat /proc/fb
+    echo "### gpu iommu";        for p in lumia_gpu_smmu lumia_smmu_state lumia_smmu_powerups lumia_smmu_faults lumia_close_rewait lumia_scanout_live_kib lumia_scanout_fallbacks lumia_fb_refused; do
+                                     printf '%s=%s ' $p "$(cat /sys/module/msm/parameters/$p 2>&1)"; done; echo
+                                 grep -h -E '^(export|unset)' /etc/profile.d/lumia-gpu.sh 2>&1; ls /run/lumia-gmem-* 2>&1
+                                 echo "reserved contiguous memory (lumia-cma-watch): $(cat /run/lumia-cma 2>&1)"
     echo "### input";            cat /proc/bus/input/devices
     echo "### i2c / touch";      ls /sys/bus/i2c/devices/ 2>&1; ls -l /sys/bus/i2c/devices/*/driver 2>&1; ls /sys/bus/rmi4/devices/ 2>&1
     echo "### motion sensor id"; modprobe i2c-dev; /usr/local/sbin/lumia-i2c-id 2>&1
@@ -21,6 +25,9 @@ out="$dir/boot-$(date +%Y%m%d-%H%M%S).txt"
                                  for u in /sys/class/udc/*; do echo "$u state=$(cat $u/state 2>&1) speed=$(cat $u/current_speed 2>&1)"; done
                                  mount -t debugfs none /sys/kernel/debug 2>/dev/null
                                  for f in /sys/kernel/debug/usb/f9200000.usb/link_state /sys/kernel/debug/usb/f9200000.usb/mode; do echo "$f: $(cat $f 2>&1)"; done
+                                 d=$(ls -d /sys/bus/platform/drivers/lumia-usb-hsphy/*/ 2>/dev/null | head -1); s=; [ -n "$d" ] && s=$(cat "${d}status" 2>&1); echo "usb summary: udc $(cat /sys/class/udc/f9200000.usb/state 2>&1) $(cat /sys/class/udc/f9200000.usb/current_speed 2>&1); hsphy $([ -n "$d" ] && echo bound || echo 'not bound'); $(echo "$s" | grep -o 'vbus=[a-z]*'); $(echo "$s" | sed -n 's/.*\(tcsr_reg=[0-9a-f]* (UEFI [0-9a-f]*)\).*/TCSR \1/p'); $(echo "$s" | sed -n 's/.*\(pull-up=.*\) vdda18=.*/\1/p')"
+                                 if ls -d /sys/bus/platform/devices/xhci-hcd.* >/dev/null 2>&1; then echo "usb host summary: dwc3 mode $(cat /sys/kernel/debug/usb/f9200000.usb/mode 2>&1); devices: $(for u in /sys/bus/usb/devices/[0-9]*-*; do case "$u" in *:*) continue;; esac; [ -e "$u/idVendor" ] && printf '%s %s:%s %s; ' "${u##*/}" "$(cat $u/idVendor)" "$(cat $u/idProduct)" "$(cat $u/product 2>/dev/null)"; done)disks: $(ls /sys/block | grep '^sd' | tr '\n' ' ')"; fi
+                                 for f in /sys/bus/platform/drivers/lumia-usb-hsphy/*/status /sys/bus/platform/drivers/lumia-usb-hsphy/*/regs; do [ -e "$f" ] && echo "hsphy $(basename $f): $(cat $f 2>&1)"; done
                                  dmesg | grep -i -E 'dwc3|udc|gadget|usb' | tail -20
     echo "### bmi160";           dmesg | grep -i -E 'bmi160|2-0068' ; ls /sys/bus/i2c/devices/2-0068/ 2>&1; cat /sys/bus/i2c/devices/2-0068/driver_override 2>&1
     echo "### lsmod";            lsmod

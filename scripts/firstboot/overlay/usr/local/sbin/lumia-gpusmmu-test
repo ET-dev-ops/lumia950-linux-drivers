@@ -1,0 +1,440 @@
+#!/bin/bash
+# GPU IOMMU test 17, one boot (armed by D:\linux\gpusmmu.flag; lumia-display loads msm with lumia_gpu_smmu=1 and
+# starts this as a transient unit). Tests 1-4 found that this SMMU faults on leaves WITH the access flag unless
+# SCTLR.AFFD is set, and refuses privileged accesses to user pages; test 5 ran SCTLR M|AFFD with two page tables
+# (bank 0 user leaves, bank 1 privileged leaves): bank 0 translated right, bank 1 refused (likely a TLB shared by
+# both banks' ASID 0). Test 6 adds ASIDPNE and ASID 1 for bank 1, checks bank 1 first and logs both banks' tables.
+# Test 6 passed (the GPU ran translated), but glxgears fell from about 155 to 93-100 FPS. Test 7 measures that in
+# one boot: after the reclaim step, glxgears 22 s translated, then msm lumia_gpu_smmu_off=1 (translation off at the
+# GPU's next power-up, waited for), then glxgears 22 s on physical addresses; the GPU clock is sampled during both,
+# and msm's counters give the GPU memory mapped in 2 MiB blocks and in 4 KiB pages. Test 7: 103 FPS translated,
+# 149 physical (69%), same GPU clock; the offscreen GPU load did not slow down. Test 8 started big buffers on
+# 2 MiB boundaries: one GPU hang (a read from an unmapped 2 MiB block) and KWin restarting compositing all boot,
+# so its numbers are void and that alignment is gone. Test 9 repeats test 7 without it: msm #47 only counts (big
+# allocations and how many start on 2 MiB; live buffers under 2 MiB and the 4 KiB ends of bigger ones); glxgears
+# windowed and full screen, translated and then physical; KWin's compositing state before the runs and its GL
+# restarts and the GPU hangs for the whole boot (read from the journal, which the kernel log can outrun). Test 9:
+# stable; window 99.7 translated / 159.7 physical FPS (62%), full screen 34.8 / 40.9 (85%): about 4 ms more per
+# frame in both, so a fixed cost per frame, while lumia-gl-test (offscreen) did not slow down. Test 10 splits it:
+# in each mode, glxgears in a window with KWin compositing on, then with compositing suspended (D-Bus
+# org.kde.kwin.Compositing suspend/resume: not saved, KWin composites again after resume), then lumia-gl-test 15 s
+# offscreen; each glxgears run logs the CPU time of glxgears (and its kernel part), Xorg and kwin_x11 over 20 s,
+# all-core CPU load and the CPU clocks. Test 10: the gap shows only while KWin composites (63%, +3.7 ms per frame;
+# compositing suspended 98%, offscreen round trip 2.29 / 2.28 ms, CPU per frame the same), and not from the 4 KiB
+# ends of big buffers. Test 11 checks the suspect, texture reads from buffers under 2 MiB (4 KiB pages): in each
+# mode, glxgears in a window (compositing on) and lumia-gl-test texload 20 s offscreen (a 2048x2048 target covered
+# at one texel per pixel by 16 separate 1 MiB textures or by one 16 MiB texture, alternating every second; same
+# bytes read and written, only the buffer size differs). Test 11: texture reads cost nothing translated, but the
+# boot had test 8's failure again (a GPU hang at 48.75 s, then a "user read, level 2" fault in a 16 MiB screen
+# buffer that was just freed and made again, then KWin re-initialising GL all boot), so test 8 was not #47.
+# Cause, read in the kernel source: every context shares the one physical VM, and msm_gem_close() unmaps a buffer
+# after an unlocked wait, so a submit from another context in between leaves a GPU job on an unmapped buffer.
+# Test 12 = fix #48 (close waits again under the locks while a fence is pending; msm counts it in
+# lumia_close_rewait) + test 11's runs. Test 12 (two boots): clean, 0 faults, 0 hangs, but close re-waits 0, so
+# #48 is unproven; glxgears 62-64%; texture reads +2-3% whatever the page size. Test 13 adds lumia-gl-test wrload
+# 20 s in each mode: render targets with depth buffers (as glxgears' window has), 16 separate 512x512 ones
+# (buffers under 2 MiB: 4 KiB pages) or one 2048x2048, same pixels written, alternating every second. Test 13: writes
+# +1% small and big, texture reads +2%, glxgears 65%; CPU time per frame unchanged and the cores less busy, so the
+# extra 3.7 ms per frame is spent waiting. Test 14 drops the texture and write loads (settled) and, after each
+# glxgears run, runs glxgears 14 s more with kernel event tracing (tracefs) on for 5 s of it: the GPU scheduler's job
+# events (queued, run, done, dependencies), CPU waits on fences, and msm's submit/retire/clock events. The trace is
+# kept in the logs; a summary gives the GPU busy time, each process's GPU time per job and its waits. Test 14: the
+# GPU time is dominated by Xorg's full-screen jobs at KWin's frame rate (the landscape rotation shadow, glamor):
+# 45-75% slower translated, KWin's composite +14%, glxgears' own jobs small. Test 15 keeps the glxgears runs and
+# traces and adds lumia-gl-test copyload 24 s in each mode: 2560x1440 copies straight or rotated by 90 degrees, with
+# normal GL textures or linear GBM buffers (as glamor's), to find which property costs. Test 15: #48 caught the race
+# once (re-waits 1, no fault); copies +2.2 ms translated (+26-35%) straight or rotated, normal = linear (the A4xx has
+# only linear buffers). Test 16 drops the trace and copyload runs and adds lumia-gl-test rsload 20 s twice per mode,
+# with GMEM and with FD_MESA_DEBUG=sysmem: straight copies with and without a clear first (no clear = GMEM loads the
+# target's old contents), 2560x1440 and 2048x2048. Test 16: no-clear copies take the same time with and without
+# sysmem, so Mesa draws a batch with no clear (and at most 5 draws) straight to memory even in GMEM mode; that costs
+# +33-65% translated, while GMEM tile rendering (cleared batches) costs +3-5%. Xorg's rotation-shadow copies are
+# such batches. Test 17 (the word "gmem" in gpusmmu.flag): the whole desktop (SDDM, X, the session) and glxgears
+# run with FD_MESA_DEBUG=gmem, Mesa's "use gmem rendering when it is permitted", so those batches render in tiles
+# too; rsload runs with Mesa's own choice and forced GMEM. Success: glxgears translated near physical (test 16: 62%).
+# Test 17 (2026-12-19): 160.4 / 166.3 FPS (96%), forced copies -3 to +9 %; forced GMEM and translation became the
+# default. Test 18 (D:\linux\gpusmmu2.flag, msm lumia_gpu_smmu=2, #50: IOMMU step 2): GPU buffers come from ordinary
+# memory at GPU addresses the VM hands out, mapped in 4 KiB pages; only scanout buffers stay contiguous CMA. No
+# physical fallback, so no switch-off and no physical runs: glxgears and the copies run translated only and are
+# compared with test 17's translated numbers; the CMA low point (only scanout buffers should use CMA now) sizes the
+# smaller cma= for the GRUB line. Success: self-tests 3/4 passed, 0 faults, 0 hangs, frame rate near test 17's,
+# CMA use far below 768 MiB.
+# Faults are logged with FSYNR0 decoded ("msm8992 GPU SMMU: fault in CBn (user|priv)
+# ... privileged|user read|write"); self-test 4's expected fault says which bank and privilege the CP's writes use.
+# If the CP fails while translating, msm resets the GPU core and starts it again on physical addresses (once).
+# lumia_smmu_sctlr is the value in use. msm #43 sets up the GPU SMMU's context banks 0/1 at every
+# GPU power-up, right after TrustZone's restore, and maps every GPU buffer at its own physical address: nothing
+# moves, but addresses outside GPU buffers now fault (reads give 0, writes are dropped) instead of reaching RAM.
+# The kernel log has the set-up line with three hardware address translations, and the first power-up's
+# self-tests 3 (an address mapped elsewhere must be translated) and 4 (an unmapped address must fault).
+# This logs: those lines; the boot GL check (gputest-*.txt: system memory and GMEM); the SMMU counters
+# (/sys/module/msm/parameters/lumia_smmu_*: state 1 = translating, power-ups, faults found at power-down, TLB
+# invalidations) every 15 s for about 7 minutes; a 30 s GPU load in GMEM and one in system memory (lumia-gl-test)
+# from uptime 200 s (after the panel test's frame-rate run, if armed, at 100-150 s); GPU hang, SMMU fault and
+# display error lines; the scanout buffers and the CMA low point (to size CMA for step 2).
+# Fix #44 (a purged buffer frees its GPU address range): at about 290 s the msm shrinker is run once on purpose
+# (debugfs dri/N/shrink: purges Mesa's cached buffers), then a 30 s GPU load allocates again; failed GPU submits
+# ("submit failed", -28 before the fix) are counted all boot, and msm #46 counts purged buffers on the physical VM
+# (lumia_phys_purged, _purged_kib) and GPU address allocations that failed there with -ENOSPC (lumia_phys_nospc).
+# Fix #45 (crash dumps skip TrustZone registers) only
+# runs on a GPU hang. Two verdicts at the end: SMMU, and fixes.
+# Usage: lumia-gpusmmu-test DIR
+set -u
+DIR=$1
+OUT=$DIR/gpusmmu-$(date +%Y%m%d-%H%M%S).txt
+exec > >(tee -a "$OUT") 2>&1
+P=/sys/module/msm/parameters
+G=/usr/local/bin/lumia-gl-test
+DPAT="mdp5_irq_error|errors: [0-9a-f]{8}|pp done time ?out|flip_done timed out|vblank time ?out|commit wait timed out|underrun"
+up() { cut -d' ' -f1 /proc/uptime; }
+upi() { cut -d. -f1 /proc/uptime; }
+say() { echo "$(up) s: $*"; sync "$OUT"; }
+par() { cat $P/$1 2>/dev/null || echo '?'; }
+cnt() { echo "state $(par lumia_smmu_state), SCTLR $(par lumia_smmu_sctlr), power-ups $(par lumia_smmu_powerups), faults $(par lumia_smmu_faults), TLB invalidations $(par lumia_smmu_flushes), mapped $(par lumia_smmu_kib_2m) KiB in 2 MiB blocks + $(par lumia_smmu_kib_4k) KiB in 4 KiB pages, map calls $(par lumia_smmu_maps); buffers mapped: $(par lumia_smmu_bufs_small) under 2 MiB ($(par lumia_smmu_kib_small) KiB), $(par lumia_smmu_bufs_big) of 2 MiB+ ($(par lumia_smmu_kib_4k_big) KiB of them in 4 KiB pages); big allocations $(par lumia_contig_big) ($(par lumia_contig_big_2m) on 2 MiB); close re-waits (#48) $(par lumia_close_rewait)"; }
+kmsg() { { journalctl -k -b -o short-monotonic --no-pager 2>/dev/null || dmesg; } | grep -v -E 'lumia-gpusmmu-test'; }
+hangs() { kmsg | grep -c -i -E 'hangcheck|recover_worker|gpu fault|page fault|Internal error'; }
+subfail() { journalctl -b -o cat --no-pager 2>/dev/null | grep -c 'submit failed'; }
+faultlines() { kmsg | grep -c 'Lumia GPU SMMU fault'; }
+disperr() { kmsg | grep -c -i -E "$DPAT"; }
+cmafree() { awk '/^CmaFree/ { print int($2 / 1024) }' /proc/meminfo; }
+# The low point lives in a file: cma() runs inside $(...), where a shell variable would not stick (test 2 bug)
+CL=/run/lumia-gpusmmu-cmalow
+cmafree > $CL
+cma() { local f=$(cmafree) l=$(cat $CL 2>/dev/null || echo 999999); [ "$f" -lt "$l" ] && { l=$f; echo $l > $CL; }; echo "CMA free $f MiB (low $l)"; }
+gem() { echo "purged phys-VM buffers $(par lumia_phys_purged) ($(( $(par lumia_phys_purged_kib) / 1024 )) MiB), -ENOSPC $(par lumia_phys_nospc)"; }
+# the #43 lines, without #34's restore line of every power-up
+smmulines() { kmsg | grep -E 'Lumia GPU SMMU|msm8992 GPU SMMU|Lumia GPU self-test|msm8992 GPU' | grep -v 'restored, context banks 0/1 not translating\|restore_sec_cfg(18, 0) = 0'; }
+STEP2=0; [ "$(par lumia_gpu_smmu)" = 2 ] && STEP2=1	# test 18: msm #50, no physical fallback
+
+say "lumia-gpusmmu-test $(date +%T): msm lumia_gpu_smmu=$(par lumia_gpu_smmu); $(cnt); CMA $(awk '/^CmaTotal/ { print int($2 / 1024) }' /proc/meminfo) MiB, $(cma)"
+H0=0; E0=0
+for i in $(seq 1 60); do
+    [ "$(par lumia_smmu_powerups)" != 0 ] && break
+    case "$(par lumia_smmu_state)" in -*) break;; esac
+    sleep 2
+done
+say "after the first GPU power-up: $(cnt)"
+say "kernel lines (GPU SMMU, self-tests):"
+smmulines | sed 's/^/    /'
+GT=$(ls -t $DIR/gputest-*.txt 2>/dev/null | head -n 1)
+for i in $(seq 1 60); do
+    [ -n "$GT" ] && grep -q 'GL RESULT' "$GT" && break
+    sleep 2
+    GT=$(ls -t $DIR/gputest-*.txt 2>/dev/null | head -n 1)
+done
+say "boot GL check ($(basename "${GT:-none}")):"
+[ -n "$GT" ] && grep -E 'GL RESULT|GMEM|rc=' "$GT" | tail -n 12 | sed 's/^/    /'
+[ -e /run/lumia-gmem-ok ] && say "GMEM checks passed: the desktop uses GMEM" || say "GMEM checks: no /run/lumia-gmem-ok"
+
+while [ "$(upi)" -lt 200 ]; do
+    say "$(cnt); $(cma); hang lines $(hangs), SMMU fault lines $(faultlines), display error lines $(disperr), failed submits $(subfail); $(gem)"
+    sleep 15
+done
+
+GLOK=1
+for mode in gmem sysmem; do
+    L=$DIR/gpusmmu-gl-$mode-$(date +%H%M%S).txt
+    b=$(par lumia_smmu_faults); h=$(hangs)
+    if [ ! -x $G ]; then
+        say "GPU load ($mode): no $G"; GLOK=0; continue
+    fi
+    if [ $mode = sysmem ]; then FD_MESA_DEBUG=sysmem $G load 30 0 > $L 2>&1; else $G load 30 0 > $L 2>&1; fi
+    rc=$?
+    say "GPU load 30 s ($mode): lumia-gl-test rc $rc, $(grep -E 'load (5|15|25) s:|load done|failed' $L | sed 's/^ *//' | tr '\n' ';') faults +$(( $(par lumia_smmu_faults) - b )), hang lines +$(( $(hangs) - h )); $(cnt)"
+    { [ $rc = 0 ] && grep -q 'load done' $L; } || GLOK=0
+    sleep 5
+done
+
+# Fix #44: purge on purpose, then allocate again
+SH=$(ls /sys/kernel/debug/dri/*/shrink 2>/dev/null | head -n 1)
+PURGEOK=1
+if [ -z "$SH" ]; then
+    say "reclaim: no msm shrink file in debugfs"; PURGEOK=0
+else
+    s0=$(subfail); c0=$(cmafree); p0=$(par lumia_phys_purged); n0=$(par lumia_phys_nospc)
+    echo 1000000 > "$SH"; rc=$?
+    say "reclaim: msm shrinker run on $SH (rc $rc): $(cat "$SH" 2>/dev/null || echo '?') pages freed; CMA free $c0 -> $(cmafree) MiB; $(gem) (purged by this run $(( $(par lumia_phys_purged) - p0 )))"
+    sleep 3
+    L=$DIR/gpusmmu-gl-afterpurge-$(date +%H%M%S).txt
+    h=$(hangs)
+    $G load 30 0 > $L 2>&1; rc=$?
+    say "GPU load 30 s after the reclaim: lumia-gl-test rc $rc, $(grep -E 'load done|failed' $L | sed 's/^ *//' | tr '\n' ';') failed submits +$(( $(subfail) - s0 )), -ENOSPC +$(( $(par lumia_phys_nospc) - n0 )), hang lines +$(( $(hangs) - h )); $(cma)"
+    { [ $rc = 0 ] && grep -q 'load done' $L; } || PURGEOK=0
+fi
+
+# Tests 7/9/10: glxgears translated, translation off at the next GPU power-up, then the same on physical addresses
+XA=$(ls /home/*/.Xauthority 2>/dev/null | head -n 1)
+XU=$(stat -c %U "$XA" 2>/dev/null); XID=$(id -u "$XU" 2>/dev/null)
+if [ -e /run/lumia-gmem-forced ]; then MESA="env FD_MESA_DEBUG=gmem"	# test 17: forced GMEM desktop
+elif [ -e /run/lumia-gmem-desktop ]; then MESA="env -u FD_MESA_DEBUG"; else MESA="env FD_MESA_DEBUG=sysmem"; fi
+menv() { local p=$(pgrep -o -x "$1"); [ -n "$p" ] && { tr '\0' '\n' < /proc/$p/environ 2>/dev/null | grep -m1 '^FD_MESA_DEBUG=' || echo 'no FD_MESA_DEBUG'; } || echo 'not running'; }
+DF=$(ls -d /sys/class/devfreq/*.gpu 2>/dev/null | head -n 1)
+HZ=$(getconf CLK_TCK 2>/dev/null || echo 100)
+ticks() { [ -n "$1" ] && awk '{ print $14, $15 }' /proc/$1/stat 2>/dev/null || echo "0 0"; }	# user, kernel
+# uptime; glxgears, Xorg, kwin_x11 (user kernel each); all cores busy, total (from /proc/stat)
+cpusnap() { echo "$(up) $(ticks "$(pgrep -n -x glxgears)") $(ticks "$(pgrep -o -x Xorg)") $(ticks "$(pgrep -o -x kwin_x11)") $(awk '/^cpu / { t = 0; for (i = 2; i <= NF; i++) t += $i; print t - $5 - $6, t; exit }' /proc/stat)"; }
+cpufq() { echo "$(( $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || echo 0) / 1000 ))/$(( $(cat /sys/devices/system/cpu/cpu4/cpufreq/scaling_cur_freq 2>/dev/null || echo 0) / 1000 ))"; }
+gears() {	# $1 = label, then glxgears options; prints the average FPS on stdout, logs one line
+    local lbl=$1; shift
+    local L=$DIR/gpusmmu-gears-$lbl-$(date +%H%M%S).txt f0=$(par lumia_smmu_flushes) m0=$(par lumia_smmu_maps) a fq cf c
+    ( sleep 1; cpusnap > $L.cpu
+      for i in 1 2 3 4; do sleep 5; echo "$(cat $DF/cur_freq 2>/dev/null || echo '?') $(cpufq)"; done > $L.freq
+      cpusnap >> $L.cpu ) &
+    DISPLAY=:0 XAUTHORITY=$XA $MESA vblank_mode=0 timeout 22 glxgears "$@" 2>&1 | grep 'FPS' > $L
+    wait
+    a=$(awk '/FPS/ { s += $(NF-1); n++ } END { if (n) printf "%.1f", s / n; else print "none" }' $L)
+    fq=$(awk '{ printf "%s%s", (NR > 1 ? " " : ""), ($1 ~ /^[0-9]+$/ ? int($1 / 1000000) : "?") }' $L.freq)
+    cf=$(awk '{ printf "%s%s", (NR > 1 ? " " : ""), $2 }' $L.freq)
+    c=$(awk -v hz="$HZ" 'function pc(i, j,  d) { d = e[i] + e[j] - s[i] - s[j]; return d < 0 ? "?" : sprintf("%.0f", 100 * d / hz / t) }
+        NR == 1 { split($0, s) } NR == 2 { split($0, e); t = e[1] - s[1]
+        if (t <= 0 || e[9] <= s[9]) { print "?"; exit }
+        printf "glxgears %s%% (kernel %s%%), Xorg %s%%, kwin_x11 %s%% of one core; all cores busy %.0f%% (over %.1f s)", pc(2, 3), pc(3, 0), pc(4, 5), pc(6, 7), 100 * (e[8] - s[8]) / (e[9] - s[9]), t }' $L.cpu)
+    echo "$(up) s: glxgears ($lbl${1:+ $*}, $MESA): $(sed 's/ frames in 5.0 seconds = /\//; s/ FPS//' $L | tr '\n' ' ')FPS, average $a FPS; GPU clock samples $fq MHz; CPU clocks cpu0/cpu4 $cf MHz; CPU: ${c:-?}; TLB invalidations +$(( $(par lumia_smmu_flushes) - f0 )), map calls +$(( $(par lumia_smmu_maps) - m0 )); $(cnt)" >&2
+    echo "$a"
+}
+kwinstate() { local u=$(stat -c %U "$XA" 2>/dev/null) id
+    id=$(id -u "$u" 2>/dev/null) || { echo "KWin: ?"; return; }
+    echo "KWin: $(runuser -u "$u" -- env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$id/bus qdbus org.kde.KWin /KWin supportInformation 2>/dev/null | grep -m1 -E '^Compositing is' || echo 'compositing state unknown'); GL inits this boot $(journalctl -b -o cat --no-pager _COMM=kwin_x11 2>/dev/null | grep -c '^OpenGL version:')"; }
+kq() { [ -n "$XID" ] || return 1; runuser -u "$XU" -- env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$XID/bus qdbus org.kde.KWin /Compositor "$@" 2>/dev/null; }
+compwait() {	# $1 = true|false: waits up to 10 s for KWin's Compositing.active to read that; prints what it read
+    local i a
+    for i in $(seq 1 10); do a=$(kq active); [ "$a" = "$1" ] && break; sleep 1; done
+    echo "${a:-?}"
+}
+# never leave compositing suspended; a file, because gearsoff runs inside $(...), where a variable would not stick
+CS=/run/lumia-gpusmmu-compsuspended
+rm -f $CS
+trap '[ -e $CS ] && { kq resume > /dev/null; rm -f $CS; }; true' EXIT
+trap 'exit 143' TERM INT
+gearsoff() {	# $1 = label: glxgears in a window with KWin compositing suspended; prints the average FPS
+    local a=none s
+    touch $CS; kq suspend > /dev/null
+    s=$(compwait false)
+    sleep 2
+    if [ "$s" = false ]; then a=$(gears "$1"); else echo "$(up) s: compositing did not suspend (active reads '$s'): no $1 run" >&2; fi
+    kq resume > /dev/null; rm -f $CS
+    s=$(compwait true)
+    echo "$(up) s: compositing resumed (active reads '$s')" >&2
+    sleep 3
+    echo "${a:-none}"
+}
+texload() {	# $1 = label: lumia-gl-test texload 20 s; prints "SMALL BIG" (mean ms per frame of each), logs one line
+    local L=$DIR/gpusmmu-tex-$1-$(date +%H%M%S).txt r s b f0=$(par lumia_smmu_flushes) m0=$(par lumia_smmu_maps)
+    $MESA $G texload 20 > $L 2>&1; r=$?
+    s=$(sed -n 's/.*texload done: small [0-9]* frames, mean \([0-9.]*\) ms.*/\1/p' $L)
+    b=$(sed -n 's/.*texload done: .*; big [0-9]* frames, mean \([0-9.]*\) ms.*/\1/p' $L)
+    echo "$(up) s: texture-read load 20 s ($1, 2048x2048 target; small = 16 textures of 1 MiB, big = one of 16 MiB): rc $r; $(grep -E 'texload (1|2|3|4) s|texload done|failed|incomplete|out of memory' $L | sed 's/^ *//' | tr '\n' ';') GPU clock $(( $(cat $DF/cur_freq 2>/dev/null || echo 0) / 1000000 )) MHz at the end; TLB invalidations +$(( $(par lumia_smmu_flushes) - f0 )), map calls +$(( $(par lumia_smmu_maps) - m0 )), faults $(par lumia_smmu_faults), hang lines $(hangs); $(cnt)" >&2
+    echo "${s:-none} ${b:-none}"
+}
+wrload() {	# $1 = label: lumia-gl-test wrload 20 s; prints "SMALL BIG" (mean ms per frame of each), logs one line
+    local L=$DIR/gpusmmu-wr-$1-$(date +%H%M%S).txt r s b f0=$(par lumia_smmu_flushes) m0=$(par lumia_smmu_maps)
+    $MESA $G wrload 20 > $L 2>&1; r=$?
+    s=$(sed -n 's/.*wrload done: small [0-9]* frames, mean \([0-9.]*\) ms.*/\1/p' $L)
+    b=$(sed -n 's/.*wrload done: .*; big [0-9]* frames, mean \([0-9.]*\) ms.*/\1/p' $L)
+    echo "$(up) s: render-target write load 20 s ($1; small = 16 targets of 512x512, big = one of 2048x2048, with depth): rc $r; $(grep -E 'wrload (1|2|3|4) s|wrload done|failed|incomplete' $L | sed 's/^ *//' | tr '\n' ';') TLB invalidations +$(( $(par lumia_smmu_flushes) - f0 )), map calls +$(( $(par lumia_smmu_maps) - m0 )), faults $(par lumia_smmu_faults), hang lines $(hangs); $(cnt)" >&2
+    echo "${s:-none} ${b:-none}"
+}
+# GPU job trace summary (gawk): -v fps= (glxgears FPS during the trace), -v f0= (GPU clock in Hz at the start;
+# msm_gpu_freq_change reports MHz, and fires on every devfreq target call, not only on changes)
+read -r -d '' TSUM <<'AWK'
+function nm(c) { return (c in cname) ? cname[c] : "ctx" c }
+function f2(x) { return sprintf("%.2f", x) }
+/^#/ { if ($2 == "entries-in-buffer/entries-written:") { split($3, a, "/"); inbuf = a[1]; written = a[2] } next }
+/LOST [0-9]+ EVENTS/ { match($0, /LOST ([0-9]+) EVENTS/, a); lost += a[1]; next }
+{
+    for (i = 2; i <= NF; i++) if ($i ~ /^\[[0-9]+\]$/) break
+    if (i > NF) next
+    task = $1; for (j = 2; j < i; j++) task = task " " $j
+    pid = task; sub(/.*-/, "", pid); comm = task; sub(/-[0-9]+$/, "", comm); sub(/:.*/, "", comm)
+    k = i + 1; if ($k !~ /^[0-9]+\.[0-9]+:$/) k++
+    ts = $k; sub(/:$/, "", ts); ts += 0
+    ev = $(k + 1); sub(/:$/, "", ev)
+    if (!nev++) t0 = ts
+    t1 = ts
+    if (ev ~ /^drm_sched_job_/) {
+        if (!match($0, /fence=([0-9]+):([0-9]+)/, f)) next
+        key = f[1] ":" f[2]; c = f[1]; jc[key] = c
+        if (ev == "drm_sched_job_queue") { q[key] = ts; if (!(c in cname)) cname[c] = comm }
+        else if (ev == "drm_sched_job_run") r[key] = ts
+        else if (ev == "drm_sched_job_done") d[key] = ts
+        else if (match($0, /depends on (unsignalled )?fence=([0-9]+):/, g)) {
+            if (ev == "drm_sched_job_unschedulable") unsch[c]++
+            else if (g[2] != c && g[2] != c - 1) xdep[c]++
+        }
+    } else if (ev == "dma_fence_wait_start") { ws[pid] = ts; wc[pid] = comm }
+    else if (ev == "dma_fence_wait_end") {
+        if (pid in ws) { w = ts - ws[pid]; wn[wc[pid]]++; wt[wc[pid]] += w; if (w > wm[wc[pid]]) wm[wc[pid]] = w; delete ws[pid] }
+    }
+    else if (ev == "msm_gpu_freq_change") { if (match($0, /new_freq=([0-9]+)/, f)) { nf++; fe[nf] = ts; fv[nf] = f[1] } }
+    else if (ev == "msm_gpu_suspend") sus++
+    else if (ev == "msm_gpu_resume") res++
+    else if (ev == "msm_gpu_submit") subs++
+    else if (ev == "msm_gpu_submit_retired") rets++
+}
+END {
+    win = t1 - t0
+    if (nev < 2 || win <= 0) { print "no events traced"; print "KEY none none"; exit }
+    for (key in d) if (key in r) ord[sprintf("%017.6f %s", d[key], key)] = key
+    n = asorti(ord, idx); prev = 0
+    for (i = 1; i <= n; i++) {
+        key = ord[idx[i]]; p = nm(jc[key]); procs[p] = 1
+        st = r[key] > prev ? r[key] : prev; inc = d[key] - st; if (inc < 0) inc = 0
+        g[p] += inc; gn[p]++; busy += inc; prev = d[key]; rd[p] += d[key] - r[key]
+        if (key in q) { x = r[key] - q[key]; qr[p] += x; qn[p]++; if (x > qm[p]) qm[p] = x }
+    }
+    for (c in xdep) xd[nm(c)] += xdep[c]
+    for (c in unsch) us[nm(c)] += unsch[c]
+    fq = f0 / 1e6; last = t0; acc = 0
+    for (i = 1; i <= nf; i++) { if (fe[i] > last) { acc += fq * (fe[i] - last); last = fe[i] } fq = fv[i] }
+    acc += fq * (t1 - last)
+    PROCINFO["sorted_in"] = "@ind_str_asc"
+    s = ""
+    for (p in procs) s = s sprintf("%s%s %.0f/s, GPU %s ms, run->done %s ms, queue->run %s ms (max %s), deps on other processes %d, waited on unsignalled %d",
+        s == "" ? "" : "; ", p, gn[p] / win, f2(1000 * g[p] / gn[p]), f2(1000 * rd[p] / gn[p]), qn[p] ? f2(1000 * qr[p] / qn[p]) : "?", f2(1000 * qm[p]), xd[p], us[p])
+    w = ""
+    for (p in wn) w = w sprintf("%s%s %d waits, %s ms in all (mean %s, max %s)", w == "" ? "" : "; ", p, wn[p], f2(1000 * wt[p]), f2(1000 * wt[p] / wn[p]), f2(1000 * wm[p]))
+    pf = fps > 0 ? f2(1000 * busy / (fps * win)) : "none"
+    printf "%.2f s traced, %d events (buffer %s/%s, lost %d); GPU busy %.0f%% (%s ms); GPU busy per glxgears frame %s ms; GPU clock %.0f MHz average, %d changes; suspends %d, resumes %d; msm submits %d, retired %d; per process (jobs/s, GPU = exclusive GPU time per job, run->done incl. waiting on the ring, queue->run = scheduler wait): %s; CPU waits on fences: %s\n",
+        win, nev, inbuf, written, lost, 100 * busy / win, f2(1000 * busy), pf, acc / win, nf, sus, res, subs, rets, s, w == "" ? "none" : w
+    printf "KEY %s %.0f\n", pf, 100 * busy / win
+}
+AWK
+T=/sys/kernel/tracing
+TEV="gpu_scheduler/drm_sched_job_queue gpu_scheduler/drm_sched_job_run gpu_scheduler/drm_sched_job_done gpu_scheduler/drm_sched_job_add_dep gpu_scheduler/drm_sched_job_unschedulable dma_fence/dma_fence_wait_start dma_fence/dma_fence_wait_end drm_msm_gpu/msm_gpu_submit drm_msm_gpu/msm_gpu_submit_retired drm_msm_gpu/msm_gpu_freq_change drm_msm_gpu/msm_gpu_suspend drm_msm_gpu/msm_gpu_resume"
+tev() {	# $1 = 1|0: switches the traced events on or off; prints the ones that are missing
+    local e m=
+    for e in $TEV; do if [ -w $T/events/$e/enable ]; then echo $1 > $T/events/$e/enable; else m="$m $e"; fi; done
+    echo "${m# }"
+}
+gtrace() {	# $1 = label: glxgears in a window 14 s, GPU job events traced over its 6-11 s; prints "MS_PER_FRAME BUSY%"
+    local L=$DIR/gpusmmu-trace-$1-$(date +%H%M%S).txt bk on m fps f0 s
+    [ -e $T/trace ] || mount -t tracefs tracefs $T 2>/dev/null
+    if [ ! -w $T/tracing_on ]; then echo "$(up) s: GPU job trace ($1): tracefs not available" >&2; echo "none none"; return; fi
+    on=$(cat $T/tracing_on); bk=$(sed 's/.*expanded: \([0-9]*\).*/\1/; s/ .*//' $T/buffer_size_kb 2>/dev/null)
+    echo 0 > $T/tracing_on; echo > $T/trace
+    echo mono > $T/trace_clock 2>/dev/null; echo 2048 > $T/buffer_size_kb
+    m=$(tev 1)
+    ( DISPLAY=:0 XAUTHORITY=$XA $MESA vblank_mode=0 timeout 14 glxgears 2>&1 | grep 'FPS' > $L.fps ) &
+    sleep 6; f0=$(cat $DF/cur_freq 2>/dev/null)
+    echo 1 > $T/tracing_on; sleep 5; echo 0 > $T/tracing_on
+    wait
+    tev 0 > /dev/null
+    cat $T/trace > $L
+    echo > $T/trace; echo "${bk:-1408}" > $T/buffer_size_kb; echo local > $T/trace_clock 2>/dev/null; echo "${on:-1}" > $T/tracing_on
+    fps=$(sed -n '2s/.* = \([0-9.]*\) FPS.*/\1/p' $L.fps)
+    s=$(gawk -v fps="${fps:-0}" -v f0="${f0:-0}" "$TSUM" $L 2>&1)
+    echo "$(up) s: GPU job trace ($1, glxgears ${fps:-?} FPS over 5-10 s, events traced over 6-11 s${m:+; events missing: $m}): $(echo "$s" | grep -v '^KEY ')" >&2
+    s=$(echo "$s" | sed -n 's/^KEY //p'); echo "${s:-none none}"
+}
+copyload() {	# $1 = label: lumia-gl-test copyload 24 s; prints "SN RN SL RL" (mean ms per frame of each way), logs one line
+    local L=$DIR/gpusmmu-copy-$1-$(date +%H%M%S).txt r w o= f0=$(par lumia_smmu_flushes) m0=$(par lumia_smmu_maps)
+    $MESA $G copyload 24 > $L 2>&1; r=$?
+    for w in straight-normal rotated-normal straight-linear rotated-linear; do
+        o="$o $(sed -n "s/.*copyload done:.* $w [0-9]* frames, mean \([0-9.]*\) ms.*/\1/p" $L | grep . || echo none)"
+    done
+    echo "$(up) s: full-screen copy load 24 s ($1; 2560x1440 source, straight into 2560x1440 or rotated into 1440x2560, normal GL textures or linear GBM buffers): rc $r; $(grep -E 'modifier|import|failed|incomplete|copyload [1-4] s|copyload done' $L | sed 's/^ *//' | tr '\n' ';') TLB invalidations +$(( $(par lumia_smmu_flushes) - f0 )), map calls +$(( $(par lumia_smmu_maps) - m0 )), faults $(par lumia_smmu_faults), hang lines $(hangs); $(cnt)" >&2
+    echo "${o# }"
+}
+rsload() {	# $1 = label, $2 = gmem|sysmem|forced: lumia-gl-test rsload 20 s; prints "A B C D" (2560 noclear/clear, 2048 noclear/clear), logs one line
+    local L=$DIR/gpusmmu-rs-$1-$2-$(date +%H%M%S).txt r w o= e f0=$(par lumia_smmu_flushes) m0=$(par lumia_smmu_maps)
+    case "$2" in sysmem) e="env FD_MESA_DEBUG=sysmem" ;; forced) e="env FD_MESA_DEBUG=gmem" ;; *) e="env -u FD_MESA_DEBUG" ;; esac
+    $e $G rsload 20 > $L 2>&1; r=$?
+    for w in 2560-noclear 2560-clear 2048-noclear 2048-clear; do
+        o="$o $(sed -n "s/.*rsload done:.* $w [0-9]* frames, mean \([0-9.]*\) ms.*/\1/p" $L | grep . || echo none)"
+    done
+    echo "$(up) s: copy with/without clear 20 s ($1, $2 = $e): rc $r; $(grep -E 'failed|incomplete|rsload [1-4] s|rsload done' $L | sed 's/^ *//' | tr '\n' ';') TLB invalidations +$(( $(par lumia_smmu_flushes) - f0 )), map calls +$(( $(par lumia_smmu_maps) - m0 )), faults $(par lumia_smmu_faults), hang lines $(hangs); $(cnt)" >&2
+    echo "${o# }"
+}
+gltest() {	# $1 = label: lumia-gl-test 15 s offscreen; prints the mean ms per frame (draw + glFinish round trip)
+    local L=$DIR/gpusmmu-gl-$1-$(date +%H%M%S).txt r n m
+    $MESA $G load 15 0 > $L 2>&1; r=$?
+    n=$(sed -n 's/.*load done: \([0-9]*\) frames.*/\1/p' $L)
+    m=$(awk '/load [0-9]+ s:/ { for (i = 1; i <= NF; i++) if ($i == "frame") { s += $(i + 1); k++ } } END { if (k) printf "%.2f", s / k; else print "none" }' $L)
+    echo "$(up) s: lumia-gl-test 15 s ($1, offscreen 512x512, draw + glFinish): rc $r, ${n:-?} frames, $m ms per frame (mean of the per-second lines); faults $(par lumia_smmu_faults), hang lines $(hangs)" >&2
+    echo "$m"
+}
+say "desktop Mesa mode: $([ -e /run/lumia-gmem-forced ] && echo 'GMEM forced (test 17)' || { [ -e /run/lumia-gmem-desktop ] && echo 'GMEM, Mesa chooses' || echo 'system memory'; }); Xorg: $(menv Xorg); kwin_x11: $(menv kwin_x11); plasmashell: $(menv plasmashell); glxgears gets: $MESA"
+say "before the frame-rate runs: $(kwinstate); Compositing.active reads '$(kq active)'; CPU clocks cpu0/cpu4 $(cpufq) MHz"
+pct() { awk -v a="$1" -v b="$2" 'BEGIN { if (a + 0 > 0 && b + 0 > 0) printf " (translated = %.0f%% of physical)", 100 * a / b }'; }
+ms() { awk -v a="$1" -v b="$2" 'BEGIN { if (a + 0 > 0 && b + 0 > 0) printf "%.1f ms", 1000 / a - 1000 / b; else print "?" }'; }
+more() { awk -v a="$1" -v b="$2" 'BEGIN { if (a + 0 > 0 && b + 0 > 0) printf " (translated %+.0f%%)", 100 * (a / b - 1) }'; }
+ST_BEFORE=$(par lumia_smmu_state)
+FA=$(gears translated); FA=${FA:-none}
+read GA GB GC GD <<< "$(rsload translated gmem)"
+read SA SB SC SD <<< "$(rsload translated forced)"
+PA=none; HA=none; HB=none; HC=none; HD=none; TA=none; TB=none; TC=none; TD=none
+if [ $STEP2 = 1 ]; then
+    s=1; say "step 2 (test 18): no switch-off (no physical fallback); results against test 17's translated numbers"
+else
+    echo 1 > $P/lumia_gpu_smmu_off; rc=$?
+    for i in $(seq 1 60); do s=$(par lumia_smmu_state); [ "${s#-}" != "$s" ] && break; sleep 1; done
+    say "translation off requested (rc $rc); after $i s: $(cnt)"
+fi
+if [ $STEP2 = 0 ] && [ "${s#-}" != "$s" ]; then
+    PA=$(gears physical); PA=${PA:-none}
+    read HA HB HC HD <<< "$(rsload physical gmem)"
+    read TA TB TC TD <<< "$(rsload physical forced)"
+elif [ $STEP2 = 0 ]; then
+    say "the GPU did not power up again within 60 s: no physical-address runs"
+fi
+vs17() { awk -v a="$1" -v b="$2" 'BEGIN { if (a + 0 > 0 && b + 0 > 0) printf " (%+.0f%% against test 17)", 100 * (a / b - 1) }'; }
+if [ $STEP2 = 1 ]; then
+    say "RESULT (step 2, glxgears window, compositing on, desktop $([ -e /run/lumia-gmem-forced ] && echo 'GMEM forced' || echo 'Mesa chooses')): $FA FPS$(vs17 "$FA" 160.4) (FPS: higher is better); test 17 (step 1): 160.4 translated, 166.3 physical"
+    say "RESULT (step 2, straight copies, ms per frame, lower is better): forced GMEM 2560 no clear ${SA:-none}$(vs17 "$SA" 7.21), 2560 clear ${SB:-none}$(vs17 "$SB" 6.40), 2048 no clear ${SC:-none}$(vs17 "$SC" 10.34), 2048 clear ${SD:-none}$(vs17 "$SD" 8.93); Mesa chooses ${GA:-none}$(vs17 "$GA" 8.97), ${GB:-none}$(vs17 "$GB" 6.40), ${GC:-none}$(vs17 "$GC" 19.35), ${GD:-none}$(vs17 "$GD" 8.49)"
+fi
+[ $STEP2 = 0 ] && say "RESULT (glxgears window, compositing on, desktop $([ -e /run/lumia-gmem-forced ] && echo 'GMEM forced' || echo 'Mesa chooses')): translated $FA FPS, physical $PA FPS$(pct "$FA" "$PA"), extra per frame $(ms "$FA" "$PA"); test 16 (Mesa chooses): 96.7 / 156.9 FPS (62%); tests 9-15: 60-65%"
+for m in GMEM forced-GMEM; do
+    [ $STEP2 = 1 ] && break
+    if [ $m = GMEM ]; then set -- "$GA" "$GB" "$GC" "$GD" "$HA" "$HB" "$HC" "$HD"; else set -- "$SA" "$SB" "$SC" "$SD" "$TA" "$TB" "$TC" "$TD"; fi
+    say "RESULT (straight copies, $m, ms per frame, translated / physical): 2560x1440 no clear ${1:-none} / ${5:-none}$(more "$1" "$5"); 2560x1440 clear first ${2:-none} / ${6:-none}$(more "$2" "$6"); 2048x2048 no clear ${3:-none} / ${7:-none}$(more "$3" "$7"); 2048x2048 clear first ${4:-none} / ${8:-none}$(more "$4" "$8"); test 16 GMEM (Mesa chooses): 8.30 / 6.22, 5.90 / 5.61, 18.66 / 11.37, 7.92 / 7.68"
+done
+
+while [ "$(upi)" -lt 520 ]; do
+    say "$(cnt); $(cma); hang lines $(hangs), SMMU fault lines $(faultlines), display error lines $(disperr), failed submits $(subfail); $(gem)"
+    sleep 15
+done
+
+say "at the end: $(kwinstate) (expected 1: compositing is not suspended); GPU hangs this boot (journal) $(journalctl -k -b -o cat --no-pager 2>/dev/null | grep -c 'hangcheck detected')"
+say "kernel lines at the end (GPU SMMU, self-tests, faults):"
+smmulines | sed 's/^/    /'
+n=$(kmsg | grep -c 'msm8992: scanout buffer')
+kib=$(kmsg | grep -oE 'msm8992: scanout buffer [0-9]+ KiB' | awk '{ s += $4 } END { print s + 0 }')
+say "scanout buffers allocated this boot: $n, $(( kib / 1024 )) MiB in all; CMA low point $(cat $CL) MiB free of $(awk '/^CmaTotal/ { print int($2 / 1024) }' /proc/meminfo) MiB"
+CT=$(awk '/^CmaTotal/ { print int($2 / 1024) }' /proc/meminfo); CU=$(( CT - $(cat $CL) ))
+say "CMA used at most: $CU MiB of $CT$([ $STEP2 = 1 ] && echo " (step 2: scanout buffers and other contiguous allocations only; size cma= from this with headroom)")"
+[ -r /run/lumia-cma ] && say "CMA allocated (debugfs, exact, lumia-cma-watch): $(cat /run/lumia-cma)"
+NB=$(kmsg | grep -c 'is not one physical block\|is not one block at that physical address'); MF=$(kmsg | grep -c '#50): a [0-9]* KiB buffer could not be mapped')
+[ $STEP2 = 1 ] && say "step 2: set-up line: $(kmsg | grep -o 'msm8992 GPU (#50, IOMMU step 2).*' | head -1 | cut -c1-200); buffers refused as not contiguous $NB, buffers that could not be mapped $MF"
+
+st=$(par lumia_smmu_state); f=$(par lumia_smmu_faults)
+fl=$({ kmsg | grep -oE 'msm8992 GPU SMMU: fault in CB[01] \((user|priv)\) at 0x[0-9a-f]+: FSR 0x[0-9a-f]+ [^;]*; FSYNR0 0x[0-9a-f]+: (privileged|user) (read|write)[^)]*'; } 2>/dev/null | head -n 3)
+[ -n "$fl" ] && say "decoded faults (first 3; self-test 4 expects one write fault):" && echo "$fl" | sed 's/^msm8992 GPU SMMU: /    /'
+FB=0; kmsg 2>/dev/null | grep -q 'starting again on physical addresses' && FB=1
+[ $FB = 1 ] && say "note: the CP failed while translating; msm reset the GPU core and started it again on physical addresses (kernel lines above)"
+# Both verdicts share the general checks (hangs, display errors, GPU loads, boot GL check)
+gen=
+[ "$(hangs)" = "$H0" ] || gen="$gen GPU hang lines;"
+[ "$(disperr)" = "$E0" ] || gen="$gen display error lines;"
+[ $GLOK = 1 ] || gen="$gen a GPU load failed;"
+{ [ -n "$GT" ] && grep -q 'GL RESULT: PASSED' "$GT"; } || gen="$gen the boot GL check did not pass;"
+why=$gen
+[ $FB = 0 ] || why="$why the CP failed while translating (fallback to physical addresses ran);"
+[ "$ST_BEFORE" = 1 ] || why="$why translation not on before the switch-off (state $ST_BEFORE);"
+if [ $STEP2 = 1 ]; then
+    [ "$st" = 1 ] || why="$why step 2: not translating at the end (state $st);"
+    kmsg 2>/dev/null | grep -q 'IOMMU step 2' || why="$why step 2: no #50 set-up line (msm not in step 2);"
+    [ "$MF" = 0 ] || why="$why step 2: $MF buffers could not be mapped;"
+    [ "$NB" = 0 ] || why="$why step 2: $NB buffers refused as not contiguous;"
+fi
+kmsg 2>/dev/null | grep -q 'self-test 3 passed' || why="$why self-test 3 did not pass;"
+kmsg 2>/dev/null | grep -q 'self-test 4 passed' || why="$why self-test 4 did not pass;"
+[ "$f" = 0 ] || why="$why $f SMMU faults;"
+[ -z "$why" ] && v=PASSED || v=FAILED
+say "RESULT (SMMU): $v${why:+:$why} ($(cnt))"
+why=$gen
+[ "$(subfail)" = 0 ] || why="$why $(subfail) failed GPU submits;"
+[ "$(par lumia_phys_nospc)" = 0 ] || why="$why $(par lumia_phys_nospc) -ENOSPC GPU address allocations;"
+[ "$(par lumia_phys_purged)" = 0 ] && say "note: no buffer on the physical VM was purged this boot, so the reclaim check proves little"
+[ $PURGEOK = 1 ] || why="$why the reclaim step or the GPU load after it failed;"
+[ -z "$why" ] && v=PASSED || v=FAILED
+say "RESULT (fix #44, reclaim): $v${why:+:$why}"

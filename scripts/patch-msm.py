@@ -368,12 +368,13 @@ edit('disp/dpu1/dpu_crtc.c',
 
 # 17. Test 18: both DSI links now start (both "MDP busy"), but no pixel leaves the PPs. The samples were
 #     taken after DPU's recovery: CTL_SW_RESET stuck at 1 (166 reset failures), all flushes pending, so
-#     they show the aftermath. Diagnostic: on the 8992 skip the CTL reset after a timeout, so the stall
-#     stays as the first frame left it (the first-timeout devcoredump is saved by lumia-kmstest).
+#     they show the aftermath. On the 8992 skip the CTL reset after a timeout (first a diagnostic, so the
+#     stall stayed as the first frame left it). Kept on purpose in the 2026-12-19 clean-up: every working
+#     display since has run with it, and upstream's reset after a timeout (stuck at 1 in test 18) is untested.
 edit('disp/dpu1/dpu_encoder.c',
      '\tif (!ctl->ops.reset)\n\t\treturn;\n\n\tDRM_DEBUG_KMS("id:%u ctl %d reset\\n", DRMID(drm_enc),\n',
      '\tif (!ctl->ops.reset)\n\t\treturn;\n\n'
-     '\tif (phys_enc->dpu_kms->catalog == &dpu_msm8992_cfg) {\t/* Lumia diagnostic: keep the stall */\n'
+     '\tif (phys_enc->dpu_kms->catalog == &dpu_msm8992_cfg) {\t/* Lumia #17: no CTL reset after a timeout */\n'
      '\t\tphys_enc->enable_state = DPU_ENC_ENABLED;\n'
      '\t\treturn;\n'
      '\t}\n\n'
@@ -403,28 +404,8 @@ edit('disp/dpu1/dpu_encoder_phys_cmd.c',
      '\t}\n'
      '}\n')
 
-# 19. Test 20: every DPU-visible register now equals the bootloader's, and still no pipe fetches a pixel
-#     (both DSI links busy waiting). What is left is the memory path. Diagnostic option msm.lumia_fb_phys:
-#     at the one CTL_START, point RGB0/RGB1 at the bootloader's own framebuffer (physical 0x00400000,
-#     stride 4320). Translated stream -> IOMMU fault at 0x400000 (unmapped); bypassed stream -> the
-#     bootloader console shows (skewed); still stalled with no fault -> the fetch never reaches the IOMMU.
-edit('disp/dpu1/dpu_encoder_phys_cmd.c',
-     'static void dpu_encoder_phys_cmd_trigger_start(\n',
-     'static uint lumia_fb_phys;\t/* Lumia diagnostic: 0 = off */\n'
-     'module_param(lumia_fb_phys, uint, 0444);\n'
-     'MODULE_PARM_DESC(lumia_fb_phys, "MSM8992 diagnostic: scan out this physical address (bootloader framebuffer)");\n\n'
-     'static void dpu_encoder_phys_cmd_trigger_start(\n')
-edit('disp/dpu1/dpu_encoder_phys_cmd.c',
-     '\t\tlumia_autorefresh_armed = true;\n',
-     '\t\tif (lumia_fb_phys) {\t/* RGB0 0x14000, RGB1 0x16000: SRC0_ADDR +0x14, SRC_YSTRIDE0 +0x24 */\n'
-     '\t\t\twritel_relaxed(lumia_fb_phys, phys_enc->dpu_kms->mmio + 0x14014);\n'
-     '\t\t\twritel_relaxed(0x10e0, phys_enc->dpu_kms->mmio + 0x14024);\n'
-     '\t\t\twritel_relaxed(lumia_fb_phys, phys_enc->dpu_kms->mmio + 0x16014);\n'
-     '\t\t\twritel_relaxed(0x10e0, phys_enc->dpu_kms->mmio + 0x16024);\n'
-     '\t\t\tDRM_INFO("msm8992: RGB0/RGB1 scan out physical 0x%08x (bootloader framebuffer)\\n",\n'
-     '\t\t\t\t lumia_fb_phys);\n'
-     '\t\t}\n'
-     '\t\tlumia_autorefresh_armed = true;\n')
+# 19. (Removed 2026-12-19 in the clean-up: the diagnostic option msm.lumia_fb_phys, default off, that
+#     scanned out the bootloader framebuffer in test 21.)
 
 # 20. Test 24: with every MDSS clock kept on (test 23), the pipes fill their SMP buffers (0xa00 x 8 bytes =
 #     5 MMBs) and wait, but no frame ever starts: DSI idle, INTF line counter frozen. msm's PHY reset at
@@ -646,18 +627,8 @@ edit('msm_fb.c',
      '\t\tif (!ret && to_msm_bo(fb->obj[i])->lumia_contig)\t/* Lumia #24: the pipes fetch physically */\n'
      '\t\t\tmsm_fb->iova[i] = page_to_phys(to_msm_bo(fb->obj[i])->pages[0]);\n')
 
-# 25. Diagnostic (desktop test 1 froze on the loading screen with no log): note every encoder enable and
-#     disable (a full modeset or DPMS off) with the task that caused it. Rare events, always logged.
-edit('disp/dpu1/dpu_encoder.c',
-     '\tstruct drm_display_mode *cur_mode = NULL;\n\n\tdpu_enc = to_dpu_encoder_virt(drm_enc);\n'
-     '\tdpu_enc->dsc = dpu_encoder_get_dsc_config(drm_enc);\n',
-     '\tstruct drm_display_mode *cur_mode = NULL;\n\n\tdpu_enc = to_dpu_encoder_virt(drm_enc);\n'
-     '\tDRM_INFO("lumia: encoder enable (modeset), by %s[%d]\\n", current->comm, current->pid);\t/* Lumia #25 */\n'
-     '\tdpu_enc->dsc = dpu_encoder_get_dsc_config(drm_enc);\n')
-edit('disp/dpu1/dpu_encoder.c',
-     '\tstruct drm_crtc_state *old_state = NULL;\n\n\tdpu_enc = to_dpu_encoder_virt(drm_enc);\n\tDPU_DEBUG_ENC(dpu_enc, "\\n");\n',
-     '\tstruct drm_crtc_state *old_state = NULL;\n\n\tdpu_enc = to_dpu_encoder_virt(drm_enc);\n\tDPU_DEBUG_ENC(dpu_enc, "\\n");\n'
-     '\tDRM_INFO("lumia: encoder disable (modeset or DPMS off), by %s[%d]\\n", current->comm, current->pid);\t/* Lumia #25 */\n')
+# 25. (Removed 2026-12-19 in the clean-up: the "lumia: encoder enable/disable, by <task>" log lines added
+#     for desktop test 1.)
 
 # 26. Desktop tries 3/4: after minutes of normal use the pp_done interrupts stop for good (frame-done
 #     timeouts, no DSI underflow, no configuration change). msm keeps the bootloader's PP0 autorefresh running
@@ -2028,6 +1999,1081 @@ edit('msm_mdss.c',
      '\t\ticc_set_bw(msm_mdss->mdp_path[i], 0, Bps_to_icc(MIN_IB_BW));\n',
      '\t\ticc_set_bw(msm_mdss->mdp_path[i], 0, lumia_mdp_peak_kbps ?: Bps_to_icc(MIN_IB_BW));\t/* Lumia #42 */\n')
 
+# 43. GPU SMMU translation (GPU IOMMU test 1, 2026-12-17; design in HANDOFF, GPU item 5). The GPU SMMU
+#     (msm-iommu-v1, 0xfdb10000) lies in the GPU register space and power domain. TrustZone owns its global space
+#     (stream mapping: SIDs 0 and 1 -> context bank 0) and restores it on every power-up (#34); context banks 0
+#     ("user", +0x18000) and 1 ("priv", +0x19000) are non-secure and lose their settings with the GPU's power. Upstream
+#     qcom_iommu (built in) programs a bank once at attach and invalidates the TLB on any unmap, also while the GPU is
+#     off or not yet restored, when the bank's registers abort or are lost. So msm runs the two banks itself: one
+#     stage-1 page table (io-pgtable ARM 32-bit LPAE, non-coherent walk), written to both banks after each
+#     successful restore and before the CP starts; bank registers are touched only while "live" (from then until the
+#     next pm_suspend or hw_init). With msm parameter lumia_gpu_smmu=1 (test 1) the buffers stay as in #31
+#     (contiguous, GPU address = physical address) and the page table maps each buffer at its own physical address:
+#     translated or not, every mapped access reaches the same memory as before, while unmapped addresses fault
+#     (reads give zero, writes are dropped; no stall, no interrupt) instead of reaching RAM. Checks: register
+#     read-back and three hardware address translations (ATS1PR) at every power-up; at the first, self-test 3 (a write
+#     to phys(Q) mapped to P must land in P: in Q means the stream bypasses the banks, as the MDP's does, #24) and
+#     self-test 4 (a write to unmapped phys(R) must fault and not land). Every test write targets a page msm owns.
+#     A failed check turns translation off for the boot (physical mode as before). Faults are logged at power-down.
+#     Read-only parameters lumia_smmu_state (1 translating, 0 unused, < 0 off), lumia_smmu_faults, _powerups, _flushes.
+#     Test 1 (2026-12-17): read-back right, the unmapped address faulted at level 1 (TF), but both mapped addresses
+#     gave access flag faults at level 3 (PAR 0x380000005), so translation went off at the first power-up. Test 2:
+#     the SCTLR values in lumia_sctlr_try are tried in turn (then with AFFD, access flag fault disable) until the
+#     translations are right (parameter lumia_smmu_sctlr: the one in use); every try's read-back SCTLR and PARs are
+#     logged, and on an access flag fault also the ring's and memptrs' page-table entries as the CPU sees them.
+#     Test 2 (2026-12-17): every SCTLR value failed (0x7: access flag fault at level 3; with AFFD: permission fault on
+#     a privileged read), although the CPU sees AF and AP 01/11 in the leaves. Test 3: the vendor's SCTLR values
+#     first (M, then M | ASIDPNE; no TRE, no AFE), and at the first power-up, before the tries, a probe that only uses
+#     hardware address translations (ATS1PR and ATS1UR through bank 0, no GPU traffic): a scratch page mapped at
+#     0xfe000000 (above RAM: its L2/L3 entries are private), its leaf overwritten from the CPU with raw values
+#     (io-pgtable's 0xe43, the vendor's non-shareable 0xc43, privileged 0x403, bits 4/5 set 0x473, AF clear 0x003),
+#     under SCTLR 0x7 and 0x1, with the L1/L2 table entries as io-pgtable wrote them, without bit 55 (SW_SYNC), and
+#     without it under TTBCR EAE only. Everything is put back, the scratch page unmapped; every PAR is logged.
+#     Test 3 (2026-12-18): every leaf with the access flag (bit 10) set gave an access flag fault at level 3, in all
+#     6 groups; the AF-clear leaf P|0x003 translated right for a privileged read (and a user read gave a permission
+#     fault, right for AP 00). Test 4: the same probe with AF-clear leaves of every AP value, plus nG / SH variants and
+#     one AF-set control; all four ATS operations (privileged/user read/write); SCTLR M, M|TRE|AFE, M|AFFD; the leaf
+#     read back after each (does the walker write it?); and both banks' ACTLR logged (read-only).
+#     Test 4 (2026-12-18): the access flag is honoured backwards (set = access flag fault unless AFFD; clear = fine;
+#     under M|AFFD the AF-set 0x403 acts like 0x003), and a privileged access to a user-accessible page (AP 01/11)
+#     is refused, as with ARM's PAN; AP 00/10 privileged only. No leaf allows both; nG/SH make no difference; the
+#     walker never writes the leaf; ACTLR 0x70000000. Test 5: SCTLR M|AFFD (then M|TRE|AFFD), so io-pgtable's AF-set
+#     leaves are accepted; two page tables, bank 0 (user) with io-pgtable's user leaves (AP 01/11), bank 1 (priv)
+#     with IOMMU_PRIV leaves (AP 00/10), as the vendor's msm_iommu maps privileged buffers; every buffer in both. The
+#     power-up check is ATS1UR through bank 0 and ATS1PR through bank 1. Every fault is logged with FSYNR0 decoded
+#     (privileged or user, read or write), so self-test 4's expected fault says which bank and privilege the CP's
+#     writes use. If the CP fails while translating (CP init or a self-test does not finish), the faults are logged,
+#     translation goes off, the GPU core is reset (RBBM_SW_RESET, as a4xx_recover) and a4xx_hw_init runs again on
+#     physical addresses, once per boot. The test 3/4 probe only runs with lumia_gpu_smmu_probe=1.
+#     Test 5 (2026-12-18): bank 0 translated right under M|AFFD (ATS1UR of ring and memptrs; NOVA faulted), so AFFD
+#     fixes the access flag problem for io-pgtable's leaves; bank 1's ATS1PR gave a permission fault at level 3 on
+#     both mapped addresses, with both SCTLR values, and translation went off before any GPU traffic. Likely cause:
+#     both banks ran ASID 0 with ASIDPNE clear (one ASID namespace for banks with the same VMID; the leaves are nG),
+#     and bank 0's ATS1UR ran first, so bank 1's privileged read hit bank 0's cached user leaf (AP 01), which this
+#     SMMU refuses to privileged accesses. Test 6: SCTLR M|AFFD|ASIDPNE (then with TRE), each bank its own ASID
+#     (TTBR0[55:48] = bank number), the TLB invalidated before each bank's check and bank 1 checked first, both
+#     banks' SCTLR read back, and at the first power-up (or on a failure) both banks' L1-L3 entries logged.
+#     Test 6 (2026-12-18): PASSED. Both banks right under 0x1009, self-tests 3/4 passed with GPU traffic (the CP writes
+#     through bank 0 as unprivileged accesses: FSYNR0 0x593), 54 power-ups translating, 0 faults, no hangs; but the
+#     full-screen glxgears run gave 93-100 FPS against 145-168 untranslated. Test 7 measures that cost: read-only
+#     counters of the GPU address space mapped in 2 MiB blocks and in 4 KiB pages (bank 0's table; live KiB) and of
+#     map calls, and lumia_gpu_smmu_off (write 1): translation goes off at the GPU's next power-up (never while it
+#     runs; the banks are only touched while powered), so the same boot can measure translated and untranslated.
+edit('adreno/adreno_gpu.c',
+     '#include "adreno_gpu.h"\n#include "a6xx_gpu.h"\n',
+     '#include <linux/io-pgtable.h>\t/* Lumia #43 */\n#include <linux/dma-mapping.h>\n#include "adreno_gpu.h"\n#include "a6xx_gpu.h"\n')
+LUMIA_SMMU = r'''/* Lumia patch #43: the MSM8992 GPU SMMU's context banks 0 and 1, run by msm (see patch-msm.py #43). */
+int lumia_smmu_on;	/* parameter lumia_gpu_smmu (a4xx_gpu.c has a function lumia_gpu_smmu) */
+module_param_named(lumia_gpu_smmu, lumia_smmu_on, int, 0400);
+MODULE_PARM_DESC(lumia_gpu_smmu, "Lumia: translate GPU addresses in the GPU SMMU (1 = tests 1-2: each buffer at its physical address)");
+static int lumia_smmu_state;	/* 0 = not used, 1 = translating, < 0 = turned off for this boot */
+module_param(lumia_smmu_state, int, 0444);
+static unsigned int lumia_smmu_faults;	/* context faults found at power-down (self-test faults not counted) */
+module_param(lumia_smmu_faults, uint, 0444);
+static unsigned int lumia_smmu_powerups;	/* power-ups that started translating */
+module_param(lumia_smmu_powerups, uint, 0444);
+static unsigned int lumia_smmu_flushes;	/* TLB invalidations */
+module_param(lumia_smmu_flushes, uint, 0444);
+/* Test 7: bank 0's table, live KiB mapped as 2 MiB blocks and as 4 KiB pages, and map calls (both tables alike) */
+static atomic_t lumia_smmu_kib_2m, lumia_smmu_kib_4k, lumia_smmu_maps;
+static int lumia_atomic_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", atomic_read((atomic_t *)kp->arg));
+}
+static const struct kernel_param_ops lumia_atomic_ops = { .get = lumia_atomic_get };
+module_param_cb(lumia_smmu_kib_2m, &lumia_atomic_ops, &lumia_smmu_kib_2m, 0444);
+module_param_cb(lumia_smmu_kib_4k, &lumia_atomic_ops, &lumia_smmu_kib_4k, 0444);
+module_param_cb(lumia_smmu_maps, &lumia_atomic_ops, &lumia_smmu_maps, 0444);
+/* Test 7: write 1 to turn translation off at the GPU's next power-up (for the rest of the boot) */
+static bool lumia_smmu_off_req;
+module_param_named(lumia_gpu_smmu_off, lumia_smmu_off_req, bool, 0600);
+MODULE_PARM_DESC(lumia_gpu_smmu_off, "Lumia: 1 = stop translating GPU addresses at the GPU's next power-up");
+
+#define LUMIA_CB(n)		(0x18000 + (n) * 0x1000)	/* in the GPU register space (0xfdb00000) */
+#define LUMIA_CB_SCTLR		0x000
+#define LUMIA_CB_TTBR0		0x020
+#define LUMIA_CB_TTBR1		0x028
+#define LUMIA_CB_TTBCR		0x030
+#define LUMIA_CB_CONTEXTIDR	0x034
+#define LUMIA_CB_MAIR0		0x038
+#define LUMIA_CB_MAIR1		0x03c
+#define LUMIA_CB_PAR		0x050
+#define LUMIA_CB_FSR		0x058
+#define LUMIA_CB_FAR		0x060
+#define LUMIA_CB_FSYNR0		0x068
+#define LUMIA_CB_TLBIALL	0x618
+#define LUMIA_CB_TLBSYNC	0x7f0
+#define LUMIA_CB_TLBSTATUS	0x7f4
+#define LUMIA_CB_ACTLR		0x004
+#define LUMIA_CB_ATS1PR		0x800
+#define LUMIA_CB_ATS1PW		0x808
+#define LUMIA_CB_ATS1UR		0x810
+#define LUMIA_CB_ATS1UW		0x818
+#define LUMIA_CB_ATSR		0x8f0
+#define LUMIA_SCTLR_M		BIT(0)
+#define LUMIA_SCTLR_TRE		BIT(1)
+#define LUMIA_SCTLR_AFE		BIT(2)
+#define LUMIA_SCTLR_AFFD	BIT(3)	/* access flag fault disable */
+#define LUMIA_SCTLR_ASIDPNE	BIT(12)
+#define LUMIA_TTBCR_EAE		BIT(31)
+#define LUMIA_TTBCR_EPD1	BIT(23)
+#define LUMIA_SMMU_NOVA		0xfffff000u	/* outside the GPU address range: never mapped */
+#define LUMIA_SMMU_SCRATCH	0xfe000000u	/* test 3/4 probe: above RAM (ends 0xdfa00000), never a buffer */
+
+/*
+ * SCTLR values, tried in turn at a power-up until the hardware translations are right. No CFRE/CFIE/CFCFG: faults
+ * read 0 / drop. Test 4 showed that this SMMU raises an access flag fault on leaves WITH the access flag (which
+ * io-pgtable always sets) unless AFFD is on; TRE/AFE/ASIDPNE made no difference.
+ */
+static const u32 lumia_sctlr_try[] = {	/* test 6: ASIDPNE, each bank's ASIDs private (upstream arm-smmu sets it) */
+	LUMIA_SCTLR_M | LUMIA_SCTLR_AFFD | LUMIA_SCTLR_ASIDPNE,
+	LUMIA_SCTLR_M | LUMIA_SCTLR_TRE | LUMIA_SCTLR_AFFD | LUMIA_SCTLR_ASIDPNE,
+};
+#define LUMIA_SCTLR_TRIES	ARRAY_SIZE(lumia_sctlr_try)
+static unsigned int lumia_sctlr_pick;	/* the first value to try: the one that worked at the last power-up */
+static unsigned int lumia_smmu_sctlr;	/* the SCTLR value translating with (0: none yet) */
+module_param(lumia_smmu_sctlr, uint, 0444);
+
+static struct {
+	struct io_pgtable_ops *ops;	/* bank 0 (user): io-pgtable's user leaves, AP 01/11 */
+	struct io_pgtable_cfg cfg;
+	struct io_pgtable_ops *ops_priv;	/* bank 1 (priv): IOMMU_PRIV leaves, AP 00/10 (test 5) */
+	struct io_pgtable_cfg cfg_priv;
+	void __iomem *mmio;	/* the GPU register space */
+	spinlock_t lock;
+	bool live;		/* banks restored and set up at this power-up: their registers may be touched */
+	u32 ttbcr;
+} lumia_smmu = { .lock = __SPIN_LOCK_UNLOCKED(lumia_smmu.lock) };
+
+static inline u32 lumia_cb_rd(int cb, u32 off)
+{
+	return readl(lumia_smmu.mmio + LUMIA_CB(cb) + off);
+}
+
+static inline void lumia_cb_wr(int cb, u32 off, u32 v)
+{
+	writel(v, lumia_smmu.mmio + LUMIA_CB(cb) + off);
+}
+
+/* Invalidate both banks' TLBs and wait for it; lock held, live. false on a timeout. */
+static bool lumia_smmu_tlbi_locked(void)
+{
+	bool ok = true;
+	int cb, n;
+
+	for (cb = 0; cb < 2; cb++) {
+		lumia_cb_wr(cb, LUMIA_CB_TLBIALL, 0);
+		lumia_cb_wr(cb, LUMIA_CB_TLBSYNC, 0);
+		for (n = 0; n < 1000 && (lumia_cb_rd(cb, LUMIA_CB_TLBSTATUS) & 1); n++)
+			udelay(1);
+		if (lumia_cb_rd(cb, LUMIA_CB_TLBSTATUS) & 1)
+			ok = false;
+	}
+	lumia_smmu_flushes++;
+	return ok;
+}
+
+/* After a page-table change: invalidate while the banks are live (a power-up starts with an empty TLB anyway) */
+static void lumia_smmu_flush(void)
+{
+	unsigned long flags;
+	bool ok = true;
+
+	spin_lock_irqsave(&lumia_smmu.lock, flags);
+	if (lumia_smmu.live)
+		ok = lumia_smmu_tlbi_locked();
+	spin_unlock_irqrestore(&lumia_smmu.lock, flags);
+	if (!ok)
+		pr_err_ratelimited("msm8992 GPU SMMU: TLB invalidation did not complete\n");
+}
+
+static void lumia_smmu_tlb_flush_all(void *cookie)
+{
+	lumia_smmu_flush();
+}
+
+static void lumia_smmu_tlb_flush_walk(unsigned long iova, size_t size, size_t granule, void *cookie)
+{
+	lumia_smmu_flush();
+}
+
+static void lumia_smmu_tlb_add_page(struct iommu_iotlb_gather *gather, unsigned long iova, size_t granule,
+				    void *cookie)
+{
+}
+
+static const struct iommu_flush_ops lumia_smmu_tlb_ops = {
+	.tlb_flush_all = lumia_smmu_tlb_flush_all,
+	.tlb_flush_walk = lumia_smmu_tlb_flush_walk,
+	.tlb_add_page = lumia_smmu_tlb_add_page,
+};
+
+bool lumia_smmu_translating(void)
+{
+	return lumia_smmu_state == 1 && READ_ONCE(lumia_smmu.live);
+}
+
+/* Translation off for the rest of the boot: GPU addresses are physical again (#31) */
+void lumia_smmu_give_up(int why, const char *what)
+{
+	unsigned long flags;
+	int cb;
+
+	spin_lock_irqsave(&lumia_smmu.lock, flags);
+	if (lumia_smmu.live) {
+		for (cb = 0; cb < 2; cb++)
+			lumia_cb_wr(cb, LUMIA_CB_SCTLR, 0);
+		lumia_smmu_tlbi_locked();
+	}
+	if (lumia_smmu_state >= 0)
+		lumia_smmu_state = why < 0 ? why : -EIO;
+	spin_unlock_irqrestore(&lumia_smmu.lock, flags);
+	pr_err("msm8992 GPU SMMU: %s; translation off for this boot, GPU addresses are physical again\n", what);
+}
+
+/* FSR and FSYNR0 in words: the fault type, and the access that faulted (privilege, read or write, walk level) */
+static int lumia_fault_fmt(char *b, size_t n, u32 fsr, u32 syn)
+{
+	static const char *const fs[8] = { "", "TF", "AFF", "PF", "EF", "TLBMCF", "TLBLKF", "ASF" };
+	int k = 0, i;
+
+	for (i = 1; i < 8; i++)
+		if (fsr & BIT(i))
+			k += scnprintf(b + k, n - k, "%s%s", k ? "|" : "", fs[i]);
+	return k + scnprintf(b + k, n - k, "%s; FSYNR0 0x%08x: %s %s, level %u%s", k ? "" : "?", syn,
+			     syn & BIT(5) ? "privileged" : "user", syn & BIT(4) ? "write" : "read", syn & 3,
+			     syn & BIT(10) ? ", during the page-table walk" : "");
+}
+
+/* Read, log and clear both banks' fault status (live only); returns the first bank's FSR, its FAR in *far */
+u32 lumia_smmu_take_fault(u64 *far)
+{
+	u32 fsr[2] = { 0, 0 }, syn[2] = { 0, 0 }, first = 0;
+	u64 fa[2] = { 0, 0 };
+	unsigned long flags;
+	char txt[160];
+	int cb;
+
+	*far = 0;
+	spin_lock_irqsave(&lumia_smmu.lock, flags);
+	for (cb = 0; lumia_smmu.live && cb < 2; cb++) {
+		fsr[cb] = lumia_cb_rd(cb, LUMIA_CB_FSR);
+		if (!fsr[cb])
+			continue;
+		fa[cb] = lumia_cb_rd(cb, LUMIA_CB_FAR) | (u64)lumia_cb_rd(cb, LUMIA_CB_FAR + 4) << 32;
+		syn[cb] = lumia_cb_rd(cb, LUMIA_CB_FSYNR0);
+		lumia_cb_wr(cb, LUMIA_CB_FSR, fsr[cb]);
+		if (!first) {
+			first = fsr[cb];
+			*far = fa[cb];
+		}
+	}
+	spin_unlock_irqrestore(&lumia_smmu.lock, flags);
+	for (cb = 0; cb < 2; cb++) {
+		if (!fsr[cb])
+			continue;
+		lumia_fault_fmt(txt, sizeof(txt), fsr[cb], syn[cb]);
+		pr_info("msm8992 GPU SMMU: fault in CB%d (%s) at 0x%llx: FSR 0x%08x %s\n",
+			cb, cb ? "priv" : "user", fa[cb], fsr[cb], txt);
+	}
+	return first;
+}
+
+/*
+ * At pm_suspend, and at a hw_init that follows another without a power-down: log and clear faults, set both banks
+ * back to pass-through (so #34's check finds them so even if the power stayed on), and stop touching them.
+ */
+void lumia_smmu_stop(struct msm_gpu *gpu)
+{
+	u32 fsr[2] = { 0, 0 }, syn[2] = { 0, 0 };
+	u64 far[2] = { 0, 0 };
+	unsigned long flags;
+	int cb;
+
+	spin_lock_irqsave(&lumia_smmu.lock, flags);
+	if (lumia_smmu.live) {
+		for (cb = 0; cb < 2; cb++) {
+			fsr[cb] = lumia_cb_rd(cb, LUMIA_CB_FSR);
+			if (fsr[cb]) {
+				far[cb] = lumia_cb_rd(cb, LUMIA_CB_FAR) | (u64)lumia_cb_rd(cb, LUMIA_CB_FAR + 4) << 32;
+				syn[cb] = lumia_cb_rd(cb, LUMIA_CB_FSYNR0);
+				lumia_cb_wr(cb, LUMIA_CB_FSR, fsr[cb]);
+			}
+			lumia_cb_wr(cb, LUMIA_CB_SCTLR, 0);
+		}
+		lumia_smmu_tlbi_locked();
+		lumia_smmu.live = false;
+	}
+	spin_unlock_irqrestore(&lumia_smmu.lock, flags);
+	for (cb = 0; cb < 2; cb++) {
+		if (!fsr[cb])
+			continue;
+		lumia_smmu_faults++;
+		if (lumia_smmu_faults <= 20) {
+			char txt[160];
+
+			lumia_fault_fmt(txt, sizeof(txt), fsr[cb], syn[cb]);
+			dev_err(&gpu->pdev->dev, "Lumia GPU SMMU fault (CB%d): FSR 0x%08x FAR 0x%llx %s (fault %u%s)\n",
+				cb, fsr[cb], far[cb], txt, lumia_smmu_faults,
+				lumia_smmu_faults == 20 ? "; later faults only counted" : "");
+		}
+	}
+}
+
+/* Hardware address translation op (ATS1PR, ATS1UR) through bank cb (lock held, live): PAR, or U64_MAX if unfinished */
+static u64 lumia_smmu_ats_op_locked(int cb, u32 op, u32 va)
+{
+	int n;
+
+	lumia_cb_wr(cb, op, va & ~0xfffu);
+	for (n = 0; n < 1000 && (lumia_cb_rd(cb, LUMIA_CB_ATSR) & 1); n++)
+		udelay(1);
+	if (lumia_cb_rd(cb, LUMIA_CB_ATSR) & 1)
+		return U64_MAX;
+	return lumia_cb_rd(cb, LUMIA_CB_PAR) | (u64)lumia_cb_rd(cb, LUMIA_CB_PAR + 4) << 32;
+}
+
+/* The three translations (two mapped addresses, one unmapped) against the page table: NULL if right */
+static const char *lumia_smmu_ats_bad(const u64 *par, const u64 *want, bool *none)
+{
+	int i;
+
+	*none = false;
+	if (par[0] == U64_MAX || par[1] == U64_MAX || par[2] == U64_MAX)
+		return "a hardware address translation did not finish";
+	if (!par[0] && !par[1] && !par[2]) {
+		*none = true;	/* no answer at all: no address translation operations; the self-tests decide */
+		return NULL;
+	}
+	if (!(par[2] & 1))
+		return "the unmapped address translated";
+	for (i = 0; i < 2; i++)
+		if ((par[i] & 1) || (par[i] & GENMASK_ULL(39, 12)) != (want[i] & GENMASK_ULL(39, 12)))
+			return "a mapped address translated wrongly";
+	return NULL;
+}
+
+/* The entries for va (levels 1-3) in the table at ttbr, as the CPU sees them; 0 below the level where the walk stops */
+static void lumia_smmu_cpu_walk(u64 ttbr, u32 va, u64 d[3])
+{
+	static const unsigned int shift[3] = { 30, 21, 12 };
+	phys_addr_t table = ttbr & GENMASK_ULL(39, 4);
+	int l;
+
+	d[0] = d[1] = d[2] = 0;
+	for (l = 0; l < 3; l++) {
+		const u64 *t;
+
+		if (!pfn_valid(PHYS_PFN(table)))
+			return;
+		t = phys_to_virt(table);
+		d[l] = READ_ONCE(t[(va >> shift[l]) & (l ? 0x1ff : 0x3)]);
+		if (l < 2 && (d[l] & 3) != 3)
+			return;	/* invalid, or a block */
+		table = d[l] & GENMASK_ULL(39, 12);
+	}
+}
+
+/*
+ * Test 4 probe (first power-up only, before the SCTLR tries; hardware address translations only, no GPU traffic):
+ * which leaf entries the walker accepts, for each access type. A scratch page is mapped at LUMIA_SMMU_SCRATCH with
+ * io-pgtable (so its L1/L2 tables exist; its L2 and L3 entries are private, the L1 entry is shared and put back
+ * exactly), then its leaf is overwritten from the CPU and translated through bank 0 (bank 1 stays at SCTLR 0) with
+ * ATS1PR, ATS1PW, ATS1UR and ATS1UW, and read back. Everything is put back. Test 3 found AF-set leaves faulting.
+ * Leaves: 0x403 (AF set: the control), then AF clear with AP 00/01/10/11, nG + AP 00, nG + AP 01, and io-pgtable's
+ * 0xe43 without AF (nG, SH outer, AP 01).
+ */
+static const u64 lumia_probe_leaf[] = { 0x403, 0x003, 0x043, 0x083, 0x0c3, 0x803, 0x843, 0xa43 };
+#define LUMIA_PROBE_LEAVES	ARRAY_SIZE(lumia_probe_leaf)
+static const u32 lumia_probe_sctlr[] = {
+	LUMIA_SCTLR_M,
+	LUMIA_SCTLR_M | LUMIA_SCTLR_TRE | LUMIA_SCTLR_AFE,
+	LUMIA_SCTLR_M | LUMIA_SCTLR_AFFD,
+};
+#define LUMIA_PROBE_GROUPS	ARRAY_SIZE(lumia_probe_sctlr)
+static const u32 lumia_probe_op[4] = { LUMIA_CB_ATS1PR, LUMIA_CB_ATS1PW, LUMIA_CB_ATS1UR, LUMIA_CB_ATS1UW };
+static const char *const lumia_probe_opname[4] = { "PR", "PW", "UR", "UW" };
+static struct {
+	struct page *page;
+	phys_addr_t phys;
+	u64 *pte[3];		/* the scratch address's L1, L2 and L3 entries (CPU addresses) */
+	u64 orig[3];		/* as io-pgtable wrote them */
+	bool tried, ready, ran;
+	u32 actlr[2];
+	u64 par[LUMIA_PROBE_GROUPS][LUMIA_PROBE_LEAVES][4];
+	u64 back[LUMIA_PROBE_GROUPS][LUMIA_PROBE_LEAVES];	/* the leaf as read back after its four ATS */
+} lumia_probe;
+static bool lumia_probe_on;	/* test 3/4 probe: off since test 5 */
+module_param_named(lumia_gpu_smmu_probe, lumia_probe_on, bool, 0400);
+
+static int lumia_smmu_map(u64 iova, phys_addr_t phys, size_t len, int prot);
+
+/* One page-table entry written from the CPU and cleaned to memory for the walker, as io-pgtable does */
+static void lumia_probe_pte(int l, u64 v)
+{
+	WRITE_ONCE(*lumia_probe.pte[l], v);
+	dma_sync_single_for_device(lumia_smmu.cfg.iommu_dev, (dma_addr_t)virt_to_phys(lumia_probe.pte[l]),
+				   sizeof(u64), DMA_TO_DEVICE);
+}
+
+/* The leaf as it is in memory now (the walker may have written it): drop the CPU's cached copy first */
+static u64 lumia_probe_leaf_read(void)
+{
+	dma_sync_single_for_cpu(lumia_smmu.cfg.iommu_dev, (dma_addr_t)virt_to_phys(lumia_probe.pte[2]),
+				sizeof(u64), DMA_FROM_DEVICE);
+	return READ_ONCE(*lumia_probe.pte[2]);
+}
+
+/* Map the scratch page and find its three entries (may sleep: before the bank lock) */
+static void lumia_smmu_probe_prepare(struct device *dev)
+{
+	static const unsigned int shift[3] = { 30, 21, 12 };
+	phys_addr_t table = lumia_smmu.cfg.arm_lpae_s1_cfg.ttbr & GENMASK_ULL(39, 4);
+	const u32 va = LUMIA_SMMU_SCRATCH;
+	int l;
+
+	if (!lumia_probe_on || lumia_probe.tried)
+		return;
+	lumia_probe.tried = true;	/* once per boot */
+	if (lumia_smmu.ops->iova_to_phys(lumia_smmu.ops, va)) {
+		dev_warn(dev, "Lumia GPU SMMU probe (#43 test 4): the scratch address 0x%08x is mapped; not run\n", va);
+		return;
+	}
+	lumia_probe.page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	if (!lumia_probe.page)
+		return;
+	lumia_probe.phys = page_to_phys(lumia_probe.page);
+	if (lumia_smmu_map(va, lumia_probe.phys, SZ_4K, IOMMU_READ | IOMMU_WRITE))
+		goto free;
+	for (l = 0; l < 3; l++) {
+		u64 *t;
+
+		if (!pfn_valid(PHYS_PFN(table)))
+			goto unmap;
+		t = phys_to_virt(table);
+		lumia_probe.pte[l] = &t[(va >> shift[l]) & (l ? 0x1ff : 0x3)];
+		lumia_probe.orig[l] = READ_ONCE(*lumia_probe.pte[l]);
+		if ((lumia_probe.orig[l] & 3) != 3)
+			goto unmap;	/* L1/L2: a table entry; L3: a page entry */
+		table = lumia_probe.orig[l] & GENMASK_ULL(39, 12);
+	}
+	if ((lumia_probe.orig[2] & GENMASK_ULL(39, 12)) != lumia_probe.phys)
+		goto unmap;
+	lumia_probe.ready = true;
+	return;
+unmap:
+	dev_warn(dev, "Lumia GPU SMMU probe (#43 test 4): the scratch page's entries are not as expected; not run\n");
+	lumia_smmu_test_unmap_range(va, SZ_4K);
+free:
+	__free_page(lumia_probe.page);
+	lumia_probe.page = NULL;
+}
+
+/* Under the bank lock, live, both banks set up with SCTLR 0: the probe groups through bank 0, then all put back */
+static void lumia_smmu_probe_locked(void)
+{
+	const u32 va = LUMIA_SMMU_SCRATCH;
+	int g, i, o;
+
+	lumia_probe.actlr[0] = lumia_cb_rd(0, LUMIA_CB_ACTLR);
+	lumia_probe.actlr[1] = lumia_cb_rd(1, LUMIA_CB_ACTLR);
+	for (g = 0; g < (int)LUMIA_PROBE_GROUPS; g++) {
+		lumia_cb_wr(0, LUMIA_CB_SCTLR, 0);
+		lumia_cb_wr(0, LUMIA_CB_SCTLR, lumia_probe_sctlr[g]);
+		for (i = 0; i < (int)LUMIA_PROBE_LEAVES; i++) {
+			lumia_probe_pte(2, lumia_probe.phys | lumia_probe_leaf[i]);
+			lumia_smmu_tlbi_locked();
+			for (o = 0; o < 4; o++)
+				lumia_probe.par[g][i][o] = lumia_smmu_ats_op_locked(0, lumia_probe_op[o], va);
+			lumia_probe.back[g][i] = lumia_probe_leaf_read();
+		}
+	}
+	lumia_cb_wr(0, LUMIA_CB_SCTLR, 0);
+	lumia_cb_wr(0, LUMIA_CB_FSR, lumia_cb_rd(0, LUMIA_CB_FSR));
+	for (i = 0; i < 3; i++)
+		lumia_probe_pte(i, lumia_probe.orig[i]);
+	lumia_smmu_tlbi_locked();
+	lumia_probe.ready = false;
+	lumia_probe.ran = true;
+}
+
+static bool lumia_probe_good(u64 par)
+{
+	return par != U64_MAX && !(par & 1) && (par & GENMASK_ULL(39, 12)) == lumia_probe.phys;
+}
+
+/*
+ * A PAR in a few characters: "ok" = translated to the scratch page; a fault = its bits (TF, AFF, PF, EF, TLBMCF,
+ * TLBLKF; test 3 checked this decode against an unmapped address and an AP 00 user read) and the level (PAR 33:32).
+ */
+static int lumia_probe_fmt(char *buf, size_t len, u64 par)
+{
+	static const char *const fs[6] = { "TF", "AFF", "PF", "EF", "TLBMCF", "TLBLKF" };
+	int n = 0, b;
+
+	if (par == U64_MAX)
+		return scnprintf(buf, len, "timeout");
+	if (!(par & 1))
+		return lumia_probe_good(par) ? scnprintf(buf, len, "ok") :
+			scnprintf(buf, len, "pa%llx", par & GENMASK_ULL(39, 12));
+	for (b = 1; b <= 6; b++)
+		if (par & BIT_ULL(b))
+			n += scnprintf(buf + n, len - n, "%s", fs[b - 1]);
+	return n + scnprintf(buf + n, len - n, "%s%llu", n ? "" : "F?", (par >> 32) & 3);
+}
+
+/* After the lock: log the probe, one line per SCTLR value and leaf; unmap and free the scratch page */
+static void lumia_smmu_probe_report(struct device *dev)
+{
+	char txt[192], raw[96];
+	int g, i, o, ok = 0;
+	size_t n, r;
+
+	if (!lumia_probe.page || lumia_probe.ready)
+		return;		/* not prepared, or prepared but the banks failed their read-back: report nothing yet */
+	if (lumia_probe.ran) {
+		dev_info(dev, "Lumia GPU SMMU probe (#43 test 4): scratch 0x%08x -> page 0x%llx; io-pgtable wrote L1 %016llx "
+			 "L2 %016llx L3 %016llx; ACTLR CB0 0x%08x CB1 0x%08x; TTBCR 0x%08x; per leaf: ATS1PR/PW/UR/UW (ok = "
+			 "translated to the page, else fault bits and level), the leaf read back after them, the raw PARs\n",
+			 LUMIA_SMMU_SCRATCH, (u64)lumia_probe.phys, lumia_probe.orig[0], lumia_probe.orig[1], lumia_probe.orig[2],
+			 lumia_probe.actlr[0], lumia_probe.actlr[1], lumia_smmu.ttbcr);
+		for (g = 0; g < (int)LUMIA_PROBE_GROUPS; g++) {
+			for (i = 0; i < (int)LUMIA_PROBE_LEAVES; i++) {
+				const u64 want = lumia_probe.phys | lumia_probe_leaf[i];
+
+				n = 0;
+				r = 0;
+				for (o = 0; o < 4; o++) {
+					const u64 par = lumia_probe.par[g][i][o];
+
+					n += scnprintf(txt + n, sizeof(txt) - n, "%s%s ", o ? ", " : "", lumia_probe_opname[o]);
+					n += lumia_probe_fmt(txt + n, sizeof(txt) - n, par);
+					r += scnprintf(raw + r, sizeof(raw) - r, " %llx", par);
+					ok += lumia_probe_good(par);
+				}
+				if (lumia_probe.back[g][i] == want)
+					dev_info(dev, "Lumia GPU SMMU probe: SCTLR 0x%x, leaf P|0x%03llx: %s; leaf unchanged; raw%s\n",
+						 lumia_probe_sctlr[g], lumia_probe_leaf[i], txt, raw);
+				else
+					dev_info(dev, "Lumia GPU SMMU probe: SCTLR 0x%x, leaf P|0x%03llx: %s; leaf CHANGED to %016llx; raw%s\n",
+						 lumia_probe_sctlr[g], lumia_probe_leaf[i], txt, lumia_probe.back[g][i], raw);
+			}
+		}
+		dev_info(dev, "Lumia GPU SMMU probe: done, all entries put back (%d of %d translations right)\n",
+			 ok, (int)(LUMIA_PROBE_GROUPS * LUMIA_PROBE_LEAVES * 4));
+	}
+	lumia_smmu_test_unmap_range(LUMIA_SMMU_SCRATCH, SZ_4K);
+	__free_page(lumia_probe.page);
+	lumia_probe.page = NULL;
+}
+
+/*
+ * a4xx_hw_init, after TrustZone restored the SMMU at this power-up (#34) and before the CP starts: set up both
+ * banks and turn translation on, unless a check fails. va1/va2: two mapped GPU addresses (ring, memptrs) for the
+ * hardware translation check. Returns 1 when translating.
+ */
+int lumia_smmu_power_up(struct msm_gpu *gpu, u64 va1, u64 va2)
+{
+	static const u32 ats_op[2] = { LUMIA_CB_ATS1UR, LUMIA_CB_ATS1PR };	/* bank 0: user, bank 1: privileged */
+	static u64 last_par[2][3];
+	static int last_v = -1;
+	struct device *dev = &gpu->pdev->dev;
+	/* test 6: ASID = bank number (TTBR0 bits 55:48), so the banks never share TLB entries */
+	const u64 ttbr[2] = { lumia_smmu.cfg.arm_lpae_s1_cfg.ttbr, lumia_smmu.cfg_priv.arm_lpae_s1_cfg.ttbr | 1ULL << 48 };
+	const u64 mair = lumia_smmu.cfg.arm_lpae_s1_cfg.mair;
+	const u32 va[3] = { va1, va2, LUMIA_SMMU_NOVA };
+	u64 tries[LUMIA_SCTLR_TRIES][2][3] = { }, want[3];
+	u32 rb[2][5] = { }, sctlr_rb[LUMIA_SCTLR_TRIES][2] = { };
+	const char *bad = NULL;
+	bool tlb_ok, ats_none = false, none[2] = { false, false }, show, af = false;
+	unsigned long flags;
+	int cb, i, v = -1, first = lumia_sctlr_pick, last = -1;
+	char txt[640];
+	size_t n = 0;
+
+	if (!lumia_smmu.ops || !lumia_smmu.ops_priv || lumia_smmu_state < 0)
+		return 0;
+	if (READ_ONCE(lumia_smmu_off_req)) {	/* test 7: the banks were stopped at power-down, nothing is live */
+		lumia_smmu_give_up(-ECANCELED, "turned off on request (lumia_gpu_smmu_off) at a GPU power-up");
+		return 0;
+	}
+	for (i = 0; i < 3; i++)
+		want[i] = i < 2 ? lumia_smmu.ops->iova_to_phys(lumia_smmu.ops, va[i]) : 0;
+	if (!want[0] || !want[1] ||
+	    lumia_smmu.ops_priv->iova_to_phys(lumia_smmu.ops_priv, va[0]) != want[0] ||
+	    lumia_smmu.ops_priv->iova_to_phys(lumia_smmu.ops_priv, va[1]) != want[1]) {
+		lumia_smmu_give_up(-EINVAL, "the ring or memptrs is not in both GPU page tables");
+		return 0;
+	}
+	if (lumia_smmu.cfg_priv.arm_lpae_s1_cfg.mair != mair) {
+		lumia_smmu_give_up(-EINVAL, "the two GPU page tables want different MAIRs");
+		return 0;
+	}
+	lumia_smmu_probe_prepare(dev);	/* the test 3/4 probe, only with lumia_gpu_smmu_probe=1 */
+
+	spin_lock_irqsave(&lumia_smmu.lock, flags);
+	for (cb = 0; cb < 2; cb++) {
+		lumia_cb_wr(cb, LUMIA_CB_SCTLR, 0);
+		lumia_cb_wr(cb, LUMIA_CB_TTBR1, 0);
+		lumia_cb_wr(cb, LUMIA_CB_TTBR1 + 4, 0);
+		lumia_cb_wr(cb, LUMIA_CB_TTBR0, lower_32_bits(ttbr[cb]));
+		lumia_cb_wr(cb, LUMIA_CB_TTBR0 + 4, upper_32_bits(ttbr[cb]));	/* ASID in bits 55:48 */
+		lumia_cb_wr(cb, LUMIA_CB_TTBCR, lumia_smmu.ttbcr);
+		lumia_cb_wr(cb, LUMIA_CB_MAIR0, lower_32_bits(mair));
+		lumia_cb_wr(cb, LUMIA_CB_MAIR1, upper_32_bits(mair));
+		lumia_cb_wr(cb, LUMIA_CB_CONTEXTIDR, 0);
+		lumia_cb_wr(cb, LUMIA_CB_FSR, lumia_cb_rd(cb, LUMIA_CB_FSR));
+	}
+	lumia_smmu.live = true;
+	tlb_ok = lumia_smmu_tlbi_locked();
+	for (cb = 0; cb < 2; cb++) {
+		rb[cb][0] = lumia_cb_rd(cb, LUMIA_CB_TTBR0);
+		rb[cb][1] = lumia_cb_rd(cb, LUMIA_CB_TTBR0 + 4);
+		rb[cb][2] = lumia_cb_rd(cb, LUMIA_CB_TTBCR);
+		rb[cb][3] = lumia_cb_rd(cb, LUMIA_CB_MAIR0);
+		rb[cb][4] = lumia_cb_rd(cb, LUMIA_CB_MAIR1);
+		if (rb[cb][0] != lower_32_bits(ttbr[cb]) || rb[cb][1] != upper_32_bits(ttbr[cb]) ||
+		    rb[cb][2] != lumia_smmu.ttbcr || rb[cb][3] != lower_32_bits(mair) || rb[cb][4] != upper_32_bits(mair))
+			bad = "a context bank did not keep its settings";
+	}
+	if (!tlb_ok)
+		bad = "the TLB invalidation did not complete";
+	if (!bad && lumia_probe.ready)
+		lumia_smmu_probe_locked();	/* test 3/4 probe: ATS only, bank 0 back to SCTLR 0 afterwards */
+	if (!bad) {
+		/* Translation on with each SCTLR value in turn (from the last one that worked) until the checks pass */
+		for (v = first; v < (int)LUMIA_SCTLR_TRIES; v++) {
+			for (cb = 0; cb < 2; cb++)
+				lumia_cb_wr(cb, LUMIA_CB_SCTLR, lumia_sctlr_try[v]);
+			for (cb = 0; cb < 2; cb++)
+				sctlr_rb[v][cb] = lumia_cb_rd(cb, LUMIA_CB_SCTLR);
+			last = v;
+			bad = NULL;
+			for (cb = 1; cb >= 0; cb--) {	/* test 6: bank 1 first, the TLB empty before each bank's check */
+				const char *b;
+
+				lumia_smmu_tlbi_locked();
+				for (i = 0; i < 3; i++)
+					tries[v][cb][i] = lumia_smmu_ats_op_locked(cb, ats_op[cb], va[i]);
+				if ((tries[v][cb][0] & 5) == 5 || (tries[v][cb][1] & 5) == 5)
+					af = true;	/* F and AFF: an access flag fault on a mapped page */
+				b = lumia_smmu_ats_bad(tries[v][cb], want, &none[cb]);
+				if (b && !bad)
+					bad = b;
+			}
+			lumia_smmu_tlbi_locked();
+			ats_none = none[0] && none[1];
+			if (!bad)
+				break;
+		}
+		if (bad) {
+			for (cb = 0; cb < 2; cb++)
+				lumia_cb_wr(cb, LUMIA_CB_SCTLR, 0);
+			lumia_smmu_tlbi_locked();
+		}
+	}
+	spin_unlock_irqrestore(&lumia_smmu.lock, flags);
+	if (lumia_probe.ready) {	/* prepared, but the banks failed their read-back: no probe this boot */
+		lumia_probe.ready = false;
+		lumia_probe.ran = false;
+	}
+	lumia_smmu_probe_report(dev);
+
+	show = !lumia_smmu_powerups || bad || last != last_v ||
+	       (last >= 0 && memcmp(last_par, tries[last], sizeof(last_par)));
+	if (last >= 0)
+		memcpy(last_par, tries[last], sizeof(last_par));
+	last_v = last;
+	for (v = first; last >= 0 && v <= last; v++)
+		n += scnprintf(txt + n, sizeof(txt) - n,
+			       "%sSCTLR 0x%x (reads 0x%x/0x%x): CB1 PR 0x%llx 0x%llx 0x%llx, then CB0 UR 0x%llx 0x%llx 0x%llx",
+			       v == first ? "" : "; ", lumia_sctlr_try[v], sctlr_rb[v][0], sctlr_rb[v][1],
+			       tries[v][1][0], tries[v][1][1], tries[v][1][2], tries[v][0][0], tries[v][0][1],
+			       tries[v][0][2]);
+	if (!n)
+		scnprintf(txt, sizeof(txt), "not tried");
+	if (show)
+		dev_info(dev, "Lumia GPU SMMU (#43): TTBR0 CB0 0x%llx CB1 0x%llx TTBCR 0x%08x MAIR 0x%08x/0x%08x; read back "
+			 "CB0 %08x%08x %08x %08x/%08x, CB1 %08x%08x %08x %08x/%08x; ATS of 0x%08x (want 0x%llx), 0x%08x "
+			 "(want 0x%llx), 0x%08x (want fault): %s%s\n",
+			 ttbr[0], ttbr[1], lumia_smmu.ttbcr, lower_32_bits(mair), upper_32_bits(mair),
+			 rb[0][1], rb[0][0], rb[0][2], rb[0][3], rb[0][4], rb[1][1], rb[1][0], rb[1][2], rb[1][3], rb[1][4],
+			 va[0], want[0], va[1], want[1], va[2], txt,
+			 ats_none ? "; no address translation answers, the self-tests decide" : "");
+	if (show && (af || bad || !lumia_smmu_powerups)) {	/* test 6: both banks' tables, at the first power-up too */
+		for (cb = 0; cb < 2; cb++) {
+			u64 d[2][3];
+
+			lumia_smmu_cpu_walk(ttbr[cb], va[0], d[0]);
+			lumia_smmu_cpu_walk(ttbr[cb], va[1], d[1]);
+			dev_info(dev, "Lumia GPU SMMU (#43): bank %d's page table as the CPU sees it: 0x%08x: L1 %016llx L2 %016llx "
+				 "L3 %016llx; 0x%08x: L1 %016llx L2 %016llx L3 %016llx (leaf AF bit 10, AP bits 7:6)\n", cb,
+				 va[0], d[0][0], d[0][1], d[0][2], va[1], d[1][0], d[1][1], d[1][2]);
+		}
+	}
+	if (bad) {
+		lumia_smmu_give_up(-EIO, bad);
+		return 0;
+	}
+	if (last != first || !lumia_smmu_sctlr)
+		dev_info(dev, "Lumia GPU SMMU (#43): translations right with SCTLR 0x%x in both banks\n", lumia_sctlr_try[last]);
+	lumia_sctlr_pick = last;
+	lumia_smmu_sctlr = lumia_sctlr_try[last];
+	if (!lumia_smmu_powerups++)
+		dev_info(dev, "Lumia GPU SMMU (#43): translating (bank 0: user leaves, ASID 0; bank 1: privileged leaves, ASID 1; faults read 0 / drop)\n");
+	lumia_smmu_state = 1;
+	return 1;
+}
+
+/* Unmap [iova, iova + len) from one page table (no TLB invalidation) */
+static void lumia_smmu_unmap_ops(struct io_pgtable_ops *ops, u64 iova, size_t len)
+{
+	while (len) {
+		size_t pgsize = (!(iova & (SZ_2M - 1)) && len >= SZ_2M) ? SZ_2M : SZ_4K;
+		size_t count = pgsize == SZ_2M ? len / SZ_2M :
+			       min_t(size_t, len, SZ_2M - (iova & (SZ_2M - 1))) / SZ_4K;
+		size_t done = ops->unmap_pages(ops, iova, pgsize, count, NULL);
+
+		if (!done) {
+			pr_err_ratelimited("msm8992 GPU SMMU: nothing mapped at 0x%llx\n", iova);
+			done = SZ_4K;
+		} else if (ops == lumia_smmu.ops) {	/* test 7 */
+			atomic_sub(done / SZ_1K, pgsize == SZ_2M ? &lumia_smmu_kib_2m : &lumia_smmu_kib_4k);
+		}
+		iova += done;
+		len -= min_t(size_t, len, done);
+	}
+}
+
+/* Map [iova, iova + len) to phys in one page table (4K and 2M pages) */
+static int lumia_smmu_map_ops(struct io_pgtable_ops *ops, u64 iova, phys_addr_t phys, size_t len, int prot)
+{
+	const u64 start = iova;
+
+	while (len) {
+		size_t pgsize, count, mapped = 0;
+		int ret;
+
+		if (!((iova | phys) & (SZ_2M - 1)) && len >= SZ_2M) {
+			pgsize = SZ_2M;
+			count = len / SZ_2M;
+		} else {
+			pgsize = SZ_4K;
+			count = ((iova ^ phys) & (SZ_2M - 1)) ? len / SZ_4K :
+				min_t(size_t, len, SZ_2M - (iova & (SZ_2M - 1))) / SZ_4K;
+		}
+		ret = ops->map_pages(ops, iova, phys, pgsize, count, prot, GFP_KERNEL, &mapped);
+		if (mapped && ops == lumia_smmu.ops)	/* test 7 */
+			atomic_add(mapped / SZ_1K, pgsize == SZ_2M ? &lumia_smmu_kib_2m : &lumia_smmu_kib_4k);
+		iova += mapped;
+		phys += mapped;
+		len -= mapped;
+		if (ret || !mapped) {
+			if (iova > start)
+				lumia_smmu_unmap_ops(ops, start, iova - start);
+			return ret ? ret : -EINVAL;
+		}
+	}
+	return 0;
+}
+
+/* Map [iova, iova + len) to phys in both page tables: bank 0's with user leaves, bank 1's with privileged ones */
+static int lumia_smmu_map(u64 iova, phys_addr_t phys, size_t len, int prot)
+{
+	int ret = lumia_smmu_map_ops(lumia_smmu.ops, iova, phys, len, prot & ~IOMMU_PRIV);
+
+	atomic_inc(&lumia_smmu_maps);	/* test 7 */
+	if (!ret && lumia_smmu.ops_priv) {
+		ret = lumia_smmu_map_ops(lumia_smmu.ops_priv, iova, phys, len, prot | IOMMU_PRIV);
+		if (ret)
+			lumia_smmu_unmap_ops(lumia_smmu.ops, iova, len);
+	}
+	return ret;
+}
+
+/* Unmap [iova, iova + len) from both page tables and invalidate */
+void lumia_smmu_test_unmap_range(u64 iova, size_t len)
+{
+	lumia_smmu_unmap_ops(lumia_smmu.ops, iova, len);
+	if (lumia_smmu.ops_priv)
+		lumia_smmu_unmap_ops(lumia_smmu.ops_priv, iova, len);
+	lumia_smmu_flush();
+}
+
+/* Self-tests (a4xx_gpu.c): one page at iova -> phys */
+int lumia_smmu_test_map(u64 iova, phys_addr_t phys)
+{
+	int ret = lumia_smmu_map(iova, phys, SZ_4K, IOMMU_READ | IOMMU_WRITE);
+
+	lumia_smmu_flush();
+	return ret;
+}
+
+/* The GPU VM's two page tables (test 5: bank 0 user leaves, bank 1 privileged); the banks are set up at power-ups */
+static void lumia_smmu_create(struct msm_gpu *gpu, struct platform_device *pdev)
+{
+	const typeof(lumia_smmu.cfg.arm_lpae_s1_cfg.tcr) *t;
+
+	lumia_smmu.cfg = (struct io_pgtable_cfg) {
+		.pgsize_bitmap = SZ_4K | SZ_2M,
+		.ias = 32,
+		.oas = 40,
+		.coherent_walk = false,
+		.tlb = &lumia_smmu_tlb_ops,
+		.iommu_dev = &pdev->dev,
+	};
+	lumia_smmu.cfg_priv = lumia_smmu.cfg;
+	lumia_smmu.ops = alloc_io_pgtable_ops(ARM_32_LPAE_S1, &lumia_smmu.cfg, &lumia_smmu);
+	lumia_smmu.ops_priv = lumia_smmu.ops ? alloc_io_pgtable_ops(ARM_32_LPAE_S1, &lumia_smmu.cfg_priv, &lumia_smmu) : NULL;
+	if (!lumia_smmu.ops_priv) {
+		if (lumia_smmu.ops)
+			free_io_pgtable_ops(lumia_smmu.ops);
+		lumia_smmu.ops = NULL;
+		lumia_smmu_state = -ENOMEM;
+		DRM_DEV_ERROR(&pdev->dev, "Lumia GPU SMMU (#43): no page tables; GPU addresses stay physical\n");
+		return;
+	}
+	lumia_smmu.mmio = gpu->mmio;
+	t = &lumia_smmu.cfg.arm_lpae_s1_cfg.tcr;
+	/* AArch32 long-descriptor format: T0SZ 0 (the whole 4 GiB through TTBR0, as the vendor kernel), no TTBR1 walks */
+	lumia_smmu.ttbcr = LUMIA_TTBCR_EAE | LUMIA_TTBCR_EPD1 | (t->sh << 12) | (t->orgn << 10) | (t->irgn << 8);
+	DRM_DEV_INFO(&pdev->dev, "Lumia GPU SMMU (#43): page tables at 0x%llx (bank 0, user leaves) and 0x%llx (bank 1, "
+		     "privileged leaves) (TTBCR 0x%08x, MAIR 0x%016llx); buffers keep their physical addresses\n",
+		     lumia_smmu.cfg.arm_lpae_s1_cfg.ttbr, lumia_smmu.cfg_priv.arm_lpae_s1_cfg.ttbr, lumia_smmu.ttbcr,
+		     lumia_smmu.cfg.arm_lpae_s1_cfg.mair);
+}
+
+static void lumia_smmu_destroy(void)
+{
+	lumia_smmu_give_up(0, "the GPU VM is going away");
+	free_io_pgtable_ops(lumia_smmu.ops_priv);
+	free_io_pgtable_ops(lumia_smmu.ops);
+	lumia_smmu.ops_priv = NULL;
+	lumia_smmu.ops = NULL;
+}
+
+static int lumia_phys_map(struct msm_mmu *mmu, uint64_t iova, struct sg_table *sgt,
+'''
+edit('adreno/adreno_gpu.c',
+     'static int lumia_phys_map(struct msm_mmu *mmu, uint64_t iova, struct sg_table *sgt,\n',
+     LUMIA_SMMU)
+edit('adreno/adreno_gpu.c',
+     '\t\tnext = sg_phys(sg) + sg->length;\n\t}\n\treturn 0;\n}\n\nstatic int lumia_phys_unmap(struct msm_mmu *mmu, uint64_t iova, size_t len)\n{\n\treturn 0;\n}\n',
+     '\t\tnext = sg_phys(sg) + sg->length;\n\t}\n'
+     '\tif (lumia_smmu.ops && lumia_smmu_state >= 0) {\t/* Lumia #43: the same address in the GPU page table */\n'
+     '\t\tint ret = lumia_smmu_map(iova, iova, len, prot & ~IOMMU_PRIV);\n'
+     '\n'
+     '\t\tif (ret)\n'
+     '\t\t\tlumia_smmu_give_up(ret, "a buffer could not be put in the GPU page table");\n'
+     '\t}\n'
+     '\treturn 0;\n}\n\n'
+     'static int lumia_phys_unmap(struct msm_mmu *mmu, uint64_t iova, size_t len)\n{\n'
+     '\tif (lumia_smmu.ops && lumia_smmu_state >= 0)\t/* Lumia #43 */\n'
+     '\t\tlumia_smmu_test_unmap_range(iova, len);\n'
+     '\treturn 0;\n}\n')
+edit('adreno/adreno_gpu.c',
+     'static void lumia_phys_destroy(struct msm_mmu *mmu)\n{\n\tlumia_gpu_phys_vm = NULL;\n',
+     'static void lumia_phys_destroy(struct msm_mmu *mmu)\n{\n'
+     '\tif (lumia_smmu.ops)\t/* Lumia #43 */\n'
+     '\t\tlumia_smmu_destroy();\n'
+     '\tlumia_gpu_phys_vm = NULL;\n')
+edit('adreno/adreno_gpu.c',
+     '\t\tlumia_phys_dev = &pdev->dev;\t/* contiguous blocks: CMA through a device without IOMMU */\n',
+     '\t\tlumia_phys_dev = &pdev->dev;\t/* contiguous blocks: CMA through a device without IOMMU */\n'
+     '\tif (lumia_smmu_on && !lumia_smmu.ops)\t/* Lumia #43: before the first buffer is mapped */\n'
+     '\t\tlumia_smmu_create(gpu, pdev);\n')
+edit('msm_gem.h',
+     'extern struct drm_gpuvm *lumia_gpu_phys_vm;\t/* Lumia #31: the GPU VM whose addresses are physical */\n',
+     'extern struct drm_gpuvm *lumia_gpu_phys_vm;\t/* Lumia #31: the GPU VM whose addresses are physical */\n'
+     '/* Lumia #43: the MSM8992 GPU SMMU, run by msm (adreno_gpu.c) */\n'
+     'extern int lumia_smmu_on;\t/* parameter lumia_gpu_smmu */\n'
+     'void lumia_smmu_stop(struct msm_gpu *gpu);\n'
+     'int lumia_smmu_power_up(struct msm_gpu *gpu, u64 va1, u64 va2);\n'
+     'bool lumia_smmu_translating(void);\n'
+     'void lumia_smmu_give_up(int why, const char *what);\n'
+     'u32 lumia_smmu_take_fault(u64 *far);\n'
+     'int lumia_smmu_test_map(u64 iova, phys_addr_t phys);\n'
+     'void lumia_smmu_test_unmap_range(u64 iova, size_t len);\n')
+
+# a4xx: stop at power-down and at a repeated hw_init, set up after the #34 restore and check, self-tests 3 and 4
+edit('adreno/a4xx_gpu.c',
+     '\tif (adreno_is_a418(adreno_gpu) && lumia_gpu_stop != 1 &&\n'
+     '\t    lumia_gpu_phys_vm && lumia_gpu_phys_vm == gpu->vm)\t/* Lumia #34: before any GPU memory access */\n'
+     '\t\tlumia_gpu_restore_sec(gpu);\n',
+     '\tif (adreno_is_a418(adreno_gpu))\t/* Lumia #43: a hw_init without a power-down since the last: pass-through first */\n'
+     '\t\tlumia_smmu_stop(gpu);\n'
+     '\tif (adreno_is_a418(adreno_gpu) && lumia_gpu_stop != 1 &&\n'
+     '\t    lumia_gpu_phys_vm && lumia_gpu_phys_vm == gpu->vm)\t/* Lumia #34: before any GPU memory access */\n'
+     '\t\tlumia_gpu_restore_sec(gpu);\n')
+edit('adreno/a4xx_gpu.c',
+     '\t\tdev_info(&gpu->pdev->dev, "Lumia GPU SMMU: restored, context banks 0/1 not translating "\n'
+     '\t\t\t "(SCTLR 0x%08x/0x%08x): starting the CP\\n", s0, s1);\n'
+     '\t}\n',
+     '\t\tdev_info(&gpu->pdev->dev, "Lumia GPU SMMU: restored, context banks 0/1 not translating "\n'
+     '\t\t\t "(SCTLR 0x%08x/0x%08x): starting the CP\\n", s0, s1);\n'
+     '\t\tif (lumia_smmu_on)\t/* Lumia #43: translation on before the CP starts */\n'
+     '\t\t\tlumia_smmu_power_up(gpu, gpu->rb[0]->iova, gpu->rb[0]->memptrs_iova);\n'
+     '\t}\n')
+edit('adreno/a4xx_gpu.c',
+     '\tif (adreno_is_a418(adreno_gpu) && lumia_sptp_on) {\t/* Lumia #31/#32: SW_COLLAPSE while the clocks run */\n',
+     '\tif (adreno_is_a418(adreno_gpu))\t/* Lumia #43: faults logged, banks to pass-through, not touched until restored */\n'
+     '\t\tlumia_smmu_stop(gpu);\n'
+     '\tif (adreno_is_a418(adreno_gpu) && lumia_sptp_on) {\t/* Lumia #31/#32: SW_COLLAPSE while the clocks run */\n')
+LUMIA_SMMU_SELFTEST = r'''/*
+ * Lumia #43 test 5: the CP failed while the GPU SMMU translated (CP init or a self-test did not finish). Log both
+ * banks' faults (privileged or user, read or write), turn translation off for the boot, reset the GPU core as
+ * a4xx_recover does, and let a4xx_hw_init run again on physical addresses: once per boot. false: done already.
+ */
+static bool lumia_smmu_retry_physical(struct msm_gpu *gpu, const char *what)
+{
+	static bool done;
+	u64 far;
+
+	if (done)
+		return false;
+	done = true;
+	dev_err(&gpu->pdev->dev, "Lumia GPU SMMU (#43): %s did not finish while translating (CP_RB_RPTR 0x%x, "
+		"RBBM_STATUS 0x%08x); faults below; resetting the GPU core, starting again on physical addresses\n",
+		what, gpu_read(gpu, REG_A4XX_CP_RB_RPTR), gpu_read(gpu, REG_A4XX_RBBM_STATUS));
+	lumia_smmu_take_fault(&far);
+	lumia_smmu_give_up(-EIO, "the CP did not finish while translating");
+	gpu_write(gpu, REG_A4XX_RBBM_SW_RESET_CMD, 1);
+	gpu_read(gpu, REG_A4XX_RBBM_SW_RESET_CMD);
+	gpu_write(gpu, REG_A4XX_RBBM_SW_RESET_CMD, 0);
+	return true;
+}
+
+/*
+ * Lumia patch #43, self-tests 3 and 4 (first power-up, translating): three own pages P, Q, R. 3: the address phys(Q)
+ * is mapped to P; a CP write to it must land in P (in Q: the GPU stream bypasses the context banks). 4: a CP write
+ * to the unmapped address phys(R) must not land and must leave a fault. Translated or not, every write lands in one
+ * of the three pages. A failed check turns translation off; only a CP that does not finish keeps the GPU off.
+ */
+static int lumia_a4xx_smmu_selftest(struct msm_gpu *gpu)
+{
+	const u32 magic3 = 0x534d4d55, magic4 = 0x46415554;
+	struct msm_ringbuffer *ring = gpu->rb[0];
+	struct device *dev = &gpu->pdev->dev;
+	u32 *p, p0, q0, r0, fsr;
+	dma_addr_t pa;
+	u64 far;
+	int i;
+
+	p = dma_alloc_coherent(dev, 3 * SZ_4K, &pa, GFP_KERNEL);
+	if (!p) {
+		dev_err(dev, "Lumia GPU SMMU self-tests 3/4: no memory, not run\n");
+		return 0;
+	}
+	memset(p, 0, 3 * SZ_4K);
+	wmb();
+	dev_info(dev, "Lumia GPU SMMU self-tests: P 0x%llx, Q 0x%llx, R 0x%llx (physical)\n",
+		 (u64)pa, (u64)pa + SZ_4K, (u64)pa + 2 * SZ_4K);
+	if (lumia_smmu_test_map(pa + SZ_4K, pa)) {
+		lumia_smmu_give_up(-ENOMEM, "self-test 3 could not map its page");
+		goto out;
+	}
+	lumia_smmu_take_fault(&far);
+
+	OUT_PKT3(ring, CP_MEM_WRITE, 2);
+	OUT_RING(ring, lower_32_bits(pa + SZ_4K));
+	OUT_RING(ring, magic3);
+	OUT_PKT3(ring, CP_WAIT_FOR_IDLE, 1);
+	OUT_RING(ring, 0x00000000);
+	adreno_flush(gpu, ring, REG_A4XX_CP_RB_WPTR);
+	if (!a4xx_idle(gpu)) {
+		dev_err(dev, "Lumia GPU SMMU self-test 3 FAILED: the CP did not finish the write; the GPU stays off\n");
+		return -EIO;	/* the pages are not freed: the GPU may still write */
+	}
+	for (i = 0; i < 100; i++) {
+		rmb();
+		if (READ_ONCE(p[0]) == magic3 || READ_ONCE(p[SZ_4K / 4]) == magic3)
+			break;
+		udelay(100);
+	}
+	p0 = READ_ONCE(p[0]);
+	q0 = READ_ONCE(p[SZ_4K / 4]);
+	fsr = lumia_smmu_take_fault(&far);
+	lumia_smmu_test_unmap_range(pa + SZ_4K, SZ_4K);
+	if (p0 == magic3 && q0 == 0) {
+		dev_info(dev, "Lumia GPU SMMU self-test 3 passed: the GPU write to 0x%llx landed in the page mapped there "
+			 "(0x%llx), not at that physical address: GPU addresses are translated\n", (u64)pa + SZ_4K, (u64)pa);
+	} else if (q0 == magic3) {
+		lumia_smmu_give_up(-ENXIO, "self-test 3: the write landed at its physical address, the GPU stream bypasses the context banks");
+		goto out;
+	} else {
+		dev_err(dev, "Lumia GPU SMMU self-test 3: P 0x%08x, Q 0x%08x, FSR 0x%08x FAR 0x%llx\n", p0, q0, fsr, far);
+		lumia_smmu_give_up(-EIO, "self-test 3: the write landed nowhere");
+		goto out;
+	}
+
+	OUT_PKT3(ring, CP_MEM_WRITE, 2);
+	OUT_RING(ring, lower_32_bits(pa + 2 * SZ_4K));
+	OUT_RING(ring, magic4);
+	OUT_PKT3(ring, CP_WAIT_FOR_IDLE, 1);
+	OUT_RING(ring, 0x00000000);
+	adreno_flush(gpu, ring, REG_A4XX_CP_RB_WPTR);
+	if (!a4xx_idle(gpu)) {
+		dev_err(dev, "Lumia GPU SMMU self-test 4 FAILED: the CP did not finish the write to an unmapped address; the GPU stays off\n");
+		return -EIO;
+	}
+	udelay(1000);
+	rmb();
+	r0 = READ_ONCE(p[2 * SZ_4K / 4]);
+	fsr = lumia_smmu_take_fault(&far);
+	if (r0 == magic4)
+		lumia_smmu_give_up(-ENXIO, "self-test 4: a write to an unmapped address landed");
+	else if (!fsr)
+		dev_warn(dev, "Lumia GPU SMMU self-test 4: the write to unmapped 0x%llx was dropped, but no fault was recorded\n",
+			 (u64)pa + 2 * SZ_4K);
+	else
+		dev_info(dev, "Lumia GPU SMMU self-test 4 passed: the write to unmapped 0x%llx was blocked (FSR 0x%08x, FAR 0x%llx%s)\n",
+			 (u64)pa + 2 * SZ_4K, fsr, far, far == pa + 2 * SZ_4K ? "" : ", not that address");
+out:
+	dma_free_coherent(dev, 3 * SZ_4K, p, pa);
+	return 0;
+}
+
+static int lumia_a4xx_selftest(struct msm_gpu *gpu)
+'''
+edit('adreno/a4xx_gpu.c', 'static int lumia_a4xx_selftest(struct msm_gpu *gpu)\n', LUMIA_SMMU_SELFTEST)
+edit('adreno/a4xx_gpu.c',
+     '\tdev_info(dev, "Lumia GPU self-test 2 passed: GPU memory writes land at their physical address\\n");\n'
+     '\tlumia_st_result = 0;\n',
+     '\tdev_info(dev, "Lumia GPU self-test 2 passed: GPU memory writes land at their physical address\\n");\n'
+     '\tif (lumia_smmu_translating() && lumia_a4xx_smmu_selftest(gpu))\t/* Lumia #43 */\n'
+     '\t\treturn lumia_st_result;\t/* the CP did not finish: the GPU stays off */\n'
+     '\tlumia_st_result = 0;\n')
+
+# 43, test 5: the CP falls back to physical addresses once if it fails while translating (lumia_smmu_retry_physical).
+#     The anchors are the text as #31, #32 and #34 leave it.
+edit('adreno/a4xx_gpu.c',
+     '\tif (!a4xx_me_init(gpu)) {\n\t\tif (lumia_gpu_phys_vm && lumia_gpu_phys_vm == gpu->vm) {\t/* Lumia #31 */\n',
+     '\tif (!a4xx_me_init(gpu)) {\n'
+     '\t\tif (lumia_smmu_translating()) {\t/* Lumia #43 test 5 */\n'
+     '\t\t\tlumia_gpu_regs(gpu, "after ME_INIT failed while translating");\n'
+     '\t\t\tif (lumia_smmu_retry_physical(gpu, "CP init (ME_INIT)"))\n'
+     '\t\t\t\treturn a4xx_hw_init(gpu);\n'
+     '\t\t}\n'
+     '\t\tif (lumia_gpu_phys_vm && lumia_gpu_phys_vm == gpu->vm) {\t/* Lumia #31 */\n')
+edit('adreno/a4xx_gpu.c',
+     '\t\tbool first = lumia_st_result > 0;\n'
+     '\n'
+     '\t\tret = lumia_a4xx_selftest(gpu);\n'
+     '\t\tif (first)\t/* Lumia #34: fault status of the first GPU memory accesses */\n'
+     '\t\t\tlumia_gpu_smmu(gpu, ret ? "after the failed self-test" : "after the self-test");\n'
+     '\t\treturn ret;\n',
+     '\t\tbool first = lumia_st_result > 0;\n'
+     '\t\tbool smmu = lumia_smmu_translating();\t/* Lumia #43 test 5 */\n'
+     '\n'
+     '\t\tret = lumia_a4xx_selftest(gpu);\n'
+     '\t\tif (first)\t/* Lumia #34: fault status of the first GPU memory accesses */\n'
+     '\t\t\tlumia_gpu_smmu(gpu, ret ? "after the failed self-test" : "after the self-test");\n'
+     '\t\tif (ret < 0 && smmu && lumia_smmu_retry_physical(gpu, "a GPU self-test")) {\t/* Lumia #43 test 5 */\n'
+     '\t\t\tlumia_st_result = 1;\t/* self-tests 1/2 again, on physical addresses */\n'
+     '\t\t\treturn a4xx_hw_init(gpu);\n'
+     '\t\t}\n'
+     '\t\treturn ret;\n')
+
 # 44. Buffers under memory pressure (GPU IOMMU test 1 boot, 2026-12-17). The shrinker purges Mesa's cached
 #     (DONTNEED) buffers with msm_gem_purge, which unmaps their VMAs but keeps them (put_iova_spaces, close=false:
 #     the GPU address range stays reserved until userspace closes the handle) and then gives the pages back.
@@ -2039,6 +3085,49 @@ edit('msm_mdss.c',
 edit('msm_gem.c',
      '\tput_iova_spaces(obj, NULL, false, "purge");\n',
      '\tput_iova_spaces(obj, NULL, lumia_gpu_phys_vm != NULL, "purge");\t/* Lumia #44: free the range too */\n')
+
+# 46. Counters for #44 (GPU IOMMU test 3): read-only msm parameters lumia_phys_purged / lumia_phys_purged_kib
+#     (buffers on the physical VM purged by the shrinker, and their size) and lumia_phys_nospc (GPU address
+#     allocations on the physical VM that failed with -ENOSPC, the failure #44 fixed; the first five are logged with
+#     the range asked for).
+edit('msm_gem.c',
+     '\tput_iova_spaces(obj, NULL, lumia_gpu_phys_vm != NULL, "purge");\t/* Lumia #44: free the range too */\n',
+     '\tput_iova_spaces(obj, NULL, lumia_gpu_phys_vm != NULL, "purge");\t/* Lumia #44: free the range too */\n'
+     '\tif (lumia_gpu_phys_vm) {\t/* Lumia #46 */\n'
+     '\t\tWRITE_ONCE(lumia_phys_purged, READ_ONCE(lumia_phys_purged) + 1);\n'
+     '\t\tWRITE_ONCE(lumia_phys_purged_kib, READ_ONCE(lumia_phys_purged_kib) + (obj->size >> 10));\n'
+     '\t}\n')
+edit('msm_gem.c',
+     'void msm_gem_purge(struct drm_gem_object *obj)\n',
+     '/* Lumia #46: counters for #44 (purged buffers on the physical VM, -ENOSPC GPU address allocations there) */\n'
+     'unsigned int lumia_phys_purged, lumia_phys_purged_kib, lumia_phys_nospc;\n'
+     'module_param(lumia_phys_purged, uint, 0444);\n'
+     'module_param(lumia_phys_purged_kib, uint, 0444);\n'
+     'module_param(lumia_phys_nospc, uint, 0444);\n'
+     '\n'
+     'void lumia_phys_nospc_seen(u64 start, u64 end, size_t size)\n'
+     '{\n'
+     '\tunsigned int n = READ_ONCE(lumia_phys_nospc) + 1;\n'
+     '\n'
+     '\tWRITE_ONCE(lumia_phys_nospc, n);\n'
+     '\tif (n <= 5)\n'
+     '\t\tpr_warn("msm8992 GPU: no free GPU address for a %zu KiB buffer in 0x%llx-0x%llx on the physical VM (-ENOSPC, %u)\\n",\n'
+     '\t\t\tsize >> 10, start, end, n);\n'
+     '}\n'
+     '\n'
+     'void msm_gem_purge(struct drm_gem_object *obj)\n')
+edit('msm_gem.h',
+     'extern struct drm_gpuvm *lumia_gpu_phys_vm;\t/* Lumia #31: the GPU VM whose addresses are physical */\n',
+     'extern struct drm_gpuvm *lumia_gpu_phys_vm;\t/* Lumia #31: the GPU VM whose addresses are physical */\n'
+     'extern unsigned int lumia_phys_purged, lumia_phys_purged_kib, lumia_phys_nospc;\t/* Lumia #46 */\n'
+     'void lumia_phys_nospc_seen(u64 start, u64 end, size_t size);\n')
+edit('msm_gem_vma.c',
+     '\t\tif (ret)\n\t\t\tgoto err_free_vma;\n\n\t\trange_start = vma->node.start;\n',
+     '\t\tif (ret) {\n'
+     '\t\t\tif (ret == -ENOSPC && gpuvm == lumia_gpu_phys_vm)\t/* Lumia #46 */\n'
+     '\t\t\t\tlumia_phys_nospc_seen(range_start, range_end, obj->size);\n'
+     '\t\t\tgoto err_free_vma;\n'
+     '\t\t}\n\n\t\trange_start = vma->node.start;\n')
 
 # 45. GPU hang recovery (same boot): recover_worker -> msm_gpu_crashstate_capture -> adreno_gpu_state_get read
 #     a4xx_registers and the read of 0x1000 (VMIDMT, byte offset 0x4000, TrustZone's) was a synchronous external
@@ -2081,3 +3170,517 @@ edit('adreno/a4xx_gpu.c',
      '\t\t\t\t\t\t\t     a4xx_registers;\n'
      '\tif (adreno_is_a418(adreno_gpu))\t/* Lumia #45: no TrustZone registers in crash dumps */\n'
      '\t\tadreno_gpu->registers = lumia_a418_registers;\n')
+
+# 47. GPU IOMMU tests 8/9: where the translated frame-rate cost comes from. Test 7: glxgears 103 FPS translated,
+#     149 FPS physical at the same GPU clock, while a GPU-bound offscreen load (lumia-gl-test) did not slow down.
+#     Every GPU address is the buffer's physical address, so only a buffer's 2 MiB-aligned middle maps with
+#     2 MiB blocks: buffers under 2 MiB and the ends of bigger ones use 4 KiB pages. Test 8 also started big
+#     buffers on a 2 MiB boundary (1 MiB more CMA each, lumia_gpu_align_2m): its only boot had a GPU hang after a
+#     read from an unmapped 2 MiB block at the start of a moved buffer, then KWin restarted compositing for the
+#     rest of the boot (0 hangs in 28 other desktop boots). That alignment is REMOVED (test 9); only counters stay:
+#     contiguous allocations of 2 MiB or more and how many start on 2 MiB (msm_gem.c), and the live mapped
+#     buffers under 2 MiB (count, KiB) and of 2 MiB or more (count, KiB of their ends in 4 KiB pages).
+LUMIA_CONTIG_COUNT = r'''/* Lumia patch #47 (GPU IOMMU test 9): contiguous allocations of 2 MiB or more, and how many start on a
+ * 2 MiB boundary (their middles map with 2 MiB blocks in the GPU SMMU, where GPU address = physical address) */
+static atomic_t lumia_contig_big, lumia_contig_big_2m;
+static int lumia_contig_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", atomic_read((atomic_t *)kp->arg));
+}
+static const struct kernel_param_ops lumia_contig_ops = { .get = lumia_contig_get };
+module_param_cb(lumia_contig_big, &lumia_contig_ops, &lumia_contig_big, 0444);
+module_param_cb(lumia_contig_big_2m, &lumia_contig_ops, &lumia_contig_big_2m, 0444);
+
+'''
+LUMIA_ACCOUNT = r'''/* Lumia #47 (test 8): live GPU buffers in the page table, under 2 MiB (all in 4 KiB pages) and of 2 MiB or
+ * more (KiB of their ends outside the 2 MiB-aligned middle, in 4 KiB pages) */
+static atomic_t lumia_smmu_bufs_small, lumia_smmu_kib_small, lumia_smmu_bufs_big, lumia_smmu_kib_4k_big;
+module_param_cb(lumia_smmu_bufs_small, &lumia_atomic_ops, &lumia_smmu_bufs_small, 0444);
+module_param_cb(lumia_smmu_kib_small, &lumia_atomic_ops, &lumia_smmu_kib_small, 0444);
+module_param_cb(lumia_smmu_bufs_big, &lumia_atomic_ops, &lumia_smmu_bufs_big, 0444);
+module_param_cb(lumia_smmu_kib_4k_big, &lumia_atomic_ops, &lumia_smmu_kib_4k_big, 0444);
+static void lumia_smmu_account(u64 iova, size_t len, int sign)
+{
+	size_t ends;
+
+	if (len < SZ_2M) {
+		atomic_add(sign, &lumia_smmu_bufs_small);
+		atomic_add(sign * (int)(len / SZ_1K), &lumia_smmu_kib_small);
+		return;
+	}
+	ends = ((SZ_2M - (iova & (SZ_2M - 1))) & (SZ_2M - 1)) + ((iova + len) & (SZ_2M - 1));
+	atomic_add(sign, &lumia_smmu_bufs_big);
+	atomic_add(sign * (int)(min_t(size_t, ends, len) / SZ_1K), &lumia_smmu_kib_4k_big);
+}
+'''
+edit('msm_gem.c',
+     '#include <linux/dma-mapping.h>\t/* Lumia #24 */\n',
+     '#include <linux/dma-mapping.h>\t/* Lumia #24 */\n#include <linux/sizes.h>\t/* Lumia #47 */\n')
+edit('msm_gem.c',
+     '/* Lumia patch #24: the MSM8992 MDP fetch bypasses its IOMMU, so a scanout buffer is one physically\n',
+     LUMIA_CONTIG_COUNT +
+     '/* Lumia patch #24: the MSM8992 MDP fetch bypasses its IOMMU, so a scanout buffer is one physically\n')
+edit('msm_gem.c',
+     '\tmsm_obj->lumia_contig = true;\n\tphys = page_to_phys(first);\n',
+     '\tmsm_obj->lumia_contig = true;\n\tphys = page_to_phys(first);\n'
+     '\tif (obj->size >= SZ_2M) {\t/* Lumia #47: counted only */\n'
+     '\t\tatomic_inc(&lumia_contig_big);\n'
+     '\t\tif (!(phys & (SZ_2M - 1)))\n'
+     '\t\t\tatomic_inc(&lumia_contig_big_2m);\n'
+     '\t}\n')
+edit('adreno/adreno_gpu.c',
+     'module_param_cb(lumia_smmu_maps, &lumia_atomic_ops, &lumia_smmu_maps, 0444);\n',
+     'module_param_cb(lumia_smmu_maps, &lumia_atomic_ops, &lumia_smmu_maps, 0444);\n' + LUMIA_ACCOUNT)
+edit('adreno/adreno_gpu.c',
+     '\t\tif (ret)\n\t\t\tlumia_smmu_give_up(ret, "a buffer could not be put in the GPU page table");\n\t}\n',
+     '\t\tif (ret)\n\t\t\tlumia_smmu_give_up(ret, "a buffer could not be put in the GPU page table");\n'
+     '\t\telse\n\t\t\tlumia_smmu_account(iova, len, 1);\t/* Lumia #47 */\n\t}\n')
+edit('adreno/adreno_gpu.c',
+     '\tif (lumia_smmu.ops && lumia_smmu_state >= 0)\t/* Lumia #43 */\n\t\tlumia_smmu_test_unmap_range(iova, len);\n',
+     '\tif (lumia_smmu.ops && lumia_smmu_state >= 0) {\t/* Lumia #43 */\n'
+     '\t\tlumia_smmu_test_unmap_range(iova, len);\n'
+     '\t\tlumia_smmu_account(iova, len, -1);\t/* Lumia #47 */\n\t}\n')
+
+# 48. GPU IOMMU: a shared buffer was unmapped under a queued GPU job (tests 8 and 11: a GPU hang during desktop
+#     start, then an SMMU fault "user read, level 2" inside a 16 MiB screen buffer that was just freed and made
+#     again, then KWin re-initialising GL all boot). The A4xx has no per-process VMs, so every context uses the
+#     one physical VM (#31). msm_gem_close() waits for the buffer's fences WITHOUT locks, then takes the VM and
+#     object locks and unmaps it from ctx->vm. A submit from another context (it locks the objects, pins, attaches
+#     its fence and queues the job in one locked section) that runs in between leaves a GPU job reading a buffer
+#     that close then unmaps: harmless on physical addresses, a translation fault with the SMMU on. Skipping the
+#     teardown is not possible (the VMA's drm_gpuvm_bo holds a GEM reference: the buffer would never be freed).
+#     Fix: on the physical VM, check again under the locks; if a fence is still pending, drop the locks, wait and
+#     retry, so the buffer is unmapped only when idle under the lock (a later submit maps it again). msm
+#     parameter lumia_close_rewait counts the races caught.
+LUMIA_CLOSE_REWAIT = r'''/* Lumia patch #48: on the physical VM (one VM for every context, #31) close must not unmap a buffer that a
+ * submit from another context pinned after close's unlocked wait; lumia_close_rewait counts those races */
+static atomic_t lumia_close_rewait;
+static int lumia_close_rewait_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", atomic_read(&lumia_close_rewait));
+}
+static const struct kernel_param_ops lumia_close_rewait_ops = { .get = lumia_close_rewait_get };
+module_param_cb(lumia_close_rewait, &lumia_close_rewait_ops, NULL, 0444);
+
+'''
+edit('msm_gem.c',
+     'static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)\n{\n',
+     LUMIA_CLOSE_REWAIT +
+     'static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)\n{\n')
+edit('msm_gem.c',
+     '\tdma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_BOOKKEEP, false,\n'
+     '\t\t\t      MAX_SCHEDULE_TIMEOUT);\n'
+     '\n'
+     '\tmsm_gem_lock_vm_and_obj(&exec, obj, ctx->vm);\n'
+     '\tput_iova_spaces(obj, ctx->vm, true, "close");\n',
+     '\tfor (;;) {\t/* Lumia #48 */\n'
+     '\t\tdma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_BOOKKEEP, false,\n'
+     '\t\t\t\t      MAX_SCHEDULE_TIMEOUT);\n'
+     '\n'
+     '\t\tmsm_gem_lock_vm_and_obj(&exec, obj, ctx->vm);\n'
+     '\t\tif (ctx->vm != lumia_gpu_phys_vm ||\n'
+     '\t\t    dma_resv_test_signaled(obj->resv, DMA_RESV_USAGE_BOOKKEEP))\n'
+     '\t\t\tbreak;\n'
+     '\t\t/* a submit from another context got in after the wait: wait for its job too */\n'
+     '\t\tdrm_exec_fini(&exec);\n'
+     '\t\tatomic_inc(&lumia_close_rewait);\n'
+     '\t}\n'
+     '\tput_iova_spaces(obj, ctx->vm, true, "close");\n')
+
+# 49. Clean-up (2026-12-19): the "[dpu error]invalid vbif" lines at DPU start and at every modeset. #5 leaves
+#     hw_vbif NULL on the 8992 on purpose (the VBIF is not CPU-accessible: reading it hung the SoC), and
+#     dpu_vbif_set_qos_remap logs an error for that before it returns. On the 8992 it now returns quietly;
+#     nothing else changes (the QoS remap stays as the bootloader set it, as before).
+edit('disp/dpu1/dpu_vbif.c',
+     '\tvbif = dpu_kms->hw_vbif;\n\n\tif (!vbif || !vbif->cap) {\n\t\tDPU_ERROR("invalid vbif\\n");\n\t\treturn;\n\t}\n',
+     '\tvbif = dpu_kms->hw_vbif;\n\n'
+     '\tif (!vbif && dpu_kms->catalog == &dpu_msm8992_cfg)\t/* Lumia #49: no VBIF on purpose (#5) */\n'
+     '\t\treturn;\n'
+     '\tif (!vbif || !vbif->cap) {\n\t\tDPU_ERROR("invalid vbif\\n");\n\t\treturn;\n\t}\n')
+
+# 50. GPU IOMMU step 2 (2026-12-19; design in HANDOFF, GPU item 5; user: "Yes, build it"). With msm parameter
+#     lumia_gpu_smmu=2, GPU buffers come from ordinary (shmem) pages and get their GPU address from the VM's allocator
+#     instead of their physical address; only scanout buffers stay one contiguous CMA block (#24: the MDP fetches
+#     physically). That lets cma= shrink later. There is no physical fallback in this mode: a buffer in scattered pages
+#     cannot be reached physically, and an untranslated GPU address would reach whatever physical memory has that
+#     number. So in step 2:
+#     - the CP starts only after lumia_smmu_power_up has both banks translating and checked (address translations of
+#       the ring and memptrs through both banks against the page tables); otherwise hw_init fails, the GPU stays off;
+#     - lumia_smmu_give_up leaves the banks translating while the GPU is powered (SCTLR 0 would send GPU addresses to
+#       physical memory); the next power-up then refuses to start the CP;
+#     - a CP failure while translating (ME_INIT, self-tests 1-4) halts the ME and resets the GPU core, and the GPU
+#       stays off for the boot (instead of #43's one retry on physical addresses);
+#     - lumia_gpu_smmu_off is ignored, and buffer maps and unmaps keep both page tables right whatever the state.
+#     Self-test 3 still writes to GPU address phys(Q) mapped to P (a stream that bypassed the banks would write into Q,
+#     a page msm owns) and self-test 4 to the unmapped phys(R): the three pages are allocated when the VM is made and
+#     the VM's address range is put beside them (the larger of [1 MiB, P) and [after R, 0xfe000000)), so no buffer
+#     ever gets those GPU addresses. Big buffers are mostly mapped in 4 KiB pages now (scattered pages), which the
+#     test boot measures against test 17.
+LUMIA_SMMU2 = r'''/* Lumia patch #50: GPU IOMMU step 2 (lumia_gpu_smmu=2), see patch-msm.py #50 */
+u32 *lumia_st3_ptr;		/* self-test 3/4 pages P, Q, R, kept for the boot */
+dma_addr_t lumia_st3_pa;
+
+/* Map len bytes of sgt, from byte off, at iova in both page tables, piece by piece as the pages come */
+static int lumia_smmu2_map(u64 iova, struct sg_table *sgt, size_t off, size_t len, int prot)
+{
+	const u64 start = iova;
+	struct scatterlist *sg;
+	size_t left = len;
+	unsigned int i;
+	int ret = 0;
+
+	if (!lumia_smmu.ops || !lumia_smmu.ops_priv)
+		return -ENODEV;
+	for_each_sgtable_sg(sgt, sg, i) {
+		phys_addr_t phys = sg_phys(sg);
+		size_t n = sg->length;
+
+		if (!left)
+			break;
+		if (off >= n) {
+			off -= n;
+			continue;
+		}
+		phys += off;
+		n = min_t(size_t, n - off, left);
+		off = 0;
+		ret = lumia_smmu_map(iova, phys, n, prot);
+		if (ret)
+			break;
+		iova += n;
+		left -= n;
+	}
+	if (!ret && left)
+		ret = -EINVAL;
+	if (ret) {
+		if (iova > start)
+			lumia_smmu_test_unmap_range(start, iova - start);
+		pr_err_ratelimited("msm8992 GPU SMMU (#50): a %zu KiB buffer could not be mapped at GPU address 0x%llx (%d)\n",
+				   len >> 10, start, ret);
+	}
+	return ret;
+}
+
+/* The step-2 GPU VM: the self-test pages first, then an address range that leaves their addresses out */
+static struct drm_gpuvm *lumia_smmu2_create_vm(struct msm_gpu *gpu, struct platform_device *pdev, struct msm_mmu *mmu)
+{
+	u64 lo = SZ_1M, hi = LUMIA_SMMU_SCRATCH;	/* 0xfe000000 and up stay out (probe scratch, never-mapped NOVA) */
+
+	if (!lumia_st3_ptr)
+		lumia_st3_ptr = dma_alloc_coherent(&pdev->dev, 3 * SZ_4K, &lumia_st3_pa, GFP_KERNEL);
+	if (lumia_st3_ptr) {
+		u64 below = round_down((u64)lumia_st3_pa, SZ_1M);
+		u64 above = round_up((u64)lumia_st3_pa + 3 * SZ_4K, SZ_1M);
+		u64 sz_lo = below > lo ? below - lo : 0, sz_hi = above < hi ? hi - above : 0;
+
+		if (!sz_lo && !sz_hi) {
+			dma_free_coherent(&pdev->dev, 3 * SZ_4K, lumia_st3_ptr, lumia_st3_pa);
+			lumia_st3_ptr = NULL;	/* self-tests 3/4 cannot run: the GPU will stay off */
+		} else if (sz_lo >= sz_hi) {
+			hi = below;
+		} else {
+			lo = above;
+		}
+	}
+	DRM_DEV_INFO(&pdev->dev, "msm8992 GPU (#50, IOMMU step 2): GPU buffers from ordinary memory at GPU addresses "
+		     "0x%llx-0x%llx, only scanout buffers contiguous; self-test pages %s0x%llx\n", lo, hi - 1,
+		     lumia_st3_ptr ? "at " : "missing, ", lumia_st3_ptr ? (u64)lumia_st3_pa : 0ULL);
+	return msm_gem_vm_create(gpu->dev, mmu, "gpu", lo, hi - lo, true);
+}
+
+static int lumia_phys_map(struct msm_mmu *mmu, uint64_t iova, struct sg_table *sgt,
+'''
+edit('adreno/adreno_gpu.c',
+     'static int lumia_phys_map(struct msm_mmu *mmu, uint64_t iova, struct sg_table *sgt,\n',
+     LUMIA_SMMU2)
+edit('adreno/adreno_gpu.c',
+     '\tphys_addr_t next = 0;\n\tunsigned int i;\n\n\tfor_each_sgtable_sg(sgt, sg, i) {\n',
+     '\tphys_addr_t next = 0;\n\tunsigned int i;\n\n'
+     '\tif (lumia_smmu_on == 2) {\t/* Lumia #50: ordinary pages at an allocated GPU address */\n'
+     '\t\tint ret = lumia_smmu2_map(iova, sgt, off, len, prot & ~IOMMU_PRIV);\n'
+     '\n'
+     '\t\tif (!ret)\n'
+     '\t\t\tlumia_smmu_account(iova, len, 1);\t/* Lumia #47 */\n'
+     '\t\treturn ret;\n'
+     '\t}\n'
+     '\tfor_each_sgtable_sg(sgt, sg, i) {\n')
+edit('adreno/adreno_gpu.c',
+     '\tif (lumia_smmu.ops && lumia_smmu_state >= 0) {\t/* Lumia #43 */\n\t\tlumia_smmu_test_unmap_range(iova, len);\n',
+     '\tif (lumia_smmu.ops && (lumia_smmu_state >= 0 || lumia_smmu_on == 2)) {\t/* Lumia #43; #50: always in step 2 */\n'
+     '\t\tlumia_smmu_test_unmap_range(iova, len);\n')
+edit('adreno/adreno_gpu.c',
+     '\tvm = msm_gem_vm_create(gpu->dev, mmu, "gpu", SZ_1M, 0x100000000ULL - SZ_1M, true);\n',
+     '\tif (lumia_smmu_on == 2)\t/* Lumia #50 */\n'
+     '\t\tvm = lumia_smmu2_create_vm(gpu, pdev, mmu);\n'
+     '\telse\n'
+     '\t\tvm = msm_gem_vm_create(gpu->dev, mmu, "gpu", SZ_1M, 0x100000000ULL - SZ_1M, true);\n')
+edit('adreno/adreno_gpu.c',
+     '\tDRM_DEV_INFO(&pdev->dev, "msm8992 GPU: no IOMMU, GPU buffers are contiguous and addressed physically\\n");\n',
+     '\tif (lumia_smmu_on != 2)\t/* Lumia #50: step 2 logs its own line */\n'
+     '\t\tDRM_DEV_INFO(&pdev->dev, "msm8992 GPU: no IOMMU, GPU buffers are contiguous and addressed physically\\n");\n')
+edit('adreno/adreno_gpu.c',
+     '\tif (lumia_smmu.live) {\n\t\tfor (cb = 0; cb < 2; cb++)\n\t\t\tlumia_cb_wr(cb, LUMIA_CB_SCTLR, 0);\n'
+     '\t\tlumia_smmu_tlbi_locked();\n\t}\n\tif (lumia_smmu_state >= 0)\n\t\tlumia_smmu_state = why < 0 ? why : -EIO;\n'
+     '\tspin_unlock_irqrestore(&lumia_smmu.lock, flags);\n'
+     '\tpr_err("msm8992 GPU SMMU: %s; translation off for this boot, GPU addresses are physical again\\n", what);\n',
+     '\tif (lumia_smmu.live && lumia_smmu_on != 2) {\t/* Lumia #50: step 2 keeps translating while powered */\n'
+     '\t\tfor (cb = 0; cb < 2; cb++)\n\t\t\tlumia_cb_wr(cb, LUMIA_CB_SCTLR, 0);\n'
+     '\t\tlumia_smmu_tlbi_locked();\n\t}\n\tif (lumia_smmu_state >= 0)\n\t\tlumia_smmu_state = why < 0 ? why : -EIO;\n'
+     '\tspin_unlock_irqrestore(&lumia_smmu.lock, flags);\n'
+     '\tif (lumia_smmu_on == 2)\n'
+     '\t\tpr_err("msm8992 GPU SMMU (#50): %s; the CP is not started again this boot (step 2 has no physical fallback)\\n",\n'
+     '\t\t       what);\n'
+     '\telse\n'
+     '\t\tpr_err("msm8992 GPU SMMU: %s; translation off for this boot, GPU addresses are physical again\\n", what);\n')
+edit('adreno/adreno_gpu.c',
+     '\tif (READ_ONCE(lumia_smmu_off_req)) {\t/* test 7: the banks were stopped at power-down, nothing is live */\n',
+     '\tif (READ_ONCE(lumia_smmu_off_req) && lumia_smmu_on != 2) {\t/* test 7 (#50: ignored in step 2): banks stopped at power-down */\n')
+edit('adreno/adreno_gpu.c',
+     '"privileged leaves) (TTBCR 0x%08x, MAIR 0x%016llx); buffers keep their physical addresses\\n",\n'
+     '\t\t     lumia_smmu.cfg.arm_lpae_s1_cfg.ttbr, lumia_smmu.cfg_priv.arm_lpae_s1_cfg.ttbr, lumia_smmu.ttbcr,\n'
+     '\t\t     lumia_smmu.cfg.arm_lpae_s1_cfg.mair);\n',
+     '"privileged leaves) (TTBCR 0x%08x, MAIR 0x%016llx); %s\\n",\n'
+     '\t\t     lumia_smmu.cfg.arm_lpae_s1_cfg.ttbr, lumia_smmu.cfg_priv.arm_lpae_s1_cfg.ttbr, lumia_smmu.ttbcr,\n'
+     '\t\t     lumia_smmu.cfg.arm_lpae_s1_cfg.mair, lumia_smmu_on == 2 ?\n'
+     '\t\t     "step 2 (#50): buffers at allocated GPU addresses" : "buffers keep their physical addresses");\n')
+edit('adreno/adreno_gpu.c',
+     '"Lumia: translate GPU addresses in the GPU SMMU (1 = tests 1-2: each buffer at its physical address)");',
+     '"Lumia: translate GPU addresses in the GPU SMMU (1 = each buffer at its physical address; '
+     '2 = step 2, #50: ordinary pages at allocated GPU addresses, no physical fallback)");')
+edit('msm_gem.c',
+     '\t\tif (lumia_phys_dev && (lumia_gpu_phys_vm || (msm_obj->flags & MSM_BO_SCANOUT)))\t/* Lumia #24, #31 */\n',
+     '\t\tif (lumia_phys_dev && ((lumia_gpu_phys_vm && lumia_smmu_on != 2) ||\t/* Lumia #24, #31, #50 */\n'
+     '\t\t\t\t       (msm_obj->flags & MSM_BO_SCANOUT)))\n')
+edit('msm_gem.c',
+     '\t\tif (vm && vm == lumia_gpu_phys_vm) {\t/* Lumia #31: GPU address = physical address */\n',
+     '\t\tif (vm && vm == lumia_gpu_phys_vm && lumia_smmu_on != 2) {\t/* Lumia #31 (#50: not in step 2) */\n')
+edit('msm_gem.h',
+     'void lumia_smmu_test_unmap_range(u64 iova, size_t len);\n',
+     'void lumia_smmu_test_unmap_range(u64 iova, size_t len);\n'
+     'extern u32 *lumia_st3_ptr;\t/* Lumia #50: self-test 3/4 pages in step 2 */\n'
+     'extern dma_addr_t lumia_st3_pa;\n')
+edit('adreno/a4xx_gpu.c',
+     '\t\tif (lumia_smmu_on)\t/* Lumia #43: translation on before the CP starts */\n'
+     '\t\t\tlumia_smmu_power_up(gpu, gpu->rb[0]->iova, gpu->rb[0]->memptrs_iova);\n',
+     '\t\tif (lumia_smmu_on && !lumia_smmu_power_up(gpu, gpu->rb[0]->iova, gpu->rb[0]->memptrs_iova) &&\n'
+     '\t\t    lumia_smmu_on == 2) {\t/* Lumia #43 (translation on before the CP starts); #50: no CP without it */\n'
+     '\t\t\tlumia_st_result = -EIO;\n'
+     '\t\t\tDRM_DEV_ERROR(&gpu->pdev->dev, "Lumia GPU SMMU (#50): not translating at this power-up; step 2 GPU "\n'
+     '\t\t\t\t      "buffers are not reachable physically, so the CP is not started, the GPU stays off\\n");\n'
+     '\t\t\treturn -EIO;\n'
+     '\t\t}\n')
+edit('adreno/a4xx_gpu.c',
+     '\tstatic bool done;\n\tu64 far;\n\n\tif (done)\n\t\treturn false;\n',
+     '\tstatic bool done;\n\tu64 far;\n\n'
+     '\tif (lumia_smmu_on == 2) {\t/* Lumia #50: no physical fallback in step 2: halt the CP, the GPU stays off */\n'
+     '\t\tdev_err(&gpu->pdev->dev, "Lumia GPU SMMU (#50): %s did not finish while translating (CP_RB_RPTR 0x%x, "\n'
+     '\t\t\t"RBBM_STATUS 0x%08x); faults below; no physical fallback in step 2: CP halted, GPU core reset, "\n'
+     '\t\t\t"the GPU stays off\\n", what, gpu_read(gpu, REG_A4XX_CP_RB_RPTR), gpu_read(gpu, REG_A4XX_RBBM_STATUS));\n'
+     '\t\tlumia_smmu_take_fault(&far);\n'
+     '\t\tlumia_smmu_give_up(-EIO, "the CP did not finish while translating");\n'
+     '\t\tgpu_write(gpu, REG_A4XX_CP_ME_CNTL, AXXX_CP_ME_CNTL_HALT);\n'
+     '\t\tgpu_write(gpu, REG_A4XX_RBBM_SW_RESET_CMD, 1);\n'
+     '\t\tgpu_read(gpu, REG_A4XX_RBBM_SW_RESET_CMD);\n'
+     '\t\tgpu_write(gpu, REG_A4XX_RBBM_SW_RESET_CMD, 0);\n'
+     '\t\tgpu_write(gpu, REG_A4XX_CP_ME_CNTL, AXXX_CP_ME_CNTL_HALT);\n'
+     '\t\tlumia_st_result = -EIO;\n'
+     '\t\treturn false;\n'
+     '\t}\n'
+     '\tif (done)\n\t\treturn false;\n')
+edit('adreno/a4xx_gpu.c',
+     '\tp = dma_alloc_coherent(dev, 3 * SZ_4K, &pa, GFP_KERNEL);\n\tif (!p) {\n'
+     '\t\tdev_err(dev, "Lumia GPU SMMU self-tests 3/4: no memory, not run\\n");\n\t\treturn 0;\n\t}\n',
+     '\tif (lumia_smmu_on == 2) {\t/* Lumia #50: the pages made with the VM (their GPU addresses are outside its range) */\n'
+     '\t\tp = lumia_st3_ptr;\n'
+     '\t\tpa = lumia_st3_pa;\n'
+     '\t} else {\n'
+     '\t\tp = dma_alloc_coherent(dev, 3 * SZ_4K, &pa, GFP_KERNEL);\n'
+     '\t}\n'
+     '\tif (!p) {\n'
+     '\t\tdev_err(dev, "Lumia GPU SMMU self-tests 3/4: no memory, not run\\n");\n'
+     '\t\tif (lumia_smmu_on == 2) {\t/* Lumia #50: translation unproven: the GPU stays off */\n'
+     '\t\t\tlumia_smmu_give_up(-ENOMEM, "self-tests 3/4 have no pages, translation is unproven");\n'
+     '\t\t\treturn -EIO;\n'
+     '\t\t}\n'
+     '\t\treturn 0;\n'
+     '\t}\n')
+edit('adreno/a4xx_gpu.c',
+     'out:\n\tdma_free_coherent(dev, 3 * SZ_4K, p, pa);\n\treturn 0;\n}\n',
+     'out:\n'
+     '\tif (lumia_smmu_on == 2)\t/* Lumia #50: pages kept for the boot; a failed check keeps the GPU off */\n'
+     '\t\treturn lumia_smmu_translating() ? 0 : -EIO;\n'
+     '\tdma_free_coherent(dev, 3 * SZ_4K, p, pa);\n'
+     '\treturn 0;\n}\n')
+# 50, continued: in step 2 both page tables use 4 KiB pages only. Scattered pages rarely allow a 2 MiB block anyway,
+#     and the unmap side cannot see how a range was mapped: a 2 MiB unmap over 4 KiB pages frees the whole level-3
+#     table (correct, the range is the buffer's) but would book it as 2 MiB blocks in #47's counters.
+edit('adreno/adreno_gpu.c',
+     '\t\tsize_t pgsize = (!(iova & (SZ_2M - 1)) && len >= SZ_2M) ? SZ_2M : SZ_4K;\n',
+     '\t\tsize_t pgsize = (lumia_smmu_on != 2 &&\t/* Lumia #50: 4 KiB only in step 2 */\n'
+     '\t\t\t\t  !(iova & (SZ_2M - 1)) && len >= SZ_2M) ? SZ_2M : SZ_4K;\n')
+edit('adreno/adreno_gpu.c',
+     '\t\tif (!((iova | phys) & (SZ_2M - 1)) && len >= SZ_2M) {\n',
+     '\t\tif (lumia_smmu_on != 2 && !((iova | phys) & (SZ_2M - 1)) && len >= SZ_2M) {\t/* Lumia #50 */\n')
+
+# 51: the scanout safety net (user 2026-12-19 "Build the safety net"). The MDP fetches physically (#24), so only a
+#     buffer whose pages are one physical block may reach the pipes. (1) Step 2: a scanout buffer that finds no
+#     contiguous block (CMA full, or the test limit) gets ordinary pages instead of failing: the GPU can use it
+#     through the translator, it just cannot be scanned out. (2) Every mode: a framebuffer is accepted (AddFB) and
+#     pinned for scanout (prepare_fb) only if each plane's pages are one physical block (msm's CMA block, or an
+#     imported buffer that is one); otherwise -EINVAL, counted (lumia_fb_refused). Before this, a non-contiguous
+#     buffer made into a framebuffer would have given the pipes an IOMMU address they read as physical. (3) Test:
+#     lumia_scanout_limit_kib (step 2 only) makes "no block" happen once that many KiB of contiguous scanout buffers
+#     are in use; lumia_scanout_live_kib and lumia_scanout_fallbacks count.
+edit('msm_gem.c',
+     'module_param_cb(lumia_contig_big_2m, &lumia_contig_ops, &lumia_contig_big_2m, 0444);\n',
+     'module_param_cb(lumia_contig_big_2m, &lumia_contig_ops, &lumia_contig_big_2m, 0444);\n'
+     '\n'
+     '/* Lumia patch #51: the scanout safety net (step 2). Contiguous scanout buffers in use (bytes), scanout buffers that\n'
+     ' * got ordinary pages because no contiguous block was left, and a test limit that makes "no block" happen on purpose. */\n'
+     'static atomic64_t lumia_scanout_live;\n'
+     'static atomic_t lumia_scanout_fallbacks;\n'
+     'static int lumia_scanout_limit_kib;\n'
+     'module_param_named(lumia_scanout_limit_kib, lumia_scanout_limit_kib, int, 0644);\n'
+     'MODULE_PARM_DESC(lumia_scanout_limit_kib, "Lumia #51 test (step 2 only): a scanout buffer gets no contiguous block "\n'
+     '\t\t "once this many KiB of contiguous scanout buffers are in use (0 = off)");\n'
+     'static int lumia_scanout_live_get(char *buf, const struct kernel_param *kp)\n'
+     '{\n'
+     '\treturn scnprintf(buf, PAGE_SIZE, "%lld\\n", (long long)(atomic64_read(&lumia_scanout_live) >> 10));\n'
+     '}\n'
+     'static const struct kernel_param_ops lumia_scanout_live_ops = { .get = lumia_scanout_live_get };\n'
+     'module_param_cb(lumia_scanout_live_kib, &lumia_scanout_live_ops, NULL, 0444);\n'
+     'module_param_cb(lumia_scanout_fallbacks, &lumia_contig_ops, &lumia_scanout_fallbacks, 0444);\n')
+edit('msm_gem.c',
+     '\tfirst = dma_alloc_pages(lumia_phys_dev, obj->size, &dma, DMA_BIDIRECTIONAL, GFP_KERNEL);\n'
+     '\tif (!first) {\n'
+     '\t\tkvfree(p);\n'
+     '\t\tDRM_DEV_ERROR(obj->dev->dev, "msm8992: no contiguous %zu KiB for a scanout buffer\\n",\n'
+     '\t\t\t      obj->size >> 10);\n'
+     '\t\treturn ERR_PTR(-ENOMEM);\n'
+     '\t}\n',
+     '\tif (lumia_smmu_on == 2 && (msm_obj->flags & MSM_BO_SCANOUT) && lumia_scanout_limit_kib > 0 &&\n'
+     '\t    (atomic64_read(&lumia_scanout_live) + obj->size) >> 10 > lumia_scanout_limit_kib) {\t/* Lumia #51 test */\n'
+     '\t\tkvfree(p);\n'
+     '\t\tpr_info_ratelimited("msm8992 (#51 test): scanout limit %d KiB reached (%lld KiB in use): no contiguous block "\n'
+     '\t\t\t\t    "for %zu KiB\\n", lumia_scanout_limit_kib,\n'
+     '\t\t\t\t    (long long)(atomic64_read(&lumia_scanout_live) >> 10), obj->size >> 10);\n'
+     '\t\treturn ERR_PTR(-ENOMEM);\n'
+     '\t}\n'
+     '\tfirst = dma_alloc_pages(lumia_phys_dev, obj->size, &dma, DMA_BIDIRECTIONAL, GFP_KERNEL);\n'
+     '\tif (!first) {\n'
+     '\t\tkvfree(p);\n'
+     '\t\tif (lumia_smmu_on == 2 && (msm_obj->flags & MSM_BO_SCANOUT))\t/* Lumia #51: get_pages falls back */\n'
+     '\t\t\tpr_info_ratelimited("msm8992 (#51): no contiguous %zu KiB for a scanout buffer\\n", obj->size >> 10);\n'
+     '\t\telse\n'
+     '\t\t\tDRM_DEV_ERROR(obj->dev->dev, "msm8992: no contiguous %zu KiB for a scanout buffer\\n",\n'
+     '\t\t\t\t      obj->size >> 10);\n'
+     '\t\treturn ERR_PTR(-ENOMEM);\n'
+     '\t}\n')
+edit('msm_gem.c',
+     '\tmsm_obj->lumia_contig = true;\n',
+     '\tmsm_obj->lumia_contig = true;\n'
+     '\tif (msm_obj->flags & MSM_BO_SCANOUT)\t/* Lumia #51 */\n'
+     '\t\tatomic64_add(obj->size, &lumia_scanout_live);\n')
+edit('msm_gem.c',
+     '\t\tif (msm_obj->lumia_contig) {\t/* Lumia #24 */\n'
+     '\t\t\tdma_free_pages(lumia_phys_dev, obj->size, msm_obj->pages[0],\n',
+     '\t\tif (msm_obj->lumia_contig) {\t/* Lumia #24 */\n'
+     '\t\t\tif (msm_obj->flags & MSM_BO_SCANOUT)\t/* Lumia #51 */\n'
+     '\t\t\t\tatomic64_sub(obj->size, &lumia_scanout_live);\n'
+     '\t\t\tdma_free_pages(lumia_phys_dev, obj->size, msm_obj->pages[0],\n')
+edit('msm_gem.c',
+     '\t\t\tp = lumia_get_contig_pages(obj);\n'
+     '\t\telse\n'
+     '\t\t\tp = drm_gem_get_pages(obj);\n',
+     '\t\t\tp = lumia_get_contig_pages(obj);\n'
+     '\t\telse\n'
+     '\t\t\tp = drm_gem_get_pages(obj);\n'
+     '\t\tif (IS_ERR(p) && PTR_ERR(p) == -ENOMEM && lumia_smmu_on == 2 && lumia_phys_dev &&\n'
+     '\t\t    (msm_obj->flags & MSM_BO_SCANOUT)) {\t/* Lumia #51: ordinary pages; refused as a framebuffer */\n'
+     '\t\t\tp = drm_gem_get_pages(obj);\n'
+     '\t\t\tif (!IS_ERR(p)) {\n'
+     '\t\t\t\tatomic_inc(&lumia_scanout_fallbacks);\n'
+     '\t\t\t\tpr_info_ratelimited("msm8992 (#51): a %zu KiB scanout buffer gets ordinary pages: the GPU can use "\n'
+     '\t\t\t\t\t\t    "it, the display cannot show it directly\\n", obj->size >> 10);\n'
+     '\t\t\t}\n'
+     '\t\t}\n')
+edit('msm_gem.c',
+     '\t\tupdate_lru(obj);\n\t}\n\n\treturn msm_obj->pages;\n}\n',
+     '\t\tupdate_lru(obj);\n\t}\n\n\treturn msm_obj->pages;\n}\n'
+     '\n'
+     '/* Lumia patch #51: the MSM8992 MDP fetches physically (#24), so a buffer can be scanned out only if its pages are\n'
+     ' * one physical block: msm\'s CMA block, or an imported buffer that happens to be one. Gets the pages if there are\n'
+     ' * none yet (a scanout buffer gets its CMA block then, or ordinary pages in step 2 when none is left). Returns 0 and\n'
+     ' * the block\'s physical address; otherwise counts, logs (rate-limited) and returns -EINVAL. */\n'
+     'static atomic_t lumia_fb_refused_cnt;\n'
+     'module_param_cb(lumia_fb_refused, &lumia_contig_ops, &lumia_fb_refused_cnt, 0444);\n'
+     'int lumia_fb_check(struct drm_gem_object *obj, phys_addr_t *phys, const char *where)\n'
+     '{\n'
+     '\tstruct msm_gem_object *msm_obj = to_msm_bo(obj);\n'
+     '\tsize_t i, npages = obj->size >> PAGE_SHIFT;\n'
+     '\tstruct page **p;\n'
+     '\tint ret = 0;\n'
+     '\n'
+     '\tmsm_gem_lock(obj);\n'
+     '\tif (msm_obj->madv != MSM_MADV_WILLNEED) {\n'
+     '\t\tret = -EBUSY;\n'
+     '\t\tgoto out;\n'
+     '\t}\n'
+     '\tp = get_pages(obj);\n'
+     '\tif (IS_ERR(p)) {\n'
+     '\t\tret = PTR_ERR(p);\n'
+     '\t\tgoto out;\n'
+     '\t}\n'
+     '\tif (!msm_obj->lumia_contig)\n'
+     '\t\tfor (i = 1; i < npages; i++)\n'
+     '\t\t\tif (page_to_pfn(p[i]) != page_to_pfn(p[0]) + i) {\n'
+     '\t\t\t\tret = -EINVAL;\n'
+     '\t\t\t\tbreak;\n'
+     '\t\t\t}\n'
+     '\tif (!ret && phys)\n'
+     '\t\t*phys = page_to_phys(p[0]);\n'
+     'out:\n'
+     '\tmsm_gem_unlock(obj);\n'
+     '\tif (ret) {\n'
+     '\t\tatomic_inc(&lumia_fb_refused_cnt);\n'
+     '\t\tpr_info_ratelimited("msm8992 (#51): %s refused: a %zu KiB buffer that is not one physical block (%d); the "\n'
+     '\t\t\t\t    "display reads physical addresses\\n", where, obj->size >> 10, ret);\n'
+     '\t\tret = -EINVAL;\n'
+     '\t}\n'
+     '\treturn ret;\n'
+     '}\n')
+edit('msm_gem.h',
+     'void lumia_phys_nospc_seen(u64 start, u64 end, size_t size);\n',
+     'void lumia_phys_nospc_seen(u64 start, u64 end, size_t size);\n'
+     'int lumia_fb_check(struct drm_gem_object *obj, phys_addr_t *phys, const char *where);\t/* Lumia #51 */\n')
+edit('msm_fb.c',
+     '\tint ret, i, n = fb->format->num_planes;\n\n\tif (needs_dirtyfb)\n\t\trefcount_inc(&msm_fb->dirtyfb);\n',
+     '\tint ret, i, n = fb->format->num_planes;\n'
+     '\tphys_addr_t lumia_phys[4] = {};\t/* Lumia #51 */\n'
+     '\n'
+     '\tif (lumia_phys_dev)\t/* Lumia #51: never give the pipes a buffer that is not one physical block */\n'
+     '\t\tfor (i = 0; i < n; i++) {\n'
+     '\t\t\tret = lumia_fb_check(fb->obj[i], &lumia_phys[i], "scanout");\n'
+     '\t\t\tif (ret)\n'
+     '\t\t\t\treturn ret;\n'
+     '\t\t}\n'
+     '\tif (needs_dirtyfb)\n\t\trefcount_inc(&msm_fb->dirtyfb);\n')
+edit('msm_fb.c',
+     '\t\tif (!ret && to_msm_bo(fb->obj[i])->lumia_contig)\t/* Lumia #24: the pipes fetch physically */\n'
+     '\t\t\tmsm_fb->iova[i] = page_to_phys(to_msm_bo(fb->obj[i])->pages[0]);\n',
+     '\t\tif (!ret && lumia_phys_dev)\t/* Lumia #24: the pipes fetch physically; #51: one block, checked above */\n'
+     '\t\t\tmsm_fb->iova[i] = lumia_phys[i];\n')
+edit('msm_fb.c',
+     '\t\tif (to_msm_bo(bos[i])->flags & MSM_BO_NO_SHARE) {\n'
+     '\t\t\tret = UERR(EINVAL, dev, "Cannot map _NO_SHARE to kms vm");\n'
+     '\t\t\tgoto fail;\n'
+     '\t\t}\n',
+     '\t\tif (to_msm_bo(bos[i])->flags & MSM_BO_NO_SHARE) {\n'
+     '\t\t\tret = UERR(EINVAL, dev, "Cannot map _NO_SHARE to kms vm");\n'
+     '\t\t\tgoto fail;\n'
+     '\t\t}\n'
+     '\n'
+     '\t\tif (lumia_phys_dev && lumia_fb_check(bos[i], NULL, "framebuffer")) {\t/* Lumia #51 */\n'
+     '\t\t\tret = -EINVAL;\n'
+     '\t\t\tgoto fail;\n'
+     '\t\t}\n')

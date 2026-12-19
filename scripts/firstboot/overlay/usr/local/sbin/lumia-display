@@ -44,7 +44,19 @@ use_gpu_desktop() {
     # Programs that use a depth buffer themselves still draw wrongly in system memory.
     # GMEM desktop (the default) with every GMEM check passed: none of that. Mesa picks GMEM or direct rendering
     # per batch, and depth works. /run/lumia-gmem-desktop tells lumia-xorg-gpu and lumia-panel-test.
-    if [ $GMEMDESK = 1 ] && [ -e /run/lumia-gmem-ok ]; then
+    # Forced GMEM (the default with the GPU IOMMU since 2026-12-19, test 17; not with gpuphys.flag): FD_MESA_DEBUG=gmem
+    # for SDDM, X and the session, so Mesa renders in GMEM tiles wherever it may instead of straight to memory (its
+    # choice for a batch with no clear and at most 5 draws, which test 16 found costly when translated).
+    # /run/lumia-gmem-forced tells lumia-xorg-gpu and lumia-gpusmmu-test.
+    if [ $GMEMDESK = 1 ] && [ -e /run/lumia-gmem-ok ] && [ $FORCEGMEM = 1 ]; then
+        echo ok > /run/lumia-gmem-desktop
+        echo ok > /run/lumia-gmem-forced
+        printf '# Written by lumia-display for this forced-GMEM desktop boot; removed at the next boot.\nexport FD_MESA_DEBUG=gmem\nunset QSG_NO_DEPTH_BUFFER\n' \
+            > /etc/profile.d/lumia-gpu.sh
+        systemctl unset-environment QSG_NO_DEPTH_BUFFER
+        systemctl set-environment FD_MESA_DEBUG=gmem
+        echo "X: modesetting with glamor on $k (GPU desktop, GMEM forced: FD_MESA_DEBUG=gmem for SDDM, X and the session)"
+    elif [ $GMEMDESK = 1 ] && [ -e /run/lumia-gmem-ok ]; then
         echo ok > /run/lumia-gmem-desktop
         printf '# Written by lumia-display for this GMEM desktop boot; removed at the next boot.\nunset FD_MESA_DEBUG QSG_NO_DEPTH_BUFFER\n' \
             > /etc/profile.d/lumia-gpu.sh
@@ -52,6 +64,14 @@ use_gpu_desktop() {
         echo "X: modesetting with glamor on $k (GPU desktop, GMEM): no FD_MESA_DEBUG, no QSG_NO_DEPTH_BUFFER for SDDM, X and the session"
     else
         [ $GMEMDESK = 1 ] && echo "GMEM desktop: not every GMEM check passed (no /run/lumia-gmem-ok): system-memory rendering"
+        # translation costs system-memory rendering most (tests 9-15: 60-65 %): off at the GPU's next power-up,
+        # except on the GPU IOMMU test boot
+        if [ $SMMUON = 1 ] && [ $GPUSMMU = 0 ] && [ $SMMUMODE = 1 ]; then	# step 2 (#50) cannot switch off
+            echo 1 > /sys/module/msm/parameters/lumia_gpu_smmu_off
+            echo "GPU IOMMU: turned off for this boot (system-memory desktop; rc=$?)"
+        elif [ $SMMUON = 1 ] && [ $SMMUMODE = 2 ]; then
+            echo "GPU IOMMU step 2 stays on (it cannot switch off): system-memory rendering, translated"
+        fi
         printf '# Written by lumia-display for one GPU desktop boot; removed at the next boot.\nexport FD_MESA_DEBUG=sysmem\nexport QSG_NO_DEPTH_BUFFER=1\n' \
             > /etc/profile.d/lumia-gpu.sh
         systemctl set-environment FD_MESA_DEBUG=sysmem QSG_NO_DEPTH_BUFFER=1
@@ -125,6 +145,10 @@ if ! grep -qE '(^| )lumia\.msm( |$)' /proc/cmdline; then
 fi
 
 B=/mnt/lumiaboot/linux
+# Clean-up 2026-12-19: the display bring-up bisect tools left the overlay (nothing ran them any more); remove the
+# copies earlier overlays left on the root file system.
+rm -f /usr/local/sbin/lumia-black-bisect /usr/local/sbin/lumia-onset-bisect /usr/local/sbin/lumia-fetch-bisect \
+      /usr/local/sbin/lumia-mdp-bisect
 GPUTEST=0
 GPUDESK=0
 grep -qE '(^| )lumia\.gputest( |$)' /proc/cmdline && GPUTEST=1     # GRUB entry "GPU test" (one-shot flag)
@@ -258,6 +282,78 @@ if [ $GMEMDESK = 1 ] || [ $GMEMTEST = 1 ]; then
     MSMOPT="$MSMOPT lumia_gmem=1"
     GPUTIMEOUT=240	# the GMEM render checks come on top of the usual ones
 fi
+# GPU IOMMU: msm translates the GPU's addresses in the GPU SMMU (context banks 0/1, set up and checked at every GPU
+# power-up right after TrustZone's restore; self-tests 3/4 at the first: an address mapped elsewhere must be
+# translated, an unmapped one must fault). Default on the GMEM desktop, with forced GMEM rendering (FD_MESA_DEBUG=gmem
+# for SDDM, X and the session, applied in use_gpu_desktop only if every GMEM check passed):
+#   step 2 (msm #50, lumia_gpu_smmu=2), the default since 2026-12-19 (test 18: glxgears 164.0 FPS, +2 % on step 1;
+#     copies 3-8 % faster; 0 faults, 0 hangs): GPU buffers come from ordinary memory at GPU addresses msm hands out;
+#     only scanout buffers use the reserved contiguous memory (CMA). No physical fallback: if translation is not
+#     confirmed at a power-up, msm keeps the GPU off (software desktop if that happens at the first one).
+#   step 1 (msm #43, lumia_gpu_smmu=1), the default from test 17 to test 18: every buffer contiguous (CMA) at its own
+#     physical address; any failed check turns translation off and the GPU carries on with physical addresses.
+#   Before test 17: physical addresses, Mesa chooses GMEM or direct rendering.
+#   D:\linux\gpusmmu1.flag (one boot): step 1, as on the default from test 17 to test 18.
+#   D:\linux\gpuphys.flag (one boot): no translation, Mesa chooses (the setup before 2026-12-19), as a fallback.
+#   D:\linux\gpusmmu.flag (one boot): step 1 test (test 17 mode: lumia-gpusmmu-test logs it to gpusmmu-*.txt with
+#     the desktop log, including a switch-off and physical runs); translation on even with gpuphys.flag.
+#   D:\linux\gpusmmu2.flag (one boot): step 2 test (test 18 mode: no switch-off, results against test 17).
+# If the GMEM checks fail, the desktop runs in system memory; on step 1 use_gpu_desktop turns translation off again
+# (lumia_gpu_smmu_off: at the GPU's next power-up), since translation slowed system-memory rendering in tests 9-15.
+# Step 2 cannot switch off (its buffers have no physical GPU addresses); test 18's system-memory load ran as fast as
+# step 1's (12075 / 11837 frames in 30 s).
+GPUPHYS=0
+if [ -f $B/gpuphys.flag ]; then
+    rm -f $B/gpuphys.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    GPUPHYS=1
+fi
+SMMU1=0
+if [ -f $B/gpusmmu1.flag ]; then
+    rm -f $B/gpusmmu1.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    SMMU1=1
+fi
+GPUSMMU=0	# a GPU IOMMU test (gpusmmu.flag, gpusmmu2.flag)
+SMMUON=0	# msm lumia_gpu_smmu=$SMMUMODE on this boot
+SMMUMODE=2	# 2 = step 2 (#50), 1 = step 1 (#43)
+FORCEGMEM=0	# FD_MESA_DEBUG=gmem for the desktop if the GMEM checks pass
+if [ $GMEMDESK = 1 ] && [ $GPUPHYS = 0 ]; then
+    SMMUON=1
+    FORCEGMEM=1
+    if [ $SMMU1 = 1 ]; then
+        SMMUMODE=1
+        echo "GPU IOMMU step 1 for this boot (D:\\linux\\gpusmmu1.flag): msm lumia_gpu_smmu=1; GMEM forced for the desktop if the GMEM checks pass"
+    else
+        echo "GPU IOMMU (default): step 2, msm lumia_gpu_smmu=2; GMEM forced for the desktop (FD_MESA_DEBUG=gmem) if the GMEM checks pass"
+    fi
+elif [ $GPUPHYS = 1 ]; then
+    echo "GPU IOMMU off for this boot (D:\\linux\\gpuphys.flag): physical GPU addresses, Mesa chooses GMEM or direct rendering"
+elif [ $SMMU1 = 1 ]; then
+    echo "gpusmmu1.flag: no GMEM desktop on this boot, so no GPU IOMMU (physical GPU addresses)"
+fi
+if [ -f $B/gpusmmu.flag ]; then
+    rm -f $B/gpusmmu.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    GPUSMMU=1
+    SMMUON=1
+    SMMUMODE=1
+    echo "GPU IOMMU step 1 test armed (msm lumia_gpu_smmu=1, lumia-gpusmmu-test)"
+fi
+if [ -f $B/gpusmmu2.flag ]; then
+    rm -f $B/gpusmmu2.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    GPUSMMU=1
+    SMMUON=1
+    SMMUMODE=2
+    echo "GPU IOMMU step 2 test armed (msm lumia_gpu_smmu=2, lumia-gpusmmu-test)"
+fi
+# msm #51 test (D:\linux\scanouttest.flag, one boot; test 19): lumia-scanout-test on the step 2 desktop, with the
+# desktop log: makes "no contiguous block" happen on purpose (lumia_scanout_limit_kib) and checks the fallback to
+# ordinary pages and the framebuffer check. It does nothing unless msm runs step 2.
+SCANOUTTEST=0
+if [ -f $B/scanouttest.flag ]; then
+    rm -f $B/scanouttest.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    SCANOUTTEST=1
+    echo "scanout safety net test armed (lumia-scanout-test; needs step 2: msm lumia_gpu_smmu=$SMMUMODE, on $SMMUON)"
+fi
+[ $SMMUON = 1 ] && MSMOPT="$MSMOPT lumia_gpu_smmu=$SMMUMODE"	# test 8's 2 MiB alignment option is gone (msm #47 now counts only)
 # GPU test: the GPU becomes its own DRM device, so a GPU failure cannot take the display down. The GPU desktop
 # test keeps one device (display and GPU), as X with glamor and Mesa 22 need.
 [ $GPUTEST = 1 ] && [ $GPUDESK = 0 ] && MSMOPT="$MSMOPT separate_gpu_kms=1"
@@ -292,6 +388,9 @@ if grep -qs 'lumia,msm8992-cpu-clock' /proc/device-tree/soc@0/clock-controller@f
 else
     echo "no CPU cluster clocks in the device tree: CPU clocks stay at the UEFI's"
 fi
+# exact use of the reserved contiguous memory (CMA) for the whole boot, for sizing cma= (lumia-cma-watch: debugfs
+# counters only); ordered after the MainOS mount so it can write its last line at power-off
+systemd-run --unit=lumia-cma-watch --no-block -p After=mnt-lumiaboot.mount /usr/local/sbin/lumia-cma-watch $B/logs >/dev/null 2>&1
 insmod $L/msm.ko lumia_min_core_clk=400000000 $MSMOPT; rc=$?; echo "$(el) msm rc=$rc"
 msmrc=$rc
 
@@ -365,6 +464,14 @@ if [ -f $B/kwintest.flag ]; then
     systemd-run --unit=lumia-kwin-test --no-block /usr/local/sbin/lumia-kwin-test $B/logs
     echo "KWin compositing log started (rc=$?): kwintest-*.txt"
 fi
+if [ $GPUSMMU = 1 ]; then
+    systemd-run --unit=lumia-gpusmmu-test --no-block /usr/local/sbin/lumia-gpusmmu-test $B/logs
+    echo "GPU IOMMU test log started (rc=$?): gpusmmu-*.txt"
+fi
+if [ $SCANOUTTEST = 1 ]; then
+    systemd-run --unit=lumia-scanout-test --no-block /usr/local/sbin/lumia-scanout-test $B/logs
+    echo "scanout safety net test started (rc=$?): scanout-*.txt"
+fi
 # GPU clock test (D:\linux\gpuclock.flag, one boot; frequency scaling, msm #39): lumia-gpuclock-test asks the RPM
 # for each vendor GPU level, measures the real clock and VDD_GFX, and ends with the boot's own request. The flag's
 # first word picks the mode: levels (test 1, the default), units (test 2), ocmem (test 3), scale, power or bus. GPU desktop only.
@@ -398,8 +505,15 @@ if [ $CPUFREQTEST = 1 ]; then
     systemd-run --unit=lumia-cpufreq-test --no-block /usr/local/sbin/lumia-cpufreq-test $B/logs
     echo "CPU frequency test started (rc=$?): cpufreq-*.txt"
 fi
-# For the first desktop boots on msm: live log of the next 8 minutes (survives a freeze). Temporary.
-if [ $ok = 1 ] && [ -d $B/logs ]; then
+# Live log of the next 8 minutes (load, processes, journal, Xorg log, kernel messages, display watchdog and
+# screenshots; survives a freeze). Since the 2026-12-19 clean-up only on GPU test boots (IOMMU, GPU and panel
+# tests), where it is the freeze diagnostic, or for one boot with D:\linux\desklog.flag; before, every desktop boot.
+DESKLOG=0
+if [ -f $B/desklog.flag ]; then
+    DESKLOG=1
+    rm -f $B/desklog.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+fi
+if [ $ok = 1 ] && [ -d $B/logs ] && { [ $DESKLOG = 1 ] || [ $GPUSMMU = 1 ] || [ $SCANOUTTEST = 1 ] || [ $GPUTEST = 1 ] || [ $PANELTEST = 1 ]; }; then
     systemd-run --unit=lumia-desktop-log --no-block /usr/local/sbin/lumia-desktop-log $B/logs 480
     echo "live desktop log started (rc=$?)"
 fi
@@ -419,6 +533,16 @@ if [ -f $B/battest.flag ]; then
     if [ -d $B/logs ]; then
         systemd-run --unit=lumia-battery-test --no-block /usr/local/sbin/lumia-battery-test $B/logs
         echo "battery survey started (rc=$?): 30 s to 6.5 min after boot (log: battery-*.txt)"
+    fi
+fi
+# Power budget (D:\linux\powertest.flag, one boot; 2026-12-19): lumia-power-test measures the battery current in
+# phases with the brightness halved, the panel off, KWin compositing suspended and USB networking off in turn, and
+# puts each back (power-*.txt). Run on the PC cable; about 20 minutes from 150 s after boot.
+if [ -f $B/powertest.flag ]; then
+    rm -f $B/powertest.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    if [ -d $B/logs ]; then
+        systemd-run --unit=lumia-power-test --no-block /usr/local/sbin/lumia-power-test $B/logs
+        echo "power budget test started (rc=$?): from 150 s after boot, about 20 min (log: power-*.txt)"
     fi
 fi
 # CPU probe (D:\linux\cpuprobe.flag, one boot; CPU frequency scaling step 0): lumia-cpu-probe measures each CPU's

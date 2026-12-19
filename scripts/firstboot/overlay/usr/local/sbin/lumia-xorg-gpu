@@ -2,8 +2,12 @@
 # X server for a GPU desktop boot (SDDM's ServerPath, set by lumia-display only on that boot): the X server
 # and its glamor renderer get FD_MESA_DEBUG=sysmem whatever environment SDDM passes, so Mesa stays off the
 # A418's tile memory (GMEM in OCMEM). Except on a GMEM desktop boot whose GMEM checks all passed
-# (/run/lumia-gmem-desktop, written by lumia-display): then Mesa chooses GMEM or direct rendering itself.
-if [ -e /run/lumia-gmem-desktop ]; then
+# (/run/lumia-gmem-desktop, written by lumia-display): then Mesa renders in GMEM wherever it may
+# (FD_MESA_DEBUG=gmem; /run/lumia-gmem-forced, the default with the GPU IOMMU since 2026-12-19), or, with
+# D:\linux\gpuphys.flag, chooses GMEM or direct rendering itself.
+if [ -e /run/lumia-gmem-forced ]; then
+    export FD_MESA_DEBUG=gmem
+elif [ -e /run/lumia-gmem-desktop ]; then
     unset FD_MESA_DEBUG
 else
     export FD_MESA_DEBUG=sysmem

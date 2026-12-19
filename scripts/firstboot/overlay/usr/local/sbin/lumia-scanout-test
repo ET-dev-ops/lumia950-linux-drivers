@@ -1,0 +1,136 @@
+#!/bin/bash
+# Test 19: the scanout safety net (msm #51), D:\linux\scanouttest.flag (one boot, on the step 2 desktop).
+# The MSM8992 display engine reads physical addresses (#24), so a buffer it shows must be one physical block. msm
+# #51: in step 2 a scanout buffer that finds no contiguous block (CMA full) gets ordinary pages instead of failing
+# (the GPU can use it through the translator), and msm accepts a framebuffer (AddFB) or pins it for display only if
+# each plane is one physical block; otherwise -EINVAL. The test makes "no block" happen on purpose with msm's
+# lumia_scanout_limit_kib (step 2 only), never by filling memory:
+#   A: the limit off: a 1440x2560 dumb buffer made into a framebuffer must be accepted (contiguous);
+#   B: the limit set to what is in use now, so every new scanout buffer falls back to ordinary pages: the same
+#      framebuffer must be refused; glxgears in a window, then full screen (its buffers fall back too) must keep
+#      running; the desktop must keep running (X and KWin copy instead of showing such buffers directly);
+#   C: the limit off again: the framebuffer must be accepted again.
+# The framebuffer probe (python3, DRM ioctls on /dev/dri/card0 as root) only creates a dumb buffer, makes it a
+# framebuffer and removes both: it never shows it and never changes the display. Logs to D:\linux\logs\scanout-*.txt.
+# Usage: lumia-scanout-test LOGDIR (started by lumia-display with scanouttest.flag)
+set -u
+DIR=$1
+OUT=$DIR/scanout-$(date +%Y%m%d-%H%M%S).txt
+exec > >(tee -a "$OUT") 2>&1
+P=/sys/module/msm/parameters
+DPAT="mdp5_irq_error|errors: [0-9a-f]{8}|pp done time ?out|flip_done timed out|vblank time ?out|commit wait timed out|underrun"
+up() { cut -d' ' -f1 /proc/uptime; }
+upi() { cut -d. -f1 /proc/uptime; }
+say() { echo "$(up) s: $*"; sync "$OUT"; }
+par() { cat $P/$1 2>/dev/null || echo '?'; }
+cnt() { echo "scanout CMA in use $(par lumia_scanout_live_kib) KiB, limit $(par lumia_scanout_limit_kib) KiB, fallbacks $(par lumia_scanout_fallbacks), framebuffers refused $(par lumia_fb_refused); SMMU state $(par lumia_smmu_state), faults $(par lumia_smmu_faults); CMA $(cat /run/lumia-cma 2>/dev/null | cut -d, -f1-2)"; }
+kmsg() { { journalctl -k -b -o short-monotonic --no-pager 2>/dev/null || dmesg; } | grep -v -E 'lumia-scanout-test'; }
+hangs() { kmsg | grep -c -i -E 'hangcheck|recover_worker|gpu fault|page fault|Internal error'; }
+faultlines() { kmsg | grep -c 'Lumia GPU SMMU fault'; }
+disperr() { kmsg | grep -c -i -E "$DPAT"; }
+kwin() { local u id; u=$(stat -c %U "$XA" 2>/dev/null); id=$(id -u "$u" 2>/dev/null)
+         runuser -u "$u" -- env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$id/bus qdbus org.kde.KWin /KWin supportInformation 2>/dev/null | grep -m1 -E '^Compositing is' || echo 'compositing state unknown'; }
+probe() {	# prints "accepted" or "refused (errno N ...)" or "error ..."
+python3 - <<'PYEOF'
+import fcntl, os, struct
+def iowr(nr, size): return (3 << 30) | (size << 16) | (ord('d') << 8) | nr
+CREATE_DUMB, ADDFB2, RMFB, DESTROY_DUMB = iowr(0xB2, 32), iowr(0xB8, 104), iowr(0xAF, 4), iowr(0xB4, 4)
+XR24 = 0x34325258
+try:
+    fd = os.open('/dev/dri/card0', os.O_RDWR | os.O_CLOEXEC)
+except OSError as e:
+    print('error: cannot open /dev/dri/card0: %s' % e); raise SystemExit
+try:
+    b = bytearray(struct.pack('<6IQ', 2560, 1440, 32, 0, 0, 0, 0))
+    fcntl.ioctl(fd, CREATE_DUMB, b)
+    h, pitch, size = struct.unpack('<6IQ', b)[4], struct.unpack('<6IQ', b)[5], struct.unpack('<6IQ', b)[6]
+except OSError as e:
+    print('error: dumb buffer not created: %s' % e); raise SystemExit
+try:
+    c = bytearray(struct.pack('<5I4I4I4I4x4Q', 0, 1440, 2560, XR24, 0, h, 0, 0, 0, pitch, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    try:
+        fcntl.ioctl(fd, ADDFB2, c)
+        fb = struct.unpack('<I', c[:4])[0]
+        print('accepted (framebuffer %d, %d KiB, pitch %d)' % (fb, size >> 10, pitch))
+        fcntl.ioctl(fd, RMFB, bytearray(struct.pack('<I', fb)))
+    except OSError as e:
+        print('refused (errno %d: %s; %d KiB, pitch %d)' % (e.errno, os.strerror(e.errno), size >> 10, pitch))
+finally:
+    try:
+        fcntl.ioctl(fd, DESTROY_DUMB, bytearray(struct.pack('<I', h)))
+    except OSError as e:
+        print('error: dumb buffer not destroyed: %s' % e)
+    os.close(fd)
+PYEOF
+}
+gears() {	# $1 = label, then glxgears options; prints the average FPS on stdout, logs one line
+    local lbl=$1 L a; shift
+    L=$(mktemp)
+    DISPLAY=:0 XAUTHORITY=$XA $MESA vblank_mode=0 timeout 22 glxgears "$@" 2>&1 | grep 'FPS' > $L
+    a=$(awk '{ s += $(NF - 1); n++ } END { if (n) printf "%.1f", s / n; else print "none" }' $L)
+    echo "$(up) s: glxgears ($lbl): $(sed 's/ frames in 5.0 seconds = /\//; s/ FPS//' $L | tr '\n' ' ')FPS, average $a FPS" >&2
+    rm -f "$L"
+    echo "$a"
+}
+
+say "lumia-scanout-test $(date +%T): msm lumia_gpu_smmu=$(par lumia_gpu_smmu); $(cnt)"
+if [ "$(par lumia_gpu_smmu)" != 2 ] || [ ! -e $P/lumia_scanout_limit_kib ]; then
+    say "not step 2 or no msm #51 (lumia_gpu_smmu=$(par lumia_gpu_smmu)): no test"
+    exit 0
+fi
+# the desktop: an X auth file, KWin running, 150 s of uptime at least
+for i in $(seq 1 120); do
+    XA=$(ls /home/*/.Xauthority 2>/dev/null | head -n 1)
+    [ -n "$XA" ] && pgrep -x kwin_x11 >/dev/null && [ "$(upi)" -ge 150 ] && break
+    sleep 3
+done
+XA=$(ls /home/*/.Xauthority 2>/dev/null | head -n 1)
+if [ -e /run/lumia-gmem-forced ]; then MESA="env FD_MESA_DEBUG=gmem"
+elif [ -e /run/lumia-gmem-desktop ]; then MESA="env -u FD_MESA_DEBUG"; else MESA="env FD_MESA_DEBUG=sysmem"; fi
+H0=$(hangs); F0=$(faultlines); E0=$(disperr)
+say "desktop: X auth ${XA:-none}; KWin: $(kwin); $MESA; hang lines $H0, SMMU fault lines $F0 (self-test 4 makes 1), display error lines $E0"
+
+say "A (limit off): $(cnt)"
+PA=$(probe); say "A: framebuffer probe: $PA"
+say "A: after: $(cnt)"
+
+FB0=$(par lumia_scanout_fallbacks); RF0=$(par lumia_fb_refused)
+LIM=$(par lumia_scanout_live_kib); [ "$LIM" -gt 0 ] 2>/dev/null || LIM=1
+echo $LIM > $P/lumia_scanout_limit_kib; rc=$?
+say "B: limit set to $LIM KiB, what is in use now (rc $rc): every new scanout buffer gets ordinary pages; $(cnt)"
+PB=$(probe); say "B: framebuffer probe: $PB"
+GW=$(gears "B, window")
+GF=$(gears "B, full screen" -fullscreen)
+sleep 3
+KB=$(kwin)
+say "B: after: $(cnt); KWin: $KB"
+FB1=$(par lumia_scanout_fallbacks); RF1=$(par lumia_fb_refused)
+
+echo 0 > $P/lumia_scanout_limit_kib; rc=$?
+say "C: limit off (rc $rc): $(cnt)"
+PC=$(probe); say "C: framebuffer probe: $PC"
+sleep 10
+KC=$(kwin)
+say "C: after: $(cnt); KWin: $KC"
+
+say "kernel lines (#51, first 12 kinds):"
+kmsg | grep -E '\(#51' | sed -E 's/^\[ *[0-9.]+\] [^:]*: //; s/[0-9]+ KiB/N KiB/g' | sort | uniq -c | sort -rn | head -n 12 | sed 's/^/    /'
+XL=$(ls -t /home/*/.local/share/xorg/Xorg.0.log /var/log/Xorg.0.log 2>/dev/null | head -n 1)
+say "X log ${XL:-none}: lines with flip, AddFB or framebuffer failures:"
+[ -n "$XL" ] && grep -i -E 'flip.*(fail|error)|addfb|framebuffer.*fail|failed to (add|create)' "$XL" | tail -n 8 | sed 's/^/    /'
+H1=$(hangs); F1=$(faultlines); E1=$(disperr)
+say "hang lines $H0 -> $H1, SMMU fault lines $F0 -> $F1, display error lines $E0 -> $E1"
+
+why=
+case "$PA" in accepted*) ;; *) why="$why A: probe not accepted ($PA);";; esac
+case "$PB" in "refused (errno 22"*) ;; *) why="$why B: probe not refused with EINVAL ($PB);";; esac
+case "$PC" in accepted*) ;; *) why="$why C: probe not accepted again ($PC);";; esac
+[ "$FB1" -gt "$FB0" ] 2>/dev/null || why="$why B: no fallback counted ($FB0 -> $FB1);"
+[ "$RF1" -gt "$RF0" ] 2>/dev/null || why="$why B: no refusal counted ($RF0 -> $RF1);"
+case "$GW" in none|0.0) why="$why B: glxgears (window) did not run;";; esac
+case "$GF" in none|0.0) why="$why B: glxgears (full screen) did not run;";; esac
+[ "$H1" = "$H0" ] || why="$why hang lines $H0 -> $H1;"
+[ "$F1" = "$F0" ] || why="$why SMMU fault lines $F0 -> $F1;"
+[ "$E1" = "$E0" ] || why="$why display error lines $E0 -> $E1;"
+case "$KC" in "Compositing is active"*) ;; *) why="$why KWin at the end: $KC;";; esac
+say "RESULT (#51 scanout safety net): $([ -z "$why" ] && echo PASSED || echo "FAILED:$why") (glxgears window $GW FPS, full screen $GF FPS with fallback buffers; fallbacks $FB0 -> $FB1, refusals $RF0 -> $RF1)"
