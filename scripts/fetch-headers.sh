@@ -1,17 +1,18 @@
 #!/bin/sh
 # Re-fetch linux-aarch64-headers 7.3.8-2 (approved 2026-12-14; WSL's /tmp was wiped), verify its signature with
 # the keyrings shipped in the Manjaro image, unpack it to /tmp/lumia-hdr and rebuild the x86 host helpers
-# (fixdep, modpost) that out-of-tree module builds need. Nothing else is downloaded.
+# (fixdep, modpost) that out-of-tree module builds need. Nothing else is downloaded. Since 2026-12-19 the package
+# stays in /root/lumia-cache (WSL restarts wipe /tmp, not /root) and is only downloaded when it is not there.
 set -eu
-DL=/tmp/lumia-dl
+DL=/root/lumia-cache
 H=/tmp/lumia-hdr
 M=/mnt/mnj
 HD=linux-aarch64-headers-7.3.8-2-aarch64.pkg.tar.xz
 mkdir -p $DL $M && cd $DL
 sh /mnt/c/Users/USER/Desktop/LumiaLinux/scripts/mount-image.sh    # read-only loop + noload
 mountpoint -q $M || { echo "the image is not mounted at $M" >&2; exit 1; }
-curl -fsSL --max-time 600 -o $HD     http://mirror.archlinuxarm.org/aarch64/core/$HD
-curl -fsSL --max-time 300 -o $HD.sig http://mirror.archlinuxarm.org/aarch64/core/$HD.sig
+[ -s $HD ]     || curl -fsSL --max-time 600 -o $HD     http://mirror.archlinuxarm.org/aarch64/core/$HD
+[ -s $HD.sig ] || curl -fsSL --max-time 300 -o $HD.sig http://mirror.archlinuxarm.org/aarch64/core/$HD.sig
 ls -l $HD $HD.sig
 export GNUPGHOME=$DL/gnupg; rm -rf $GNUPGHOME; mkdir -m 700 $GNUPGHOME
 for k in $M/usr/share/pacman/keyrings/*.gpg; do gpg --batch --quiet --import "$k" 2>/dev/null || true; done
