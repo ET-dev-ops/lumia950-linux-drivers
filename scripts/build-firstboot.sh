@@ -91,6 +91,10 @@ install -m 644 $OUT/lumia-pmi8994-battery.ko usr/local/lib/lumia/lumia-pmi8994-b
 # desktop (talkman-cpufreq.dtb, the default), lumia-cpufreq-test on the CPU frequency test boot. Optional: without
 # it the CPU clocks stay at the UEFI's (and that test stops before any switch).
 [ -f $OUT/clk-cpu-msm8992.ko ] && install -m 644 $OUT/clk-cpu-msm8992.ko usr/local/lib/lumia/clk-cpu-msm8992.ko
+# USB controller HS PHY (scripts/build-usb-hsphy.sh; USB networking): lumia-usbnet loads it on every boot (role=host
+# on a usbhost.flag boot).
+# Optional: without it the gadget binds but the PC never sees the phone.
+[ -f $OUT/lumia-usb-hsphy.ko ] && install -m 644 $OUT/lumia-usb-hsphy.ko usr/local/lib/lumia/lumia-usb-hsphy.ko
 # Adreno 418 microcode: a420 PM4/PFP from linux-firmware (not in the image). Binary: installed here, after the
 # CR-stripping pass over the overlay sources.
 mkdir -p usr/lib/firmware/qcom

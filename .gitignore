@@ -35,3 +35,6 @@ __pycache__/
 *.pyc
 *.ko
 *.o
+
+# USB controller HS PHY driver and its DT overlays
+!/usb/

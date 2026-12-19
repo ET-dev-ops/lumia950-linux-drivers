@@ -1,12 +1,17 @@
 [Unit]
 Description=USB networking to the PC (CDC-NCM gadget, phone 169.254.42.1)
-After=systemd-modules-load.service sys-kernel-config.mount
+# After lumia-battery (ordering only): the PHY module's vbus=pc follows its "usb" power supply. Nothing but sshd waits
+# for this unit (no Before= on display-manager or lumia-display), and the time-out keeps a hung module load from
+# holding up multi-user.target (a oneshot has none by default).
+After=systemd-modules-load.service sys-kernel-config.mount mnt-lumiaboot.mount lumia-battery.service
+Wants=mnt-lumiaboot.mount
 Before=sshd.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/sbin/lumia-usbnet
+TimeoutStartSec=90
 
 [Install]
 WantedBy=multi-user.target

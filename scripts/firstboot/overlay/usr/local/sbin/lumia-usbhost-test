@@ -1,0 +1,81 @@
+#!/usr/bin/bash
+# USB host-mode logger (usbhost.flag boots only; lumia-usbnet starts it after loading lumia-usb-hsphy.ko with
+# role=host and rebinding the dwc3 core as a host). Appends to the log given as $1 (D:\linux\logs\usbhost-*.txt).
+# Read-only: it reads sysfs, debugfs and the kernel log and writes nothing but its log. A snapshot every 30 s for
+# 15 minutes after it starts, then a RESULT line.
+# The test: boot with NOTHING plugged in (battery only). Once at the desktop, plug in the USB-C dock with its PD
+# charger already connected, and a keyboard, a mouse and a USB 2 flash drive in its USB-A ports. Nobody has measured
+# whether the phone puts 5 V out in host mode, so the PC cable stays out of a host boot: that rules out the phone and
+# the PC both powering the line. The PC cable goes back only after rebooting into the UEFI's mass storage.
+# Success: the dock's hub and the devices enumerate (lsusb), the keyboard and mouse appear as input devices, the
+# drive as a block device. The "usb" power supply shows whether the dock powers the phone.
+LOG=${1:-/dev/null}
+exec >> "$LOG" 2>&1
+DBG=/sys/kernel/debug/usb/f9200000.usb
+SEEN=/run/lumia-usbhost-seen
+mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+T0=$(cut -d' ' -f1 /proc/uptime)
+KT=0	# kernel log printed up to this time
+: > $SEEN
+up() { cut -d' ' -f1 /proc/uptime; }
+# USB devices other than the root hubs: <bus-port> <vid:pid> <speed> <manufacturer> <product>
+devices() {
+    local d n
+    for d in /sys/bus/usb/devices/[0-9]*-*; do
+        [ -e "$d/idVendor" ] || continue
+        n=$(basename "$d")
+        case "$n" in *:*) continue ;; esac
+        echo "$n $(cat $d/idVendor):$(cat $d/idProduct) $(cat $d/speed 2>/dev/null)M $(cat $d/manufacturer 2>/dev/null) $(cat $d/product 2>/dev/null)"
+    done
+}
+snap() {
+    local d p now
+    echo "== $1 at $(up) s"
+    echo "  dwc3: mode=$(cat $DBG/mode 2>/dev/null) link_state=$(cat $DBG/link_state 2>/dev/null)"
+    grep -E '^(GCTL|GSTS|GUSB2PHYCFG\(0\)) ' $DBG/regdump 2>/dev/null | tr '\n' ' ' | sed 's/^/  dwc3 regs: /'; echo
+    for p in /sys/kernel/debug/usb/xhci/*/ports/port*/portsc; do
+        [ -e "$p" ] && echo "  xhci ${p#/sys/kernel/debug/usb/xhci/}: $(cat "$p" 2>&1)"
+    done
+    d=$(ls -d /sys/bus/platform/drivers/lumia-usb-hsphy/*/ 2>/dev/null | head -1)
+    if [ -n "$d" ]; then
+        echo "  phy: $(cat ${d}status 2>&1)"
+        echo "  phy regs: $(cat ${d}regs 2>&1)"
+    else
+        echo "  phy: lumia-usb-hsphy not bound"
+    fi
+    [ -e /sys/class/power_supply/usb/uevent ] &&
+        echo "  usb supply: $(grep -E 'ONLINE|USB_TYPE|INPUT_CURRENT' /sys/class/power_supply/usb/uevent | sed 's/POWER_SUPPLY_//' | tr '\n' ' ')"
+    now=$(devices)
+    if [ -n "$now" ]; then
+        echo "$now" | sed 's/^/  device: /'
+        echo "$now" >> $SEEN
+    else
+        echo "  device: none (root hubs only)"
+    fi
+    lsusb 2>&1 | sed 's/^/  lsusb: /'
+    lsusb -t 2>&1 | sed 's/^/  tree: /'
+    lsblk -o NAME,SIZE,FSTYPE,TRAN,MODEL,MOUNTPOINTS /dev/sd? 2>/dev/null | sed 's/^/  lsblk: /'
+    grep -E '^N: Name=' /proc/bus/input/devices | sed 's/^N: Name=/  input: /'
+    dmesg | awk -v t="$KT" '{ s = substr($0, 2, index($0, "]") - 2) + 0; if (s > t) print }' |
+        grep -i -E 'usb|xhci|hub|hid|input:|scsi|sd [0-9]|uas|storage|dwc3|exfat|fat-fs|ntfs' | sed 's/^/  k: /' | tail -n 60
+    KT=$(up)
+    sync "$LOG" 2>/dev/null
+}
+echo "lumia-usbhost-test start, uptime $T0 s; dwc3 mode $(cat $DBG/mode 2>/dev/null); xhci: $(ls -d /sys/bus/platform/devices/xhci-hcd.* 2>/dev/null | tr '\n' ' ')"
+snap "start"
+END=$(awk -v t="$T0" 'BEGIN { print t + 900 }')
+while awk -v u="$(up)" -v e="$END" 'BEGIN { exit !(u < e) }'; do
+    sleep 30
+    snap "watch"
+done
+n=$(awk '{ print $1, $2 }' $SEEN | sort -u | wc -l)
+if [ "$n" -gt 0 ]; then
+    echo "RESULT: PASSED: $n USB device(s) enumerated behind the phone's port:"
+    awk '!seen[$1 " " $2]++' $SEEN | sed 's/^/  /'
+else
+    echo "RESULT: FAILED: no USB device ever enumerated (usb supply: $(grep -E 'ONLINE|USB_TYPE' /sys/class/power_supply/usb/uevent 2>/dev/null | sed 's/POWER_SUPPLY_//' | tr '\n' ' '))"
+fi
+echo "  keyboard/mouse (USB input devices): $(dmesg | grep -c -E 'input: .*as /devices/.*usb')"
+echo "  drives (SCSI removable disks): $(dmesg | grep -c 'Attached SCSI removable disk')"
+echo "lumia-usbhost-test end at $(up) s"
+sync "$LOG" 2>/dev/null

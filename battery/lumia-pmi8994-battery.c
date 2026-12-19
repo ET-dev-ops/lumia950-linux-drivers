@@ -16,6 +16,10 @@
  * The fuel gauge's memory interface (FG_MEMIF: access request, control, address) is written to read the battery's
  * voltage, current and temperature from the gauge's memory every 30 s, as qpnp-fg.c does (sram=0 turns that off).
  *
+ * While a charger or PC port is connected, the input limit actually in effect (ICL_STS_1, after AICL) and the
+ * charger state are logged every input_log seconds (default 30, 0 = off), with the battery current: reads only,
+ * of the registers the probe-time input line already reads. Added 2026-12-19 when a PC port stopped charging.
+ *
  * Register meanings from the Nexus 5X (bullhead, MSM8992 + PMI8994) vendor drivers qpnp-smbcharger.c and
  * qpnp-fg.c; the status logic follows theirs (get_prop_batt_status, is_usb_present, is_dc_present, the FG's
  * capacity scaling). Peripherals come from the device tree node (one "reg" per peripheral, by name), and each
@@ -134,6 +138,10 @@ static bool sram = true;
 module_param(sram, bool, 0444);
 MODULE_PARM_DESC(sram, "read voltage, current and temperature from the fuel gauge's memory (default on)");
 
+static unsigned int input_log = 30;
+module_param(input_log, uint, 0444);
+MODULE_PARM_DESC(input_log, "seconds between input-limit log lines while a charger or PC port is connected (0 = off)");
+
 enum { CHGR, BAT_IF, USB_CHGPTH, DC_CHGPTH, MISC, FG_SOC, FG_MEMIF, NUM_PERPH };
 
 static const struct {
@@ -173,6 +181,7 @@ struct lumia_batt {
 	int voltage_uv, current_ua, temp_dc;
 	unsigned long sram_next;
 	unsigned int sram_errors;
+	unsigned long input_next;	/* next periodic input-limit line (input_log) */
 };
 
 static int rd(struct lumia_batt *lb, int p, u8 off, u8 *val)
@@ -665,6 +674,28 @@ static void log_input(struct lumia_batt *lb)
 }
 
 /*
+ * Periodic input check (reads only, input_log seconds): the input current limit in effect after AICL (ICL_STS_1
+ * bits 4:0, an ilim_ma index; AICL lowers it when the source's voltage sags), the configured limit (IL_CFG), and
+ * the charger state, with the fuel gauge's last battery current. icl2 = ICL_STS_2 (bit 1: USB is the active source).
+ */
+static void log_input_now(struct lumia_batt *lb)
+{
+	u8 icl1, icl2, in, il, chg, chg_rt;
+
+	if (rd(lb, USB_CHGPTH, ICL_STS_1, &icl1) || rd(lb, USB_CHGPTH, ICL_STS_2, &icl2) ||
+	    rd(lb, USB_CHGPTH, INPUT_STS, &in) || rd(lb, USB_CHGPTH, IL_CFG, &il) ||
+	    rd(lb, CHGR, CHGR_STS, &chg) || rd(lb, CHGR, RT_STS, &chg_rt))
+		return;
+	if (lb->sram_ok)
+		dev_info(lb->dev, "input now: limit in effect %d mA (icl1 %02x, icl2 %02x), set %d mA, input %02x, chgr_sts %02x, chgr_rt %02x; battery %d mA, %d mV\n",
+			 ilim_ua(icl1 & ICL_STS_MASK) / 1000, icl1, icl2, ilim_ua(il & IL_MASK) / 1000, in, chg, chg_rt,
+			 lb->current_ua / 1000, lb->voltage_uv / 1000);
+	else
+		dev_info(lb->dev, "input now: limit in effect %d mA (icl1 %02x, icl2 %02x), set %d mA, input %02x, chgr_sts %02x, chgr_rt %02x\n",
+			 ilim_ua(icl1 & ICL_STS_MASK) / 1000, icl1, icl2, ilim_ua(il & IL_MASK) / 1000, in, chg, chg_rt);
+}
+
+/*
  * No interrupts yet: every 10 s, a change of status, capacity or input is announced to userspace (UPower); every
  * 30 s the voltage, current and temperature are read from the fuel gauge's memory.
  */
@@ -689,10 +720,16 @@ static void lumia_batt_poll(struct work_struct *work)
 		lb->sram_next = jiffies + msecs_to_jiffies(POLL_MS / 2);
 		lb->log_sram = true;
 		log_input(lb);
+		/* first periodic line once AICL has had time to settle */
+		lb->input_next = jiffies + msecs_to_jiffies(input_log * 1000);
 	}
 	if (sram && time_after_eq(jiffies, lb->sram_next)) {
 		fg_sram_update(lb);
 		lb->sram_next = jiffies + msecs_to_jiffies(SRAM_PERIOD_MS);
+	}
+	if (input_log && (usb || dc) && time_after_eq(jiffies, lb->input_next)) {
+		log_input_now(lb);
+		lb->input_next = jiffies + msecs_to_jiffies(input_log * 1000);
 	}
 	status = batt_status(lb);
 	capacity(lb, &cap);
@@ -799,6 +836,7 @@ static int lumia_batt_probe(struct platform_device *pdev)
 		dev_warn(dev, "no usbin-src-det interrupt: input limit checked every %d s only\n", POLL_MS / 1000);
 	}
 	lb->sram_next = jiffies;
+	lb->input_next = jiffies + msecs_to_jiffies(input_log * 1000);	/* 0 would read as "in the future" for 5 min */
 	log_input(lb);
 	schedule_delayed_work(&lb->poll, msecs_to_jiffies(2000));	/* the first memory read off the probe path */
 

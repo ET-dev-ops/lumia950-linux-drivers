@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Lumia 950 (Talkman, MSM8992): the USB3 controller's high-speed PHY, for usb/lumia-usb-hsphy.c.
+ *
+ * On the MSM8992/8994 the DWC3 controller at 0xf9200000 does not use the QUSB2 PHY (0xf9b39000, the HSUSB host's);
+ * its HS PHY is the older Synopsys 28 nm PHY, driven through the controller's QSCRATCH block (0xf92f8800, which the
+ * dwc3-qcom glue node also maps) plus a small CSR block. Vendor tree (LineageOS bullhead, msm8992.dtsi "hsphy0",
+ * driver drivers/usb/phy/phy-msm-hsusb.c): qcom,hsphy-init = <0x00D191A4>, vdda18 = PM8994 L6, vdda33 = PM8994 L24,
+ * vdd/vddcx = the CX/MX corners (always on here), qcom,set-pllbtune, qcom,vbus-valid-override, qcom,ext-vbus-id,
+ * clock gcc_usb2_hs_phy_sleep_clk. Upstream msm8994.dtsi has no node for it, so nothing in Linux sets the PHY's
+ * external VBUS-valid inputs, and without them it never pulls D+ up: the PC never sees the phone.
+ *
+ * The module applies this overlay itself at load time (the dtbo is built into it) unless the boot DTB already has a
+ * "lumia,msm8994-usb-hsphy" node; the same node can later move into display/talkman-gpu.dtso unchanged.
+ * L6 and L24 are the RPM's regulators (labels from the base DTB's __symbols__), never the PMIC's own SPMI ones.
+ * "tcsr" (0xfd4ab000, one word): the primary USB port's HS PHY switch, bit 0 = the DWC3. The vendor dwc3-msm node
+ * has it as its second reg <0xfd4ab000 0x4> (dwc3_msm_probe writes 0x1, "Enable USB3 on the primary USB port");
+ * Windows' QcUsbFnSsFilter8994.sys sets bit 0. The module only writes it with tcsr=1. No other node maps it.
+ */
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/qcom,gcc-msm8994.h>
+
+&{/soc@0} {
+	usb_hsphy: phy@f92f8800 {
+		compatible = "lumia,msm8994-usb-hsphy";
+		reg = <0xf92f8800 0x400>, <0xf9b3a000 0x110>, <0xfd4ab000 0x4>;
+		reg-names = "qscratch", "phy_csr", "tcsr";
+		clocks = <&gcc GCC_USB2_HS_PHY_SLEEP_CLK>;
+		clock-names = "sleep";
+		vdda18-supply = <&vreg_l6a_1p8>;
+		vdda33-supply = <&vreg_l24a_3p075>;
+		lumia,usb-controller = <&usb3>;
+		qcom,hsphy-init = <0x00d191a4>;
+		qcom,set-pllbtune;
+	};
+};

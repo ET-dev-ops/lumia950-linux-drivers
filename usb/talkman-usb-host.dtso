@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Lumia 950 (Talkman, MSM8992): one-boot USB host mode, for usb/lumia-usb-hsphy.c role=host (D:\linux\usbhost.flag).
+ *
+ * The base DT has dr_mode = "peripheral" on the dwc3 core (usb@f9200000, child of the dwc3-qcom-legacy glue
+ * usb@f92f8800). dwc3 reads dr_mode only at probe, so the module applies this overlay at load time (only with
+ * role=host, and only if dr_mode reads "peripheral"), and lumia-usbnet then rebinds the dwc3 core's driver: dwc3
+ * comes back as a host and creates xhci-hcd. The glue stays bound. Nothing here drives VBUS: the dock powers its
+ * own ports from its PD input. maximum-speed stays "high-speed" (USB 2 only; the SS PHY and the USB-C mux are not
+ * used).
+ */
+/dts-v1/;
+/plugin/;
+
+&{/soc@0/usb@f92f8800/usb@f9200000} {
+	dr_mode = "host";
+};

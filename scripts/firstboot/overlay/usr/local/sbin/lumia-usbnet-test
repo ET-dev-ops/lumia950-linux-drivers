@@ -1,0 +1,123 @@
+#!/usr/bin/bash
+# USB networking test logger (usbtest.flag boots only; lumia-usbnet starts it after loading lumia-usb-hsphy.ko with
+# init=0 tcsr=1 vbus=pc, as on every boot, and binding the NCM gadget). Appends to the log given as $1
+# (D:\linux\logs\usbnet-*.txt). The module logs the TCSR 0xfd4ab000 word before and after setting bit 0.
+# Success = the PC enumerates the phone: UDC state "configured", then usb0 carrier up and packets from the PC.
+# While that has not happened, and only while the charger detection says a PC port (SDP/CDP; never on a wall
+# charger or an undetected source), it tries, 30 s each, in this order and logs a snapshot after each:
+#   A  TCSR switch + rails + clock + VBUS-valid / D+ pull-up only (init=0, vbus=pc: on for a PC port, SDP/CDP)
+#   B  the vendor's full PHY init (reinit=1)
+#   C  pull-up forced on (vbus=on)
+#   D  UDC unbound and bound again (gadget restart; dwc3 soft-resets the core on the pull-up)
+#   E  Windows' tuning value (tune_val=0x00d191a7), full init again, UDC rebound
+# Then it keeps a snapshot every 30 s until 6 minutes after the start. The PMI8994 GPIO states (the USB-C mux pins,
+# VBUS GPIO 5) are logged read-only at the start and the end, from the bound pinctrl driver's /sys/kernel/debug/gpio
+# section (test 2's pinconf-pins showed no states).
+# Nothing here writes the PMIC; the module's only hardware writes are TCSR 0xfd4ab000 bit 0, QSCRATCH bits of the
+# USB controller, the RPM votes for L6/L24 and the GCC sleep clock.
+LOG=${1:-/dev/null}
+exec >> "$LOG" 2>&1
+P=/sys/module/lumia_usb_hsphy/parameters
+U=/sys/class/udc/f9200000.usb
+G=/sys/kernel/config/usb_gadget/lumia
+DBG=/sys/kernel/debug/usb/f9200000.usb
+N=/sys/class/net/usb0
+mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+T0=$(cut -d' ' -f1 /proc/uptime)
+KT=0	# kernel log printed up to this time
+up() { cut -d' ' -f1 /proc/uptime; }
+phydev() { ls -d /sys/bus/platform/drivers/lumia-usb-hsphy/*/ 2>/dev/null | head -1; }
+state() { cat $U/state 2>/dev/null; }
+snap() {
+    local d=$(phydev)
+    echo "== $1 at $(up) s"
+    echo "  udc: state=$(state) speed=$(cat $U/current_speed 2>/dev/null) gadget=$(cat $G/UDC 2>/dev/null)"
+    echo "  dwc3: link_state=$(cat $DBG/link_state 2>/dev/null) mode=$(cat $DBG/mode 2>/dev/null)"
+    grep -E '^(DSTS|DCTL|DCFG|DEVTEN|GCTL|GSTS|GUSB2PHYCFG\(0\)|GEVNTCOUNT\(0\)) ' $DBG/regdump 2>/dev/null | tr '\n' ' ' | sed 's/^/  dwc3 regs: /'; echo
+    if [ -n "$d" ]; then
+        echo "  phy: $(cat $d/status 2>/dev/null)"
+        echo "  phy regs: $(cat $d/regs 2>/dev/null)"
+    else
+        echo "  phy: lumia-usb-hsphy not bound"
+    fi
+    for p in /sys/class/power_supply/usb; do
+        [ -e $p/uevent ] && echo "  usb supply: $(grep -E 'ONLINE|USB_TYPE|INPUT_CURRENT' $p/uevent | sed 's/POWER_SUPPLY_//' | tr '\n' ' ')"
+    done
+    if [ -d $N ]; then
+        echo "  usb0: carrier=$(cat $N/carrier 2>/dev/null) operstate=$(cat $N/operstate) rx_packets=$(cat $N/statistics/rx_packets) tx_packets=$(cat $N/statistics/tx_packets) rx_bytes=$(cat $N/statistics/rx_bytes)"
+        ip -br addr show dev usb0 | sed 's/^/  /'
+        ip neigh show dev usb0 | sed 's/^/  neighbour: /'
+    fi
+    ss -Htn state established '( sport = :22 )' 2>/dev/null | sed 's/^/  ssh session: /'
+    dmesg | awk -v t="$KT" '{ s = substr($0, 2, index($0, "]") - 2) + 0; if (s > t) print }' |
+        grep -i -E 'dwc3|udc|gadget|usb|hsphy|ncm|composite|pmi8994-battery.*input' | sed 's/^/  k: /' | tail -n 40
+    KT=$(up)
+    sync "$LOG" 2>/dev/null
+}
+# read-only: the PMI8994 GPIO controller's pin states, its section of /sys/kernel/debug/gpio (the bound driver's
+# own report; gpio4, 5, 7-10 are the UC120 reset, VBUS, HDDP and the HD3SS460 POL/AMSEL/EN)
+pmigpio() {
+    echo "  pmi8994 gpio ($1):"
+    awk '/^gpiochip/ { p = /pmic@2:gpio/ } p' /sys/kernel/debug/gpio 2>/dev/null | head -n 14 | sed 's/^/    /'
+}
+# the charger detection says a PC port (SDP or CDP) right now
+pcport() {
+    grep -q '^POWER_SUPPLY_ONLINE=1' /sys/class/power_supply/usb/uevent 2>/dev/null &&
+        grep -q -E '^POWER_SUPPLY_USB_TYPE=.*\[(SDP|CDP)\]' /sys/class/power_supply/usb/uevent 2>/dev/null
+}
+configured() { [ "$(state)" = configured ]; }
+wait_cfg() { local i; for i in $(seq "$1"); do configured && return 0; sleep 1; done; configured; }
+RESULT=
+echo "lumia-usbnet-test start, uptime $T0 s; lsmod: $(lsmod | grep -E '^lumia_usb_hsphy|^usb_f_ncm|^libcomposite' | awk '{print $1}' | tr '\n' ' ')"
+pmigpio start
+snap "start (init=0 tcsr=1 vbus=pc)"
+if wait_cfg 30; then RESULT="A (TCSR switch, rails, clock and VBUS-valid bits; no full init)"; fi
+snap "after phase A"
+TRY=1
+if [ -z "$RESULT" ] && ! pcport; then
+    TRY=0
+    echo "not a PC port (usb supply: $(grep -E 'ONLINE|USB_TYPE' /sys/class/power_supply/usb/uevent 2>/dev/null | sed 's/POWER_SUPPLY_//' | tr '\n' ' ')): phases B-E skipped"
+fi
+if [ -z "$RESULT" ] && [ $TRY = 1 ] && [ -w $P/reinit ]; then
+    echo 1 > $P/reinit; sleep 1
+    snap "phase B: full vendor PHY init done"
+    wait_cfg 30 && RESULT="B (after the full vendor PHY init)"
+    snap "after phase B"
+fi
+if [ -z "$RESULT" ] && [ $TRY = 1 ] && [ -w $P/vbus ]; then
+    echo on > $P/vbus; sleep 1
+    snap "phase C: vbus=on"
+    wait_cfg 30 && RESULT="C (pull-up forced on)"
+    snap "after phase C"
+fi
+if [ -z "$RESULT" ] && [ $TRY = 1 ] && [ -w $G/UDC ]; then
+    echo "" > $G/UDC; sleep 1; echo f9200000.usb > $G/UDC; sleep 1
+    snap "phase D: UDC rebound"
+    wait_cfg 30 && RESULT="D (after a UDC rebind)"
+    snap "after phase D"
+fi
+if [ -z "$RESULT" ] && [ $TRY = 1 ] && [ -w $P/tune_val ] && [ -w $P/reinit ]; then
+    echo 0x00d191a7 > $P/tune_val; echo 1 > $P/reinit; sleep 1
+    if [ -w $G/UDC ]; then echo "" > $G/UDC; sleep 1; echo f9200000.usb > $G/UDC; sleep 1; fi
+    snap "phase E: Windows tuning 0x00d191a7, full init, UDC rebound"
+    wait_cfg 30 && RESULT="E (Windows tuning value 0x00d191a7)"
+    snap "after phase E"
+fi
+if [ -n "$RESULT" ]; then
+    echo "RESULT: PASSED: the PC enumerated the phone at phase $RESULT"
+elif [ $TRY = 0 ]; then
+    echo "RESULT: NOT TESTED: not on a PC port (the pull-up stays off; UDC state $(state))"
+else
+    echo "RESULT: FAILED: the PC never enumerated the phone (UDC state $(state))"
+fi
+# back to the every-boot setting if phase C forced the pull-up (a charger plugged in later must not see it)
+if [ -w $P/vbus ] && [ "$(cat $P/vbus 2>/dev/null)" != pc ]; then echo pc > $P/vbus; echo "vbus back to pc"; fi
+sync "$LOG" 2>/dev/null
+END=$(awk -v t="$T0" 'BEGIN { print t + 360 }')
+while awk -v u="$(up)" -v e="$END" 'BEGIN { exit !(u < e) }'; do
+    sleep 30
+    snap "watch"
+done
+pmigpio end
+echo "lumia-usbnet-test end at $(up) s"
+sync "$LOG" 2>/dev/null

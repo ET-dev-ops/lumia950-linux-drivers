@@ -2,8 +2,124 @@
 # USB networking to the PC: a CDC-NCM gadget on the phone's USB port (dwc3 is peripheral-only here).
 # Windows 10/11 binds its built-in UsbNcm driver through the MS OS descriptor "WINNCM".
 # The phone is 169.254.42.1/16; Windows gives its side a 169.254.x.x (APIPA) address by itself.
+#
+# The USB PHY, every boot: before the UDC is bound, load lumia-usb-hsphy.ko (usb/lumia-usb-hsphy.c) with
+# init=0 tcsr=1 vbus=pc. It sets TCSR 0xfd4ab000 bit 0 (the primary port's HS PHY -> the DWC3, as the vendor kernel
+# and Windows do; the UEFI leaves it 0), turns on the PHY rails (PM8994 L6/L24 through the RPM) and the sleep clock,
+# and pulls D+ up only while the PMI8994's charger detection says a PC port (SDP/CDP): never on a wall charger.
+# Without it the gadget binds but the PC sees nothing (USB test 1); with it the PC enumerates the phone (test 2).
+# It is loaded only on the Talkman device tree with the labels the module's overlay needs, and a failed load only
+# logs: the gadget is set up either way, and nothing waits for this service but sshd.
+# D:\linux\nousbphy.flag (stays until removed): don't load the module (USB networking off, as before test 2).
+# D:\linux\usbtest.flag (one boot; deleted first): extra logging, lumia-usbnet-test to D:\linux\logs\usbnet-*.txt.
+# D:\linux\usbhost.flag (one boot; deleted first; usbtest.flag then waits for the next boot): USB 2 host mode for a
+# dock that powers its own ports. The module is loaded with role=host (a DT overlay sets the dwc3 core's dr_mode to
+# "host"; no D+ pull-up), then the dwc3 core's driver is rebound so it comes back as a host (xhci-hcd). No gadget, no
+# usb0, no ssh over USB this boot; lumia-usbhost-test logs to D:\linux\logs\usbhost-*.txt. Reboot to leave.
+# The phone puts out no VBUS. Test: boot with nothing plugged in, then plug in the dock (PD charger connected).
 set -eu
+B=/mnt/lumiaboot/linux
+K=/usr/local/lib/lumia/lumia-usb-hsphy.ko
 G=/sys/kernel/config/usb_gadget/lumia
+PARAMS="init=0 tcsr=1 vbus=pc"
+HOST=0
+if [ -f $B/usbhost.flag ]; then
+    HOST=1
+    PARAMS="init=0 tcsr=1 role=host"
+    rm -f $B/usbhost.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B || true
+fi
+TEST=0
+if [ $HOST = 0 ] && [ -f $B/usbtest.flag ]; then
+    TEST=1
+    rm -f $B/usbtest.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B || true
+fi
+load_phy() {
+    local s
+    if lsmod | grep -q '^lumia_usb_hsphy '; then
+        echo "lumia-usb-hsphy already loaded"; return 0
+    fi
+    if [ -f $B/nousbphy.flag ]; then
+        echo "lumia-usb-hsphy not loaded: $B/nousbphy.flag"; return 0
+    fi
+    if [ ! -f $K ]; then
+        echo "lumia-usb-hsphy not loaded: missing $K"; return 0
+    fi
+    if ! grep -q -a 'microsoft,talkman' /proc/device-tree/compatible 2>/dev/null; then
+        echo "lumia-usb-hsphy not loaded: not the Talkman device tree"; return 0
+    fi
+    for s in gcc vreg_l6a_1p8 vreg_l24a_3p075 usb3; do
+        if [ ! -e /proc/device-tree/__symbols__/$s ]; then
+            echo "lumia-usb-hsphy not loaded: the device tree has no label $s (its overlay needs it)"; return 0
+        fi
+    done
+    if timeout 30 insmod $K $PARAMS; then
+        echo "insmod lumia-usb-hsphy $PARAMS rc=0"
+    else
+        echo "insmod lumia-usb-hsphy $PARAMS failed, rc=$?"
+    fi
+    s=$(dmesg | grep -o 'lumia-usb-hsphy.*TCSR.*' | tail -n 1)
+    echo "${s:-lumia-usb-hsphy: no TCSR line in the kernel log}"
+}
+# host boot: rebind the dwc3 core (f9200000.usb) after the module switched its dr_mode to "host"; the glue
+# (f92f8800.usb, dwc3-qcom-legacy) stays bound. Never touches the gadget (none is created in a host boot).
+host_mode() {
+    local dr d=/sys/bus/platform/drivers/dwc3
+    echo "lumia-usbnet host boot (usbhost.flag) $(date +%T), uptime $(cut -d' ' -f1 /proc/uptime) s"
+    echo "$PHYMSG"
+    dmesg | grep -i 'hsphy' | tail -n 14
+    dr=$(tr -d '\0' < /proc/device-tree/soc@0/usb@f92f8800/usb@f9200000/dr_mode 2>/dev/null)
+    if ! lsmod | grep -q '^lumia_usb_hsphy '; then
+        echo "host mode NOT entered: lumia-usb-hsphy is not loaded"; return 0
+    fi
+    if [ "$(cat /sys/module/lumia_usb_hsphy/parameters/role 2>/dev/null)" != host ]; then
+        echo "host mode NOT entered: lumia-usb-hsphy was loaded with role=$(cat /sys/module/lumia_usb_hsphy/parameters/role 2>&1)"
+        return 0
+    fi
+    if [ "$dr" != host ]; then
+        echo "host mode NOT entered: the dwc3 core's dr_mode reads '$dr', not 'host'"; return 0
+    fi
+    if [ ! -e $d/f9200000.usb ]; then
+        echo "host mode NOT entered: f9200000.usb is not bound to dwc3"; return 0
+    fi
+    if echo f9200000.usb > $d/unbind; then
+        echo "dwc3 core unbound at $(cut -d' ' -f1 /proc/uptime) s"
+    else
+        echo "dwc3 unbind failed"; return 0
+    fi
+    sleep 1
+    if echo f9200000.usb > $d/bind; then
+        echo "dwc3 core bound again at $(cut -d' ' -f1 /proc/uptime) s"
+    else
+        echo "dwc3 bind FAILED: USB is off for this boot (the next boot is normal)"
+    fi
+    sleep 2
+    echo "dwc3 mode: $(cat /sys/kernel/debug/usb/f9200000.usb/mode 2>&1); xhci: $(ls -d /sys/bus/platform/devices/xhci-hcd.* 2>/dev/null | tr '\n' ' ')"
+    dmesg | grep -i -E 'dwc3|xhci|usb [0-9]|hub [0-9]' | tail -n 20
+}
+PHYMSG=$(load_phy 2>&1) || true
+echo "$PHYMSG"
+if [ $HOST = 1 ]; then
+    mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
+    HLOG=
+    [ -d $B/logs ] && HLOG=$B/logs/usbhost-$(date +%Y%m%d-%H%M%S).txt
+    HMSG=$(host_mode 2>&1) || true
+    echo "$HMSG" >> "${HLOG:-/dev/null}" 2>&1 || true
+    echo "$HMSG" | grep -E 'NOT entered|FAILED|bound again|dwc3 mode' || true
+    sync "${HLOG:-/dev/null}" 2>/dev/null || true
+    systemd-run --unit=lumia-usbhost-test /usr/local/sbin/lumia-usbhost-test "${HLOG:-/dev/null}" >/dev/null 2>&1 ||
+        echo "systemd-run lumia-usbhost-test failed" >> "${HLOG:-/dev/null}" 2>&1 || true
+    echo "USB host boot: no USB network this boot (usbhost.flag)"
+    exit 0
+fi
+LOG=
+if [ $TEST = 1 ]; then
+    [ -d $B/logs ] && LOG=$B/logs/usbnet-$(date +%Y%m%d-%H%M%S).txt
+    {
+        echo "lumia-usbnet test $(date +%T), uptime $(cut -d' ' -f1 /proc/uptime) s"
+        echo "$PHYMSG"
+        dmesg | grep -i 'hsphy' | tail -n 12
+    } >> "${LOG:-/dev/null}" 2>&1
+fi
 modprobe libcomposite
 mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
 if [ ! -d $G ]; then
@@ -36,3 +152,8 @@ ifn=$(cat functions/ncm.usb0/ifname)
 ip link set "$ifn" up
 ip addr replace 169.254.42.1/16 dev "$ifn"
 echo "USB network up: $ifn 169.254.42.1/16 (UDC $(cat UDC))"
+if [ $TEST = 1 ] && [ -n "$LOG" ]; then
+    echo "USB network up: $ifn 169.254.42.1/16 (UDC $(cat UDC)), uptime $(cut -d' ' -f1 /proc/uptime) s" >> "$LOG"
+    sync "$LOG" 2>/dev/null || true
+    systemd-run --unit=lumia-usbnet-test /usr/local/sbin/lumia-usbnet-test "$LOG" >/dev/null 2>&1 || echo "systemd-run lumia-usbnet-test failed" >> "$LOG"
+fi
