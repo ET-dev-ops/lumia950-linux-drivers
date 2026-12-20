@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Lumia 950 (Talkman, MSM8992): Venus video codec (hardware video decode/encode), see VENUS-DESIGN.md.
+ *
+ * lumia-venus-core.ko (scripts/build-venus.sh) carries this overlay compiled in and applies it itself when it loads
+ * (of_overlay_fdt_apply, removed again at rmmod), unless the running DT already has a "lumia,msm8992-venus" node.
+ * So no DTB, GRUB or boot change: a boot without the module is exactly today's boot. It can also be applied to a DTB
+ * with fdtoverlay later.
+ *
+ * From the vendor MSM8992 device tree (LineageOS bullhead msm8992.dtsi, qcom,vidc@fdc00000):
+ *  - registers 0xfdc00000, size 0xff000 (VBIF +0x80000, venus SMMU +0x84000, CPU +0xc0000, wrapper +0xe0000);
+ *  - interrupt SPI 44, level high;
+ *  - clocks: core = venus0_vcodec0, iface = venus0_ahb, bus = venus0_axi, mem = venus0_ocmemnoc, plus the per-core
+ *    venus0_core0_vcodec / venus0_core1_vcodec (no core 2 on MSM8992);
+ *  - power: VENUS_GDSC, and the two core GDSCs (hardware-controlled once on).
+ * Firmware: TrustZone PAS id 9, loaded into the existing venus_mem reservation (0x0e200000, 5 MiB, no-map; the
+ * firmware's segments are relocatable).
+ *
+ * New compatibles ("lumia,..."), so udev never autoloads the distro's venus-core/venus-dec/venus-enc for these nodes;
+ * only the patched lumia-venus-*.ko match them.
+ * No "iommus": the venus SMMU stays in bypass and Venus uses physical addresses (like the MDP, and the GPU before its
+ * IOMMU work); the driver checks context bank 0 after TrustZone's restore_sec_cfg(0) and refuses buffers outside
+ * 0x25800000-0xdfffffff. No "interconnects": no DDR bandwidth vote in step 1 (qnoc-msm8992 has no video master).
+ */
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/qcom,mmcc-msm8994.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+&{/soc@0} {
+	video-codec@fdc00000 {
+		compatible = "lumia,msm8992-venus";
+		reg = <0xfdc00000 0xff000>;
+		interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&mmcc VENUS_GDSC>,
+				<&mmcc VENUS_CORE0_GDSC>,
+				<&mmcc VENUS_CORE1_GDSC>;
+		power-domain-names = "venus", "vcodec0", "vcodec1";
+		clocks = <&mmcc VENUS0_VCODEC0_CLK>,
+			 <&mmcc VENUS0_AHB_CLK>,
+			 <&mmcc VENUS0_AXI_CLK>,
+			 <&mmcc VENUS0_OCMEMNOC_CLK>,
+			 <&mmcc VENUS0_CORE0_VCODEC_CLK>,
+			 <&mmcc VENUS0_CORE1_VCODEC_CLK>;
+		clock-names = "core", "iface", "bus", "ocmemnoc", "vcodec0_core", "vcodec1_core";
+		memory-region = <&venus_mem>;
+		firmware-name = "qcom/msm8992/talkman/qcvss8994.mbn";
+
+		video-decoder {
+			compatible = "lumia,msm8992-venus-decoder";
+		};
+
+		video-encoder {
+			compatible = "lumia,msm8992-venus-encoder";
+		};
+	};
+};

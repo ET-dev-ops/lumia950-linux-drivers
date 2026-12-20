@@ -1,0 +1,836 @@
+#!/usr/bin/bash
+# Venus hardware video decoding test, Lumia 950 (MSM8992), see VENUS-DESIGN.md. Run by hand, by
+# lumia-venus-autorun (D:\linux\venus.flag, one test boot) and, stage "boot", by lumia-venus-boot at every other boot.
+# Run as root (ssh over USB):
+#   lumia-venus-test [check]                       read-only checks (default); writes nothing to hardware
+#   lumia-venus-test load approved [core options]  loads the venus modules: GDSCs, clocks, TrustZone calls, firmware
+#   lumia-venus-test decode                        decodes test clips with Venus and in software, compares them;
+#                                                  VP8 (see vp8_more), speed, mpv, cached read-out, mpv on screen
+#   lumia-venus-test encode                        H.264 encodes through Venus (1280x736, 1920x1088), SPS/PPS
+#                                                  checked; one research run with separate headers
+# Heavy steps wait (at most 5 min) or are skipped while the battery is at 45 C or above (see cool_enough).
+#   lumia-venus-test mpeg4                         MPEG-4 Part 2 decode: crashed the firmware in video tests 3 and
+#                                                  4 (Venus is then stopped until reboot); not part of "all"
+#   lumia-venus-test all approved [core options]   check, load (stops there on a failure), then decode, encode
+#   lumia-venus-test boot approved                 check, then load; only the driver's error lines (lumia-venus-boot)
+# "load", "all" and "boot" do nothing without the word "approved" (they print what they would do). "load" needs a passed
+# "check" this boot, "decode", "encode" and "mpeg4" a passed "load". Core options go to lumia-venus-core.ko
+# (lumia_fast=1, lumia_hold=0, lumia_recover=1; defaults are the step 1 settings).
+# Log: /mnt/lumiaboot/linux/logs/venus-<date>.txt (or /var/log/lumia/ if the boot partition is not mounted), also
+# shown on the terminal, synced after every step; during "load" every new kernel line is appended and synced at once.
+# "decode" also keeps ffmpeg's per-frame lists (framemd5: pts, size, md5 of every frame), ffmpeg's messages and the
+# kernel lines in venus-<date>-frames/ next to the log.
+# Files: modules from $VENUS_DIR (default /usr/local/lib/lumia/venus), firmware
+# /usr/lib/firmware/qcom/msm8992/talkman/qcvss8994.mbn (the WOA package's qcvss8994.mbn, unchanged), test clips in
+# /run/lumia-venus (RAM). The modules apply their DT overlay themselves; rmmod lumia-venus-enc, -dec, -core removes
+# them and the overlay again.
+STAGE=${1:-check}
+APPROVED=${2:-}
+shift 2 2>/dev/null || shift $#
+COREOPT="$*"
+VENUS_DIR=${VENUS_DIR:-/usr/local/lib/lumia/venus}
+FW=/usr/lib/firmware/qcom/msm8992/talkman/qcvss8994.mbn
+FW_SHA=958198390b55f0e1b0ee44bdbfd9b7da95ca2e0cac276b38a6809e09bd65a3cc
+KREL=7.3.8-2-aarch64-ARCH
+WORK=/run/lumia-venus
+BOOT_ID=$(cat /proc/sys/kernel/random/boot_id)
+MARK_CHECK=/run/lumia-venus-check
+MARK_LOAD=/run/lumia-venus-load
+DT=/sys/firmware/devicetree/base
+CLKS="venus0_vcodec0_clk venus0_ahb_clk venus0_axi_clk venus0_ocmemnoc_clk venus0_core0_vcodec_clk venus0_core1_vcodec_clk"
+GDSCS="venus_gdsc venus_core0_gdsc venus_core1_gdsc"
+# Debug lines turned on at insmod (dynamic debug, matched by prefix; the kernel log gets them at debug level): the
+# firmware's own messages (VenusFW, at the driver's firmware level ERROR|FATAL) and the driver's VenusHigh lines (sys
+# and session errors, flush errors). Video test 2 stalled with nothing in the log because both are off by default.
+DYNDBG='dyndbg="format VenusFW +p;format VenusHigh +p"'
+# Stage "boot" (every normal boot, user 2026-12-20 "Enable at boot"): only the driver's VenusHigh lines (system and
+# session errors, flush errors); the firmware's own messages (about 60 per playback, mostly harmless ERR lines) stay off.
+[ "$STAGE" = boot ] && DYNDBG='dyndbg="format VenusHigh +p"'
+
+case $STAGE in check|load|decode|encode|mpeg4|all|boot) ;; *) sed -n '2,26p' "$0"; exit 2;; esac
+[ "$(id -u)" = 0 ] || { echo "run as root"; exit 2; }
+
+if mountpoint -q /mnt/lumiaboot && [ -d /mnt/lumiaboot/linux/logs ]; then
+    LOGDIR=/mnt/lumiaboot/linux/logs
+else
+    LOGDIR=/var/log/lumia; mkdir -p $LOGDIR
+fi
+LOG=$LOGDIR/venus-$(date +%Y%m%d-%H%M%S).txt
+exec 3>&1	# the terminal, for lines written straight to the log
+exec > >(tee -a "$LOG") 2>&1
+mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+
+up() { cut -d' ' -f1 /proc/uptime; }
+logsync() { sync "$LOG" 2>/dev/null; }
+mark() { printf '%s\n' "$*" >> "$LOG"; sync "$LOG" 2>/dev/null; printf '%s\n' "$*" >&3; }	# on disk at once
+FAILS=0
+ok() { echo "  ok    $*"; }
+bad() { echo "  FAIL  $*"; FAILS=$((FAILS + 1)); }
+note() { echo "  note  $*"; }
+step() { logsync; echo; echo "== $* ($(up) s)"; }
+loaded() { [ -d /sys/module/lumia_venus_core ]; }
+# Kernel lines by timestamp, not by line number: once the ring buffer is full (on 2026-12-19 it had wrapped by 410 s)
+# its line count stops growing, so "lines after line N" would be empty. kcount = the newest line's timestamp.
+kcount() { dmesg | tail -n 1 | sed -n 's/^\[ *\([0-9][0-9]*\.[0-9]*\)\].*/\1/p'; }
+klines() { dmesg | awk -v t="${1:-0}" '{ s = $0; sub(/^\[ */, "", s); sub(/\].*/, "", s); if (s + 0 > t + 0) print }'; }
+# early-boot kernel lines: the ring buffer, else this boot's journal (the ring buffer loses its oldest lines)
+kgrep() { dmesg | grep "$@" || journalctl -k -b --no-pager -q 2>/dev/null | grep "$@"; }
+
+# ------------------------------------------------------------------------------------------------ battery temperature
+# Video test 8: the battery reached 52.0 C while charging at up to 0.87 A and every core decoded or encoded. Every heavy
+# step (one decode comparison, one encode, the speed/mpv runs) checks the battery first. It reads only sysfs (the
+# battery driver's cached value: no PMIC access). At TEMP_STOP (45.0 C) or above it waits up to TEMP_WAIT seconds for
+# TEMP_RESUME (42.0 C); if the battery stays hotter, that step and every later heavy step are skipped (counted in
+# SKIPS and in the last line, not as failures). A step already running is not stopped: each takes under a minute.
+# From the first heavy stage on, a background logger writes temperature, current, capacity and status every 30 s to
+# venus-<date>-battery.txt next to the log.
+BATT=/sys/class/power_supply/battery
+TEMP_STOP=450; TEMP_RESUME=420; TEMP_WAIT=300
+HOT=0; SKIPS=0; TLOG=; TLPID=
+btemp() { cat $BATT/temp 2>/dev/null; }	# 0.1 C
+dc() { awk -v t="$1" 'BEGIN { if (t == "") print "?"; else printf "%.1f", t / 10 }'; }
+bstate() {
+    local c
+    c=$(cat $BATT/current_now 2>/dev/null)
+    echo "battery $(dc "$(btemp)") C, ${c:+$((c / 1000)) mA, }$(cat $BATT/capacity 2>/dev/null || echo ?) %, $(cat $BATT/status 2>/dev/null || echo ?)"
+}
+cool_enough() {	# step name -> 0: run it; 1: skip it (battery stayed at TEMP_STOP or above, or did earlier)
+    local t waited=0
+    if [ $HOT = 1 ]; then SKIPS=$((SKIPS + 1)); note "$1 skipped: the battery stayed too hot earlier"; return 1; fi
+    t=$(btemp)
+    [ -n "$t" ] || { note "battery temperature unreadable: $1 runs without the guard"; return 0; }
+    [ "$t" -lt $TEMP_STOP ] && return 0
+    note "battery at $(dc $t) C before $1 (limit $(dc $TEMP_STOP)): waiting up to $TEMP_WAIT s for $(dc $TEMP_RESUME) C"
+    logsync
+    while [ $waited -lt $TEMP_WAIT ]; do
+        sleep 15; waited=$((waited + 15)); t=$(btemp)
+        if [ -n "$t" ] && [ "$t" -le $TEMP_RESUME ]; then note "battery down to $(dc $t) C after $waited s: $1 runs"; return 0; fi
+    done
+    HOT=1; SKIPS=$((SKIPS + 1))
+    note "battery still at $(dc "$t") C after $TEMP_WAIT s ($(bstate)): $1 and all later heavy steps are skipped"
+    return 1
+}
+templog_start() {
+    [ -n "$TLPID" ] && return 0
+    TLOG=${LOG%.txt}-battery.txt
+    echo "# uptime s, battery temperature 0.1 C, current uA (+ = charging), capacity %, status" >> $TLOG
+    ( while :; do	# "-" for a value that cannot be read, so the columns stay in place
+          t=$(btemp); c=$(cat $BATT/current_now 2>/dev/null); p=$(cat $BATT/capacity 2>/dev/null)
+          s=$(cat $BATT/status 2>/dev/null | tr ' ' _)
+          echo "$(up) ${t:--} ${c:--} ${p:--} ${s:--}" >> $TLOG
+          sync $TLOG 2>/dev/null; sleep 30
+      done ) > /dev/null 2>&1 &
+    TLPID=$!
+    echo "battery log every 30 s: $TLOG"
+}
+templog_stop() { [ -n "$TLPID" ] && kill $TLPID 2>/dev/null; TLPID=; }
+tempsummary() {
+    [ -s "$TLOG" ] || return 0
+    awk '/^#/ || $2 !~ /^-?[0-9]+$/ { next } { n++; if (n == 1) f = $2; l = $2; if ($2 > m) { m = $2; mt = $1 } }
+         END { if (n) printf "battery during the test: %.1f C at the first reading, %.1f C at most (%s s), %.1f C at the last (%d readings)\n",
+               f / 10, m / 10, mt, l / 10, n }' $TLOG
+}
+trap templog_stop EXIT
+
+echo "lumia-venus-test $STAGE, $(date '+%F %T'), uptime $(up) s, kernel $(uname -r), boot $BOOT_ID"
+echo "log: $LOG"
+
+# ------------------------------------------------------------------------------------------------ check (read-only)
+check() {
+    FAILS=0
+    step "check (read-only)"
+    [ "$(uname -r)" = $KREL ] && ok "kernel $KREL" || bad "kernel $(uname -r), the modules are built for $KREL"
+    grep -q -w -E 'clk_ignore_unused|pd_ignore_unused' /proc/cmdline && note "cmdline has clk/pd_ignore_unused: unused clocks may still be on"
+    [ -d /sys/module/mmcc_msm8994 ] && ok "mmcc-msm8994 loaded" || bad "mmcc-msm8994 not loaded (the display chain loads it)"
+    for m in venus_core venus_dec venus_enc; do
+        [ -d /sys/module/$m ] && bad "distro module $m is loaded (rmmod it first: its exports clash with lumia-venus-core)"
+    done
+    if loaded; then
+        note "lumia-venus-core is already loaded: clock/GDSC off-state checks skipped"
+    else
+        [ -e $DT/soc@0/video-codec@fdc00000 ] && bad "a node video-codec@fdc00000 exists already" || ok "no venus node in the device tree yet"
+        for c in $CLKS; do
+            d=/sys/kernel/debug/clk/$c
+            if [ -d $d ]; then
+                n=$(cat $d/clk_enable_count 2>/dev/null)
+                [ "$n" = 0 ] && ok "clock $c exists, off, rate $(cat $d/clk_rate 2>/dev/null) Hz" || note "clock $c exists, enable count $n"
+            else
+                bad "clock $c missing in /sys/kernel/debug/clk"
+            fi
+        done
+        # Video test 2: upstream mmcc never registered the core clock source, so the venus clocks were orphans (rate 0)
+        # and the driver's 133.33 MHz request did nothing; decoding stalled. mmcc-msm8994.ko registers it since test 3.
+        d=/sys/kernel/debug/clk/vcodec0_clk_src
+        if [ -d $d ]; then
+            ok "vcodec0_clk_src registered: rate $(cat $d/clk_rate 2>/dev/null) Hz, parent $(cat $d/clk_parent 2>/dev/null)"
+        else
+            bad "vcodec0_clk_src not in /sys/kernel/debug/clk: mmcc-msm8994.ko predates video test 3 (the core clock rate would be ignored)"
+        fi
+        p=/sys/kernel/debug/clk/venus0_vcodec0_clk/clk_parent
+        if [ -f $p ]; then
+            p=$(cat $p 2>/dev/null)
+            [ "$p" = vcodec0_clk_src ] && ok "venus0_vcodec0_clk parent: $p" || bad "venus0_vcodec0_clk parent '${p:-none (orphan)}', expected vcodec0_clk_src"
+        fi
+        for g in $GDSCS; do
+            s=$(cat /sys/kernel/debug/pm_genpd/$g/current_state 2>/dev/null)
+            case $s in off*) ok "GDSC $g: $s";; '') bad "GDSC $g not found in /sys/kernel/debug/pm_genpd";; *) note "GDSC $g: $s";; esac
+        done
+    fi
+    # reserved firmware memory (DT, read-only)
+    if [ "$(tr -d '\0' < $DT/__symbols__/venus_mem 2>/dev/null)" = /reserved-memory/memory@e200000 ] &&
+       [ -e $DT/reserved-memory/memory@e200000/no-map ] &&
+       [ "$(od -An -tx1 $DT/reserved-memory/memory@e200000/reg | tr -d ' \n')" = 000000000e2000000000000000500000 ]; then
+        ok "venus_mem: 0x0e200000, 5 MiB, no-map"
+    else
+        bad "venus_mem reservation (0x0e200000, 5 MiB, no-map, label venus_mem) not found"
+    fi
+    [ -n "$(tr -d '\0' < $DT/__symbols__/mmcc 2>/dev/null)" ] && ok "DT labels present (__symbols__: mmcc, venus_mem)" || bad "DT label mmcc missing: the overlay cannot apply"
+    if grep -q -E 'GIC[^ ]* +76 ' /proc/interrupts; then
+        loaded && ok "SPI 44 (hwirq 76) in use: $(grep -E 'GIC[^ ]* +76 ' /proc/interrupts | awk '{print $NF}')" ||
+            bad "SPI 44 (hwirq 76) already used: $(grep -E 'GIC[^ ]* +76 ' /proc/interrupts | tr -s ' ')"
+    else
+        ok "SPI 44 (hwirq 76) unused"
+    fi
+    l=$(kgrep -o 'qcom_scm: convention.*' | head -1)
+    [ -n "$l" ] && ok "qcom_scm: $l" || bad "no qcom_scm convention line in the kernel log or this boot's journal"
+    if kgrep -q -E 'TrustZone secure page-table pool at .* = 0'; then
+        ok "msm set TrustZone's secure page-table pool this boot (needed by restore_sec_cfg)"
+    else
+        bad "no 'TrustZone secure page-table pool at ... = 0' line from msm this boot (GPU not probed?): restore_sec_cfg(0) would likely fail"
+    fi
+    if [ -f $FW ]; then
+        s=$(sha256sum $FW | cut -d' ' -f1)
+        [ "$s" = $FW_SHA ] && ok "firmware $FW ($(stat -c %s $FW) bytes, sha256 matches)" || bad "firmware $FW sha256 $s, expected $FW_SHA"
+    else
+        bad "firmware $FW missing (copying it is a staging step that needs the user's OK)"
+    fi
+    for m in lumia-venus-core lumia-venus-dec lumia-venus-enc; do
+        f=$VENUS_DIR/$m.ko
+        if [ -f $f ]; then
+            v=$(modinfo -F vermagic $f 2>/dev/null)
+            case $v in "$KREL "*) ok "$f (vermagic $v)";; *) bad "$f vermagic '$v'";; esac
+        else
+            bad "$f missing"
+        fi
+    done
+    if [ -f $VENUS_DIR/SHA256SUMS ]; then
+        (cd $VENUS_DIR && sha256sum --quiet --ignore-missing -c SHA256SUMS 2>/dev/null) && ok "modules match $VENUS_DIR/SHA256SUMS" || bad "modules differ from $VENUS_DIR/SHA256SUMS"
+    fi
+    for m in mc videodev v4l2-mem2mem videobuf2-common videobuf2-v4l2 videobuf2-memops videobuf2-dma-contig mdt_loader; do
+        modinfo -n $m > /dev/null 2>&1 && ok "module $m available" || bad "module $m not found"
+    done
+    # Reserved (CMA) memory drivers can still get: count - used of the largest area (debugfs pages, as lumia-cma-watch
+    # reads them). CmaFree in /proc/meminfo also counts the movable program pages lent into the area, which the kernel
+    # moves out when a driver allocates, so it is only a note (2026-12-19: CmaFree 68 MiB while 448 MiB were free).
+    ca=; cn=0; ps=$(getconf PAGESIZE 2>/dev/null || echo 4096)
+    for a in /sys/kernel/debug/cma/*/; do
+        read -r n < "${a}count" 2>/dev/null || continue
+        [ "${n:-0}" -gt $cn ] && { cn=$n; ca=$a; }
+    done
+    if [ -n "$ca" ] && read -r cu < "${ca}used" 2>/dev/null; then
+        cf=$(( (cn - cu) * ps / 1024 ))
+        [ $cf -ge 131072 ] && ok "reserved memory free for drivers: $((cf / 1024)) MiB of $((cn * ps / 1048576)) MiB (area $(basename $ca))" ||
+            bad "reserved memory free for drivers: $((cf / 1024)) MiB (< 128 MiB)"
+    else
+        bad "no readable CMA area under /sys/kernel/debug/cma"
+    fi
+    note "CmaFree $(awk '/^CmaFree:/ {print int($2 / 1024)}' /proc/meminfo) MiB (counts program pages lent into the area)"
+    for t in ffmpeg v4l2-ctl mpv; do command -v $t > /dev/null && ok "$t present" || bad "$t missing"; done
+    for d in h264_v4l2m2m hevc_v4l2m2m vp8_v4l2m2m vp9_v4l2m2m mpeg2_v4l2m2m mpeg4_v4l2m2m; do
+        ffmpeg -hide_banner -decoders 2>/dev/null | grep -q -w $d && ok "ffmpeg decoder $d" || note "ffmpeg has no $d"
+    done
+    echo "check: $FAILS failure(s)"
+    logsync
+    if [ $FAILS = 0 ]; then echo "$BOOT_ID" > $MARK_CHECK; return 0; fi
+    rm -f $MARK_CHECK
+    return 1
+}
+
+# ------------------------------------------------------------------------------------------------ load (hardware)
+actions() {
+    cat <<'EOF'
+"load" would do, in this order (VENUS-DESIGN.md "Hardware actions"):
+ 1. modprobe the distro media modules (mc, videodev, v4l2-mem2mem, videobuf2-*, mdt_loader);
+ 2. insmod lumia-venus-core.ko: applies the venus DT overlay; the probe then
+    - turns on VENUS_GDSC, VENUS_CORE0_GDSC, VENUS_CORE1_GDSC (the core GDSCs go to hardware control);
+    - sets venus0_vcodec0 to 133.33 MHz: the clock framework writes the video clock source at MMCC 0x1000/0x1004
+      (CMD/CFG = GPLL0 / 4.5; GPLL0 already runs the MMSS AXI clock), then enables the six venus clocks (no PLL change);
+    - clears bit 0 of 0xfdce0004 (WRAPPER_CLOCK_CONFIG);
+    - TrustZone restore_sec_cfg(0, 0) (venus SMMU, new on this phone); stops unless it returns 0;
+    - reads venus SMMU context bank 0 (0xfdc8c000 SCTLR, +0x30 TTBCR, +0x58 FSR); stops if SCTLR.M = 1;
+    - TrustZone PAS: is-available, PAS_IS_SUPPORTED(9), init_image(9), mem_setup(9, 0x0e200000, 0x4ff020),
+      copies the firmware segments into 0x0e200000 (reserved, no-map), auth_and_reset(9) (starts the ARM9);
+    - venus registers: 5 presets, HFI queue/SFR addresses (CMA, physical), interrupt mask, ARGs, CTRL_INIT;
+    - HFI messages: SYS_INIT, image version, default properties, one session init/deinit per codec;
+    - keeps Venus powered (lumia_hold=1) until rmmod or reboot; system sleep is refused meanwhile;
+ 3. insmod lumia-venus-dec.ko and lumia-venus-enc.ko (V4L2 nodes), then v4l2-ctl format queries.
+Not done: PMIC writes, RPM votes, SMMU global registers, OCMEM, MEM_PROTECT_VIDEO_VAR, set_remote_state, PLL changes.
+At rmmod or reboot: TrustZone PAS shutdown(9), clocks and GDSCs off.
+EOF
+}
+
+KFPID=
+KFIFO=/run/lumia-venus-kmsg.$$
+kfollow_start() {	# every new kernel line straight into the log file and fsynced (kept up to a hang)
+    local follow=-w
+    dmesg --help 2>&1 | grep -q -- --follow-new && follow=-W	# only new lines (util-linux >= 2.37)
+    mkfifo $KFIFO || return
+    dmesg $follow > $KFIFO &
+    KFPID=$!	# dmesg itself: the only process kfollow_stop stops
+    while IFS= read -r l; do mark "  k: $l"; done < $KFIFO &
+}
+kfollow_stop() {
+    [ -n "$KFPID" ] && kill $KFPID 2>/dev/null
+    KFPID=
+    sleep 0.3
+    rm -f $KFIFO
+}
+trap kfollow_stop EXIT
+
+find_nodes() {	# sets DEC and ENC to /dev/videoN of the venus decoder/encoder
+    DEC=; ENC=
+    for d in /sys/class/video4linux/video*; do
+        [ -e $d/name ] || continue
+        case $(cat $d/name) in
+            qcom-venus-decoder) DEC=/dev/$(basename $d);;
+            qcom-venus-encoder) ENC=/dev/$(basename $d);;
+        esac
+    done
+}
+
+load() {
+    FAILS=0
+    step "load"
+    if [ "$APPROVED" != approved ]; then
+        actions
+        echo "not started: run 'lumia-venus-test load approved' once these actions are approved"
+        return 2
+    fi
+    [ "$(cat $MARK_CHECK 2>/dev/null)" = "$BOOT_ID" ] || { echo "run 'lumia-venus-test check' first (must pass this boot)"; return 1; }
+    loaded && { echo "lumia-venus-core is already loaded this boot"; return 1; }
+    actions
+    echo "core options: ${COREOPT:-(defaults)}"
+    for m in mc videodev v4l2-mem2mem videobuf2-common videobuf2-v4l2 videobuf2-memops videobuf2-dma-contig mdt_loader; do
+        modprobe $m || bad "modprobe $m"
+    done
+    [ $FAILS = 0 ] || return 1
+    k0=$(kcount)
+    logsync
+    sync
+    kfollow_start
+    sleep 0.5
+    mark "-- insmod lumia-venus-core.ko $COREOPT $DYNDBG ($(up) s): GDSCs, clocks, TrustZone restore_sec_cfg(0) and PAS 9 follow"
+    insmod $VENUS_DIR/lumia-venus-core.ko $COREOPT "$DYNDBG"; rc=$?
+    sleep 1
+    mark "-- insmod lumia-venus-core rc=$rc ($(up) s)"
+    if [ $rc != 0 ] || ! klines $k0 | grep -q 'lumia: probe done'; then
+        kfollow_stop
+        bad "lumia-venus-core: no successful probe"
+        klines $k0 | grep -i -E 'venus|qcom_scm|mdt|pas' | sed 's/^/  k: /' | tail -n 60
+        cat /sys/kernel/debug/devices_deferred 2>/dev/null | sed 's/^/  deferred: /'
+        if loaded; then
+            rmmod lumia_venus_core && echo "-- rmmod lumia-venus-core (overlay removed) rc=0" || echo "-- rmmod lumia-venus-core failed"
+        fi
+        logsync
+        return 1
+    fi
+    for m in lumia-venus-dec lumia-venus-enc; do
+        o=; [ $m = lumia-venus-dec ] && o=$DYNDBG	# the encoder has no debug lines
+        insmod $VENUS_DIR/$m.ko ${o:+"$o"}; rc=$?
+        echo "-- insmod $m $o rc=$rc"
+        [ $rc = 0 ] || bad "insmod $m"
+    done
+    sleep 1
+    kfollow_stop
+    find_nodes
+    [ -n "$DEC" ] && ok "decoder node $DEC" || bad "no qcom-venus-decoder video node"
+    [ -n "$ENC" ] && ok "encoder node $ENC" || note "no qcom-venus-encoder video node"
+    for n in $DEC $ENC; do
+        echo "-- v4l2-ctl -d $n (read-only queries)"
+        timeout 20 v4l2-ctl -d $n -D --list-formats-out --list-formats 2>&1 | sed 's/^/  /'
+    done
+    if [ -n "$DEC" ] && timeout 20 v4l2-ctl -d $DEC --list-formats-out 2>/dev/null | grep -q "'H264'"; then
+        ok "decoder lists H.264"
+    else
+        bad "decoder does not list H.264"
+    fi
+    echo "venus clocks now:"
+    for c in $CLKS vcodec0_clk_src; do
+        d=/sys/kernel/debug/clk/$c; [ -d $d ] && echo "  $c: enable count $(cat $d/clk_enable_count), rate $(cat $d/clk_rate)"
+    done
+    for g in $GDSCS; do echo "  $g: $(cat /sys/kernel/debug/pm_genpd/$g/current_state 2>/dev/null)"; done
+    # The driver sets the lowest table rate at power-up (133.33 MHz, also with lumia_fast=1); the clock framework
+    # recalculates it from the RCG's CFG register after the write. Video test 2 read 0 Hz here and decoding stalled.
+    r=$(cat /sys/kernel/debug/clk/venus0_vcodec0_clk/clk_rate 2>/dev/null)
+    if [ -n "$r" ] && [ "$r" -ge 133000000 ] && [ "$r" -le 133500000 ]; then
+        ok "Venus core clock $r Hz (source $(cat /sys/kernel/debug/clk/vcodec0_clk_src/clk_parent 2>/dev/null))"
+    else
+        bad "Venus core clock '${r:-?}' Hz, expected 133.33 MHz: decoding would not run at the driver's clock"
+    fi
+    echo "load: $FAILS failure(s)"
+    logsync
+    if [ $FAILS = 0 ]; then echo "$BOOT_ID" > $MARK_LOAD; return 0; fi
+    return 1
+}
+
+# ------------------------------------------------------------------------------------------------ decode
+# codec: v4l2 fourcc, hardware decoder, software decoder, encoder arguments, bit-exact (1) or PSNR (0)
+# (MPEG-4 Part 2 is not in the list: it has its own stage, run last, see mpeg4())
+CODECS="H264:h264_v4l2m2m:h264:1 HEVC:hevc_v4l2m2m:hevc:1 VP80:vp8_v4l2m2m:vp8:1 VP90:vp9_v4l2m2m:vp9:1 MPG2:mpeg2_v4l2m2m:mpeg2video:0"
+encargs() {
+    case $1 in
+        H264) echo "-c:v libx264 -preset veryfast -pix_fmt yuv420p -g 30";;
+        HEVC) echo "-c:v libx265 -preset ultrafast -pix_fmt yuv420p -x265-params log-level=error";;
+        VP80) echo "-c:v libvpx -deadline realtime -cpu-used 8 -b:v 3M -pix_fmt yuv420p";;
+        VP90) echo "-c:v libvpx-vp9 -deadline realtime -cpu-used 8 -row-mt 1 -b:v 3M -pix_fmt yuv420p";;
+        MPG2) echo "-c:v mpeg2video -q:v 3 -pix_fmt yuv420p";;
+        MPG4) echo "-c:v mpeg4 -q:v 3 -pix_fmt yuv420p";;
+    esac
+}
+mkclip() {	# fourcc width height seconds -> path
+    local f=$WORK/$1-$2x$3-$4s.mkv
+    [ -s $f ] || timeout 300 ffmpeg -hide_banner -v error -y -f lavfi -i testsrc2=size=$2x$3:rate=30 -t $4 $(encargs $1) $f || return 1
+    echo $f
+}
+# Every decoded frame goes into the list: framemd5 is a variable-frame-rate muxer, so by default ffmpeg drops or repeats
+# frames by timestamp, which can hide or invent differences (video test 2 counted 35 of 90 frames). PASSTHRU is set in
+# decode(): -fps_mode passthrough, or -vsync passthrough on an ffmpeg older than 5.1.
+PASSTHRU=
+md5s() {	# decoder clip width height out [decoder options] -> out.framemd5 (stream, dts, pts, duration, size, md5 per
+	# frame, cropped to the clip size, as yuv420p), out.md5 (the md5 column), out.err (ffmpeg's messages); returns
+	# ffmpeg's rc
+    local rc
+    timeout 180 ffmpeg -hide_banner -nostdin -nostats -v ${VLEVEL:-info} -y ${6:-} -c:v $1 -i $2 -vf "crop=$3:$4:0:0,format=yuv420p" \
+        $PASSTHRU -f framemd5 $5.framemd5 2> $5.err; rc=$?
+    awk -F', *' '/^#/ {next} NF >= 6 {print $NF}' $5.framemd5 > $5.md5 2>/dev/null || : > $5.md5
+    return $rc
+}
+nth() { grep -v '^#' $1 2>/dev/null | sed -n "${2}p"; }	# framemd5 file, frame number (1-based) -> that frame's line
+compare() {	# fourcc hwdec swdec exact clip width height [tag suffix] [hardware decoder options]
+    local tag=$1-$6x$7${8:+-$8} hw sw rc nh ns nd lead found psnr k1 kv
+    hw=$SAVE/$tag-hw; sw=$SAVE/$tag-sw
+    k1=$(kcount)
+    VLEVEL=${HWLEVEL:-info} md5s $2 $5 $6 $7 $hw "${9:-}"; rc=$?
+    md5s $3 $5 $6 $7 $sw
+    nh=$(wc -l < $hw.md5); ns=$(wc -l < $sw.md5)
+    [ $rc = 0 ] || echo "    hardware ffmpeg rc=$rc$([ $rc = 124 ] && echo ' (killed after 180 s)')"
+    grep 'buffers initialized' $hw.err | sed 's/^/    hw: /'
+    grep -i -E 'error|warn|timed out|fail|invalid|corrupt' $hw.err | head -n 12 | sed 's/^/    hw: /'
+    nd=$(paste -d' ' $hw.md5 $sw.md5 | awk '$1 != $2' | wc -l)
+    lead=$(paste -d' ' $hw.md5 $sw.md5 | awk '$1 != $2 {exit} {n++} END {print n + 0}')
+    found=$(awk 'NR == FNR {s[$1] = 1; next} ($1 in s) {n++} END {print n + 0}' $sw.md5 $hw.md5)
+    echo "    $tag: hardware $nh frames, software $ns; the first $lead match in order;" \
+         "$found of the $nh hardware frames occur somewhere in the software list"
+    if [ "$nd" != 0 ] && [ "$lead" -lt "$nh" ]; then
+        echo "    first difference, frame $((lead + 1)) (stream, dts, pts, duration, size, md5):"
+        echo "      hw: $(nth $hw.framemd5 $((lead + 1)))"
+        echo "      sw: $(nth $sw.framemd5 $((lead + 1)))"
+    fi
+    # the firmware repeats its version banner (VenusHostDriver_SetSysProperty) at every session: left out here
+    kv=$(klines $k1 | grep -i venus | grep -v 'VenusHostDriver_SetSysProperty')
+    [ -n "$kv" ] && { echo "    kernel: $(echo "$kv" | wc -l) venus line(s) during $tag (version banner left out), first 15:"; echo "$kv" | head -n 15 | sed 's/^/    k: /'; }
+    sync $hw.* $sw.* 2>/dev/null
+    if [ $4 = 1 ]; then
+        [ "$nh" = "$ns" ] && [ "$nh" -gt 0 ] && [ "$nd" = 0 ] && ok "$tag: $nh frames, bit-exact with software" ||
+            bad "$tag: hardware $nh frames, software $ns, $nd differing lines"
+    else
+        psnr=$(timeout 180 ffmpeg -hide_banner -nostdin -c:v $2 -i $5 -c:v $3 -i $5 \
+            -lavfi "[0:v]crop=$6:$7:0:0,format=yuv420p[a];[1:v]format=yuv420p[b];[a][b]psnr" -f null - 2>&1 |
+            grep -o 'average:[0-9.inf]*' | tail -1 | cut -d: -f2)
+        echo "    $1: hardware $nh frames, software $ns, $nd frames not bit-identical, PSNR average ${psnr:-?} dB"
+        case $psnr in inf) ok "$1 $6x$7: identical (PSNR inf)";;
+            [4-9][0-9]*|[1-9][0-9][0-9]*) [ "$nh" = "$ns" ] && ok "$1 $6x$7: PSNR $psnr dB (>= 40)" || bad "$1 $6x$7: frame counts differ";;
+            *) bad "$1 $6x$7: PSNR ${psnr:-?} dB";;
+        esac
+    fi
+}
+bench() {	# decoder clip -> one line with ffmpeg's -benchmark result
+    timeout 180 ffmpeg -hide_banner -nostdin -benchmark -c:v $1 -i $2 $PASSTHRU -f null - 2>&1 | grep -E '^bench:|frame=' | tr '\r' '\n' | grep -E 'bench|frame=' | tail -2 | tr '\n' ' '
+}
+
+# Video test 10 (2026-12-20): cached decoded-frame buffers (lumia-venus-dec lumia_dec_cached, read at every REQBUFS)
+# and mpv on the screen. On the first boot with video at boot, mpv's GPU output crashed in Mesa (GL timer queries;
+# /etc/drirc now hides them from mpv) and, with them hidden, dropped 195 of 450 1080p frames while the decoder dropped
+# none: reading every frame out of the uncached capture buffers cost 25.8 s CPU for 450 frames (0.9 s without).
+# readout: ffmpeg's hardware decoder with every frame written to /dev/null as raw video (mpv's v4l2m2m-copy reads
+# every frame the same way), buffers cached, then uncached. screen: the /etc/drirc check, then mpv full screen as the
+# desktop user with /etc/mpv/mpv.conf (hardware decoding), cached, then uncached; a small mpv script prints the
+# frames dropped by the output and by the decoder at the end of the file. lumia_dec_cached is set back to 1 after.
+DECPAR=/sys/module/lumia_venus_dec/parameters/lumia_dec_cached
+setcached() { echo $1 > $DECPAR 2>/dev/null; }
+readout() {	# clip (H.264 1920x1080, 300 frames)
+    local c w u s rc n res U0= U1=
+    [ -w $DECPAR ] || { note "lumia-venus-dec has no lumia_dec_cached (older module): read-out comparison skipped"; return 0; }
+    echo "-- decoded-frame read-out: H.264 1920x1080, ffmpeg h264_v4l2m2m -> raw video -> /dev/null ($(up) s)"
+    for c in 1 0; do
+        setcached $c
+        res=$( { TIMEFORMAT='%R %U %S'; time timeout 180 ffmpeg -hide_banner -nostdin -c:v h264_v4l2m2m \
+            -i $1 -f rawvideo -y /dev/null > /dev/null 2> $SAVE/readout-cached$c.err; } 2>&1; echo " $?")
+        read -r w u s rc <<< "$(echo $res)"	# "wall user system" from time, then ffmpeg's exit code
+        n=$(tr '\r' '\n' < $SAVE/readout-cached$c.err | grep -o 'frame= *[0-9][0-9]*' | tail -n 1 | tr -dc 0-9)
+        echo "    $([ $c = 1 ] && echo cached || echo uncached): ffmpeg rc=$rc, ${n:-?} frames, $w s wall, $u s user, $s s system CPU"
+        [ "$rc" = 0 ] && [ "${n:-0}" -ge 300 ] || { bad "read-out run (lumia_dec_cached=$c): rc $rc, ${n:-?} frames (want 300)"; continue; }
+        [ $c = 1 ] && U1=$u || U0=$u
+    done
+    setcached 1
+    [ -n "$U1" ] && [ -n "$U0" ] || return 0
+    if awk -v a="$U1" -v b="$U0" 'BEGIN { exit !(a * 2 < b) }'; then
+        ok "cached read-out: $U1 s user CPU against $U0 s uncached ($(awk -v a="$U1" -v b="$U0" 'BEGIN { printf "%.1f", b / (a > 0.01 ? a : 0.01) }') times less)"
+    else
+        bad "cached read-out not faster: $U1 s user CPU against $U0 s uncached"
+    fi
+}
+screen() {	# clip (H.264 1920x1080, 300 frames)
+    local XA U a b c out rc st tm vo dd pc
+    XA=$(ls /home/*/.Xauthority 2>/dev/null | head -n 1)
+    { [ -n "$XA" ] && pgrep -x Xorg > /dev/null; } || { note "no X desktop: mpv on the screen skipped"; return 0; }
+    U=$(stat -c %U "$XA")
+    echo "-- mpv on the screen as $U: H.264 1920x1080, 10 s, full screen ($(up) s)"
+    if command -v glxinfo > /dev/null; then	# /etc/drirc applies to programs named mpv: a copy of glxinfo named mpv
+        mkdir -p $WORK/bin && cp "$(command -v glxinfo)" $WORK/bin/mpv
+        a=$(runuser -u $U -- env DISPLAY=:0 XAUTHORITY=$XA $WORK/bin/mpv 2>/dev/null | grep -o -E 'GL_(ARB|EXT)_(disjoint_)?timer_query' | wc -l)
+        b=$(runuser -u $U -- env DISPLAY=:0 XAUTHORITY=$XA glxinfo 2>/dev/null | grep -o -E 'GL_(ARB|EXT)_(disjoint_)?timer_query' | wc -l)
+        rm -f $WORK/bin/mpv
+        if [ "$a" = 0 ] && [ "$b" -gt 0 ]; then ok "/etc/drirc: Mesa hides the GL timer queries from mpv (glxinfo $b, mpv 0)"
+        else bad "/etc/drirc not in effect: GL timer queries for mpv $a, for glxinfo $b"; fi
+    else
+        note "glxinfo missing: /etc/drirc not checked"
+    fi
+    cat > $WORK/lumiastats.lua <<'LUA'
+mp.add_hook("on_unload", 50, function()
+  local p = function(n) return tostring(mp.get_property(n)) end
+  print("LUMIASTATS hwdec=" .. p("hwdec-current") .. " vo_drops=" .. p("frame-drop-count") .. " dec_drops=" ..
+        p("decoder-frame-drop-count") .. " delayed=" .. p("vo-delayed-frame-count"))
+end)
+LUA
+    chmod 644 $WORK/lumiastats.lua
+    for c in 1 0; do
+        if [ ! -w $DECPAR ]; then [ $c = 0 ] && break; else setcached $c; fi
+        out=$( { TIMEFORMAT='TIME %R s wall, %U s user, %S s system CPU'; time runuser -u $U -- env DISPLAY=:0 XAUTHORITY=$XA \
+            timeout 60 mpv --fs --no-audio --script=$WORK/lumiastats.lua --msg-level=all=warn,lumiastats=info $1 2>&1; } 2>&1 )
+        rc=$?
+        echo "$out" > $SAVE/mpv-screen-cached$c.txt
+        st=$(echo "$out" | grep -o 'LUMIASTATS.*' | tail -n 1); tm=$(echo "$out" | grep -o 'TIME .*' | tail -n 1)
+        vo=$(echo "$st" | sed -n 's/.*vo_drops=\([0-9]*\).*/\1/p'); dd=$(echo "$st" | sed -n 's/.*dec_drops=\([0-9]*\).*/\1/p')
+        echo "    $([ $c = 1 ] && echo cached || echo uncached): mpv rc=$rc, ${st#LUMIASTATS }, ${tm#TIME }"
+        if [ $rc != 0 ]; then
+            bad "mpv on the screen ($([ $c = 1 ] && echo cached || echo uncached)) exited with rc $rc$([ $rc -gt 128 ] && echo " (signal $((rc - 128)))")"
+            echo "$out" | grep -v -E 'LUMIASTATS|^TIME' | tail -n 5 | sed 's/^/    mpv: /'
+            continue
+        fi
+        case "$st" in *hwdec=v4l2m2m-copy*) ;; *) bad "mpv on the screen did not use the hardware decoder (${st:-no stats line})"; continue;; esac
+        [ $c = 1 ] || continue
+        pc=$(( ${vo:-300} * 100 / 300 ))
+        if [ "${vo:-300}" -le 15 ]; then ok "mpv on the screen (cached): ${vo} of 300 frames dropped ($pc %), decoder ${dd:-?}"
+        else note "mpv on the screen (cached): ${vo:-?} of 300 frames dropped ($pc %), decoder ${dd:-?} (first boot: 195 of 450 uncached)"; fi
+    done
+    setcached 1
+}
+
+need_load() { [ "$(cat $MARK_LOAD 2>/dev/null)" = "$BOOT_ID" ] && loaded || { echo "run 'lumia-venus-test load approved' first (this boot)"; return 1; }; }
+prep_dec() {	# SAVE (frame lists etc. next to the log), PASSTHRU, WORK (test clips)
+    mkdir -p $WORK
+    SAVE=${LOG%.txt}-frames
+    mkdir -p $SAVE || { bad "cannot create $SAVE"; return 1; }
+    PASSTHRU="-fps_mode passthrough"
+    ffmpeg -hide_banner -nostdin -v error -f lavfi -i testsrc2=size=64x64:rate=1 -frames:v 1 $PASSTHRU -f null - 2>/dev/null ||
+        PASSTHRU="-vsync passthrough"
+    echo "frame lists, ffmpeg messages and kernel lines: $SAVE (ffmpeg output option: $PASSTHRU)"
+    echo "$(bstate) at $(up) s"
+    templog_start
+}
+
+# VP8 (video tests 3-5): this firmware decodes VP8 wrongly once an input buffer is reused 16-17 frames later, and
+# bit-exactly with 20, 24 or 32 input buffers (300 frames with 32). Since video test 6 the decoder raises VP8 input
+# buffers to lumia_vp8_min_input (32): the VP8 runs use ffmpeg's defaults (it asks for 16), at 1280x720 and 1920x1080,
+# log at ffmpeg's debug level and check the granted count in its "buffers initialized" line (vp8_granted). vp8_more:
+#  10s:             a 10 s 1280x720 clip (300 frames, each input buffer reused about 9 times), ffmpeg's defaults;
+#  off-in20-cap32:  research run with the raise off (lumia_vp8_min_input=0), 20 input and 32 decoded-picture buffers:
+#                   bit-exact = about 20 input buffers suffice whatever the decoded-picture count; wrong = the input
+#                   count has to keep up with the decoded-picture count. Not counted as a failure either way.
+VP8MIN=/sys/module/lumia_venus_dec/parameters/lumia_vp8_min_input
+vp8_granted() {	# tag
+    local n
+    n=$(sed -n 's/.*output: VP80 \([0-9][0-9]*\) buffers initialized.*/\1/p' $SAVE/$1-hw.err | head -n 1)
+    if [ -n "$n" ] && [ "$n" -ge 20 ]; then ok "$1: ffmpeg asked for 16 VP8 input buffers and got $n"
+    else bad "$1: VP8 input buffers granted: ${n:-unknown} (want 20 or more)"; fi
+}
+vp8_more() {	# hwdec swdec width height
+    local clip old f0
+    if ! cool_enough "VP80 $3x$4 10 s"; then :
+    elif clip=$(mkclip VP80 $3 $4 10); then
+        HWLEVEL=debug compare VP80 $1 $2 1 $clip $3 $4 10s
+        vp8_granted VP80-$3x$4-10s
+    else
+        bad "VP80: making the 10 s test clip failed"
+    fi
+    logsync
+    if ! cool_enough "VP80 research run"; then :
+    elif [ -w $VP8MIN ] && clip=$(mkclip VP80 $3 $4 2); then
+        old=$(cat $VP8MIN); f0=$FAILS
+        echo 0 > $VP8MIN
+        echo "    lumia_vp8_min_input = $(cat $VP8MIN) for the next run (research run, not counted)"
+        HWLEVEL=debug compare VP80 $1 $2 1 $clip $3 $4 off-in20-cap32 "-num_output_buffers 20 -num_capture_buffers 32"
+        echo $old > $VP8MIN
+        echo "    lumia_vp8_min_input back to $(cat $VP8MIN)"
+        [ $FAILS != $f0 ] && { FAILS=$f0; note "the research run above is not counted as a failure"; }
+    else
+        bad "VP80: $VP8MIN not writable (lumia-venus-dec.ko older than video test 6?) or the 2 s clip is missing"
+    fi
+    logsync
+}
+
+decode() {
+    FAILS=0
+    step "decode"
+    need_load || return 1
+    find_nodes
+    [ -n "$DEC" ] || { bad "no decoder node"; return 1; }
+    prep_dec || return 1
+    k0=$(kcount)
+    fourccs=$(timeout 20 v4l2-ctl -d $DEC --list-formats-out 2>/dev/null | grep -o "'[A-Z0-9]\{4\}'" | tr -d "'" | tr '\n' ' ')
+    echo "decoder $DEC lists: $fourccs"
+    for e in $CODECS; do
+        IFS=: read -r fcc hwdec swdec exact <<< "$e"
+        case " $fourccs " in *" $fcc "*) ;; *) note "$fcc not listed by the decoder: skipped"; continue;; esac
+        ffmpeg -hide_banner -decoders 2>/dev/null | grep -q -w $hwdec || { note "ffmpeg has no $hwdec: $fcc skipped"; continue; }
+        echo "-- $fcc ($(up) s)"
+        sizes="1280 720 2"
+        [ $fcc = H264 ] && sizes="1280 720 3 1920 1080 2"
+        [ $fcc = VP80 ] && sizes="1280 720 2 1920 1080 2"
+        set -- $sizes
+        while [ $# -ge 3 ]; do
+            cool_enough "$fcc ${1}x$2" || { shift 3; continue; }
+            clip=$(mkclip $fcc $1 $2 $3) || { bad "$fcc: making the ${1}x$2 test clip failed"; shift 3; continue; }
+            if [ $fcc = VP80 ]; then
+                HWLEVEL=debug compare $fcc $hwdec $swdec $exact $clip $1 $2
+                vp8_granted $fcc-$1x$2
+                logsync
+                [ $1 = 1280 ] && vp8_more $hwdec $swdec $1 $2
+            else
+                compare $fcc $hwdec $swdec $exact $clip $1 $2
+                logsync
+            fi
+            shift 3
+        done
+    done
+    if cool_enough "speed and mpv" && clip=$(mkclip H264 1920 1080 2); then
+        echo "-- speed, H.264 1920x1080, 60 frames ($(up) s)"
+        echo "    hardware: $(bench h264_v4l2m2m $clip)"
+        echo "    software: $(bench h264 $clip)"
+        echo "-- mpv --hwdec=v4l2m2m-copy ($(up) s)"
+        out=$(timeout 120 mpv --no-config --vo=null --ao=null --hwdec=v4l2m2m-copy --frames=60 --msg-level=all=info,vd=v $clip 2>&1)
+        echo "$out" | grep -i -E 'hardware|hwdec|v4l2|decoder|error' | head -20 | sed 's/^/    /'
+        echo "$out" | grep -q -i 'Using hardware decoding' && ok "mpv uses the hardware decoder" || bad "mpv did not report hardware decoding"
+    fi
+    if cool_enough "read-out and mpv on the screen" && clip=$(mkclip H264 1920 1080 10); then
+        klines $k0 | grep -q 'decoder output queue: .*cached for the CPU (lumia_dec_cached)' &&
+            ok "the driver gave the comparisons above cached decoder output buffers" ||
+            note "no 'cached for the CPU' queue line: the comparisons above ran on uncached buffers (older module?)"
+        readout $clip
+        logsync
+        screen $clip
+        logsync
+    fi
+    kerrors $k0
+    klines $k0 > $SAVE/kernel.txt
+    echo "kernel lines since decode started: $(wc -l < $SAVE/kernel.txt) ($(grep -c -i venus $SAVE/kernel.txt) venus), in $SAVE/kernel.txt"
+    sync $SAVE/* 2>/dev/null
+    echo "decode: $FAILS failure(s)"
+    logsync
+    [ $FAILS = 0 ]
+}
+
+kerrors() {	# driver-side venus errors and kernel faults since kernel time $1. The firmware tags every message of its own
+	# "VFW_MSG <ERR>", its version banner included (video test 3), so VenusFW lines are counted, not taken as errors.
+    local e
+    e=$(klines $1 | grep -v 'VenusFW' |
+        grep -i -E 'venus.*(error|fail|timeout|refused)|Internal error|Oops|BUG:|SError|Unhandled fault|Unable to handle')
+    echo "    firmware messages (VenusFW, not counted as errors) since the stage started: $(klines $1 | grep -c 'VenusFW')"
+    if [ -n "$e" ]; then
+        bad "kernel log since the stage started:"
+        echo "$e" | sed 's/^/  k: /' | tail -n 40
+    else
+        ok "no venus driver errors or kernel faults in the kernel log"
+    fi
+}
+
+# ------------------------------------------------------------------------------------------------ encode
+# H.264 encode through Venus. Video tests 4-5: the setup stopped on the 8x8-transform property (not in the HFI 1xx
+# command set; not sent since test 6). Video test 6: the setup passed, then ffmpeg could not write a Matroska header
+# (its h264_v4l2m2m sets no SPS/PPS extradata). Since video test 7 the stream goes to a raw .h264 file (SPS/PPS
+# inline), 2 s each, kept in the frames folder. Checks per size: 60 frames decode in software, PSNR against the same
+# testsrc2 source (frames paired by index, timestamps not compared) >= 30 dB.
+# Video test 7: ffmpeg segfaulted at 1280x720 and 1920x1080 in memcpy under avcodec_send_frame, before any output.
+# Likely ffmpeg 5.1 copying (V4L2 format height) rows per plane, which Venus aligns to 32 (736 / 1088), out of frames
+# with 720 / 1080 rows. Video test 8: 1280x736 and 1920x1088 encode (ffmpeg rc 0, 60 frames each) and 1280x720 crashed
+# again, so the height theory holds; no longer run. But the streams had no SPS/PPS at all (60 slices, no NAL type 7 or
+# 8), so nothing could decode them: ffmpeg asks for separate headers and this firmware delivers none. Since video test 9
+# the driver puts SPS/PPS in front of every sync frame on HFI 1xx (lumia_enc_inband_hdr=1) and logs the first encoder
+# output buffers (size, offset, flags; CODECCONFIG = a separate header buffer). Each file's NAL units are listed (nals)
+# and SPS and PPS must come before the first frame. Last, a research run with lumia_enc_inband_hdr=0 (the upstream
+# behaviour) shows in the buffer log whether the firmware sends a separate header after all; not counted.
+ENCHDR=/sys/module/lumia_venus_enc/parameters/lumia_enc_inband_hdr
+nals() {	# .h264 file -> one line on its NAL units; rc 0: SPS and PPS before the first slice, 1: not, 2: no NAL units
+    python3 -I - "$1" <<'PYEOF'
+import collections, sys
+try:
+    d = open(sys.argv[1], 'rb').read()
+except OSError as e:
+    print('unreadable:', e)
+    sys.exit(2)
+types = []
+i = d.find(b'\x00\x00\x01')
+while 0 <= i < len(d) - 3:
+    types.append(d[i + 3] & 0x1f)
+    i = d.find(b'\x00\x00\x01', i + 3)
+if not types:
+    print('no NAL units in %d bytes' % len(d))
+    sys.exit(2)
+names = {1: 'slice', 5: 'IDR slice', 6: 'SEI', 7: 'SPS', 8: 'PPS', 9: 'AUD'}
+count = collections.Counter(types)
+idr = idr_hdr = 0
+sps = pps = False
+prev = None
+for t in types:
+    if t == 7:
+        sps = True
+    elif t == 8:
+        pps = True
+    elif t == 5 and prev != 5:
+        idr += 1
+        idr_hdr += sps and pps
+        sps = pps = False
+    elif t == 1:
+        sps = pps = False
+    prev = t
+first = next(k for k, t in enumerate(types) if t in (1, 5))
+head = types[:first]
+ok = 7 in head and 8 in head
+print('%d NAL units: %s; from the start: %s; IDR pictures %d, with SPS+PPS right before %d' % (
+    len(types), ', '.join('%s (%d) x%d' % (names.get(t, 'type'), t, n) for t, n in sorted(count.items())),
+    ' '.join(str(t) for t in types[:8]), idr, idr_hdr))
+sys.exit(0 if ok else 1)
+PYEOF
+}
+enc_one() {	# width height bitrate [tag suffix]
+    local tag=H264-enc-$1x$2${4:+-$4} out rc n psnr k1 nl nrc
+    out=$WORK/$tag.h264
+    k1=$(kcount)
+    echo "-- $tag, $3 bit/s ($(up) s, $(bstate))"
+    timeout 180 ffmpeg -hide_banner -nostdin -nostats -v info -y -f lavfi -i testsrc2=size=$1x$2:rate=30 -t 2 \
+        -pix_fmt nv12 -c:v h264_v4l2m2m -b:v $3 -f h264 $out 2> $SAVE/$tag.err; rc=$?
+    grep -i -E 'error|warn|fail|invalid|could not|timed out' $SAVE/$tag.err | head -n 12 | sed 's/^/    ffmpeg: /'
+    n=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 $out 2>/dev/null)
+    echo "    h264_v4l2m2m rc=$rc$([ $rc = 124 ] && echo ' (killed after 180 s)'), $(stat -c %s $out 2>/dev/null || echo 0) bytes," \
+         "${n:-0} frames decode in software (60 sent)"
+    echo "    stream: $(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,profile,level,width,height,pix_fmt \
+        -of csv=p=0 $out 2>/dev/null)"
+    nl=$(nals $out); nrc=$?
+    echo "    $nl"
+    case $nrc in
+        0) ok "$tag: SPS and PPS come before the first frame";;
+        1) bad "$tag: no SPS and PPS before the first frame (decoders cannot read the stream)";;
+        *) bad "$tag: no H.264 NAL units in the output";;
+    esac
+    if [ "$n" = 60 ]; then
+        ok "$tag: 60 frames decode in software"
+        psnr=$(timeout 180 ffmpeg -hide_banner -nostdin -v info -i $out -t 2 -f lavfi -i testsrc2=size=$1x$2:rate=30 \
+            -lavfi "[0:v]setpts=N/(30*TB),format=yuv420p[a];[1:v]setpts=N/(30*TB),format=yuv420p[b];[a][b]psnr" -f null - 2>&1 |
+            sed -n 's/.*PSNR y:.* average:\([0-9.]*\) .*/\1/p' | tail -n 1)
+        if [ -n "$psnr" ] && awk -v p="$psnr" 'BEGIN { exit !(p >= 30) }'; then ok "$tag: PSNR $psnr dB against the source (>= 30)"
+        else bad "$tag: PSNR ${psnr:-?} dB against the source (want 30 or more)"; fi
+    else
+        bad "$tag: ${n:-0} frames decode in software (want 60)"
+    fi
+    [ -s $out ] && cp $out $SAVE/
+    echo "    driver lines (lumia:) during $tag:"
+    klines $k1 | grep 'lumia:' | sed 's/^/  k: /' | tail -n 20
+    sync $SAVE/$tag.* 2>/dev/null
+}
+
+encode() {
+    FAILS=0
+    step "encode"
+    need_load || return 1
+    find_nodes
+    [ -n "$ENC" ] || { bad "no encoder node"; return 1; }
+    prep_dec || return 1
+    k0=$(kcount)
+    timeout 20 v4l2-ctl -d $ENC --list-formats 2>/dev/null | grep -q "'H264'" || { bad "encoder does not list H.264"; return 1; }
+    if [ -w $ENCHDR ]; then echo "lumia_enc_inband_hdr = $(cat $ENCHDR)"
+    else bad "$ENCHDR not writable (lumia-venus-enc.ko older than video test 9?)"; fi
+    cool_enough "H264-enc-1280x736" && enc_one 1280 736 4M
+    logsync
+    cool_enough "H264-enc-1920x1088" && enc_one 1920 1088 8M
+    logsync
+    if [ -w $ENCHDR ] && cool_enough "H264-enc-1280x736-separate"; then
+        old=$(cat $ENCHDR); f0=$FAILS
+        echo 0 > $ENCHDR
+        echo "    lumia_enc_inband_hdr = $(cat $ENCHDR) for the next run (research run, not counted)"
+        enc_one 1280 736 4M separate
+        echo $old > $ENCHDR
+        echo "    lumia_enc_inband_hdr back to $(cat $ENCHDR)"
+        [ $FAILS != $f0 ] && { FAILS=$f0; note "the research run above is not counted as a failure"; }
+    fi
+    logsync
+    kerrors $k0
+    logsync
+    [ $FAILS = 0 ]
+}
+
+# ------------------------------------------------------------------------------------------------ mpeg4 (last)
+# Video test 3: MPEG-4 Part 2 stopped the firmware with a fatal error (vbuffer.c:1203, right after "Internal buffers
+# set in codec specific functions"); with lumia_recover=0 Venus then stays stopped until reboot. So this runs last,
+# where a crash cannot hide other results.
+mpeg4() {
+    FAILS=0
+    step "mpeg4 (crashed the firmware in video tests 3 and 4)"
+    need_load || return 1
+    find_nodes
+    [ -n "$DEC" ] || { bad "no decoder node"; return 1; }
+    ffmpeg -hide_banner -decoders 2>/dev/null | grep -q -w mpeg4_v4l2m2m || { note "ffmpeg has no mpeg4_v4l2m2m: skipped"; return 0; }
+    prep_dec || return 1
+    k0=$(kcount)
+    if clip=$(mkclip MPG4 1280 720 2); then
+        compare MPG4 mpeg4_v4l2m2m mpeg4 0 $clip 1280 720
+    else
+        bad "MPG4: making the 1280x720 test clip failed"
+    fi
+    klines $k0 | grep -q 'Venus system error' && note "the firmware stopped (system error): Venus is unusable until reboot"
+    kerrors $k0
+    klines $k0 > $SAVE/kernel-mpeg4.txt
+    sync $SAVE/* 2>/dev/null
+    echo "mpeg4: $FAILS failure(s)"
+    logsync
+    [ $FAILS = 0 ]
+}
+
+# ------------------------------------------------------------------------------------------------ main
+# "all": check and load must pass; then decode and encode both run (each reports its own failures). MPEG-4 is left
+# out since video test 5: it crashed the firmware the same way in tests 3 and 4 ("lumia-venus-test mpeg4" runs it).
+rc=0
+case $STAGE in
+    check) check; rc=$?;;
+    load) load; rc=$?;;
+    decode) decode; rc=$?;;
+    encode) encode; rc=$?;;
+    mpeg4) mpeg4; rc=$?;;
+    all)
+        if [ "$APPROVED" != approved ]; then actions; echo "not started: 'lumia-venus-test all approved'"; rc=2
+        elif check && load; then
+            decode; rc=$?
+            encode || rc=1
+        else rc=1; fi;;
+    boot)	# lumia-venus-boot: the same check and load as the tests, nothing else
+        if [ "$APPROVED" != approved ]; then actions; echo "not started: 'lumia-venus-test boot approved'"; rc=2
+        elif check && load; then rc=0
+        else rc=1; fi;;
+esac
+templog_stop
+echo
+[ -n "$TLOG" ] && { tempsummary; echo "$(bstate) at the end; readings in $TLOG"; }
+[ $SKIPS = 0 ] || echo "$SKIPS heavy step(s) skipped: the battery stayed at $(dc $TEMP_STOP) C or above (not counted as failures)"
+echo "lumia-venus-test $STAGE: $([ $rc = 0 ] && echo PASS || echo "rc=$rc, see the failures above")$([ $SKIPS = 0 ] || echo ", $SKIPS step(s) skipped (battery hot)") at $(up) s; log $LOG"
+logsync
+exit $rc

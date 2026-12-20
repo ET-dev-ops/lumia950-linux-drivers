@@ -102,6 +102,23 @@ for f in a420_pm4.fw a420_pfp.fw; do
     [ -f $SRC/firmware/qcom/$f ] || { echo "missing firmware/qcom/$f" >&2; exit 1; }
     install -m 644 $SRC/firmware/qcom/$f usr/lib/firmware/qcom/$f
 done
+# Venus video decoder/encoder (scripts/build-venus.sh -> out/venus; approved 2026-12-20). lumia-display starts
+# lumia-venus-boot at every boot, which runs "lumia-venus-test boot approved" (check, then load) after the desktop;
+# D:\linux\novenus.flag turns that off. Firmware: the WOA package's qcvss8994.mbn, copied unchanged (the source
+# stays read-only; sha256 checked here and by the test).
+# Optional: without out/venus/SHA256SUMS both are left out.
+VENUS_FW_SRC="/mnt/c/Users/USER/Desktop/Lumia/Lumia 950/WOA.Deployer/Downloaded/DEVICE.SOC_QC899X.TALKMAN/Drivers/Graphics/DX/qcvss8994.mbn"
+VENUS_FW_SHA=958198390b55f0e1b0ee44bdbfd9b7da95ca2e0cac276b38a6809e09bd65a3cc
+if [ -f $OUT/venus/SHA256SUMS ]; then
+    (cd $OUT/venus && sha256sum --quiet -c SHA256SUMS) || { echo "out/venus differs from its SHA256SUMS" >&2; exit 1; }
+    [ "$(sha256sum "$VENUS_FW_SRC" 2>/dev/null | cut -d' ' -f1)" = $VENUS_FW_SHA ] ||
+        { echo "venus firmware missing or changed: $VENUS_FW_SRC" >&2; exit 1; }
+    mkdir -p usr/local/lib/lumia/venus usr/lib/firmware/qcom/msm8992/talkman
+    for f in lumia-venus-core.ko lumia-venus-dec.ko lumia-venus-enc.ko SHA256SUMS; do
+        install -m 644 $OUT/venus/$f usr/local/lib/lumia/venus/$f
+    done
+    install -m 644 "$VENUS_FW_SRC" usr/lib/firmware/qcom/msm8992/talkman/qcvss8994.mbn
+fi
 # GPU render test (lumia-gpu-test runs it): offscreen OpenGL ES 2 through Mesa on the GPU render node,
 # cross-built against the image's Mesa and glibc (sysroot = the read-only image rootfs).
 mkdir -p usr/local/bin

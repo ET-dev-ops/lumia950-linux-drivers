@@ -353,6 +353,23 @@ if [ -f $B/scanouttest.flag ]; then
     SCANOUTTEST=1
     echo "scanout safety net test armed (lumia-scanout-test; needs step 2: msm lumia_gpu_smmu=$SMMUMODE, on $SMMUON)"
 fi
+# Video decoder test (D:\linux\venus.flag, one boot; video test 2; user 2026-12-20 "Yes, with auto-run": the flag
+# is the approval for one run): lumia-venus-autorun waits for the desktop, then runs "lumia-venus-test all approved"
+# (check, load with TrustZone restore_sec_cfg(0, 0) and PAS id 9, decode; stops at the first failure), with the
+# desktop log. Logs: venus-*.txt, venusauto-*.txt.
+VENUSTEST=0
+if [ -f $B/venus.flag ]; then
+    rm -f $B/venus.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    VENUSTEST=1
+    echo "video decoder test armed (lumia-venus-autorun after the desktop)"
+fi
+# Video driver at every other boot (user 2026-12-20 "Enable at boot", "Yes, build it"): lumia-venus-boot loads it
+# after the desktop (the same check and load as the video tests). D:\linux\novenus.flag is the off switch: it is not
+# deleted here, so it stays in force until the user deletes it.
+VENUSBOOT=0
+if [ $VENUSTEST = 0 ]; then
+    if [ -f $B/novenus.flag ]; then echo "video driver not loaded at boot: novenus.flag"; else VENUSBOOT=1; fi
+fi
 [ $SMMUON = 1 ] && MSMOPT="$MSMOPT lumia_gpu_smmu=$SMMUMODE"	# test 8's 2 MiB alignment option is gone (msm #47 now counts only)
 # GPU test: the GPU becomes its own DRM device, so a GPU failure cannot take the display down. The GPU desktop
 # test keeps one device (display and GPU), as X with glamor and Mesa 22 need.
@@ -472,6 +489,15 @@ if [ $SCANOUTTEST = 1 ]; then
     systemd-run --unit=lumia-scanout-test --no-block /usr/local/sbin/lumia-scanout-test $B/logs
     echo "scanout safety net test started (rc=$?): scanout-*.txt"
 fi
+if [ $VENUSTEST = 1 ] && [ -d $B/logs ]; then
+    systemd-run --unit=lumia-venus-autorun --no-block /usr/local/sbin/lumia-venus-autorun $B/logs
+    echo "video decoder test started (rc=$?): after the desktop, about 10 min (venus-*.txt, venusauto-*.txt)"
+fi
+if [ $VENUSBOOT = 1 ]; then
+    VL=$B/logs; [ -d $VL ] || { VL=/var/log/lumia; mkdir -p $VL; }
+    systemd-run --unit=lumia-venus-boot --no-block /usr/local/sbin/lumia-venus-boot $VL
+    echo "video driver load started (rc=$?): after the desktop (venusboot-*.txt, venus-*.txt in $VL)"
+fi
 # GPU clock test (D:\linux\gpuclock.flag, one boot; frequency scaling, msm #39): lumia-gpuclock-test asks the RPM
 # for each vendor GPU level, measures the real clock and VDD_GFX, and ends with the boot's own request. The flag's
 # first word picks the mode: levels (test 1, the default), units (test 2), ocmem (test 3), scale, power or bus. GPU desktop only.
@@ -513,7 +539,7 @@ if [ -f $B/desklog.flag ]; then
     DESKLOG=1
     rm -f $B/desklog.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
 fi
-if [ $ok = 1 ] && [ -d $B/logs ] && { [ $DESKLOG = 1 ] || [ $GPUSMMU = 1 ] || [ $SCANOUTTEST = 1 ] || [ $GPUTEST = 1 ] || [ $PANELTEST = 1 ]; }; then
+if [ $ok = 1 ] && [ -d $B/logs ] && { [ $DESKLOG = 1 ] || [ $GPUSMMU = 1 ] || [ $SCANOUTTEST = 1 ] || [ $VENUSTEST = 1 ] || [ $GPUTEST = 1 ] || [ $PANELTEST = 1 ]; }; then
     systemd-run --unit=lumia-desktop-log --no-block /usr/local/sbin/lumia-desktop-log $B/logs 480
     echo "live desktop log started (rc=$?)"
 fi
