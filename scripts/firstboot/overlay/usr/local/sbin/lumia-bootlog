@@ -13,7 +13,7 @@ out="$dir/boot-$(date +%Y%m%d-%H%M%S).txt"
     echo "### pending jobs";     systemctl list-jobs --no-pager
     echo "### default target";   systemctl get-default
     echo "### display";          ls -l /dev/fb* /dev/dri 2>&1; cat /proc/fb
-    echo "### gpu iommu";        for p in lumia_gpu_smmu lumia_smmu_state lumia_smmu_powerups lumia_smmu_faults lumia_close_rewait lumia_scanout_live_kib lumia_scanout_fallbacks lumia_fb_refused; do
+    echo "### gpu iommu";        for p in lumia_gpu_smmu lumia_smmu_state lumia_smmu_powerups lumia_smmu_faults lumia_close_rewait lumia_close_keep lumia_close_shared lumia_close_kept lumia_close_kept_live lumia_scanout_live_kib lumia_scanout_fallbacks lumia_fb_refused; do
                                      printf '%s=%s ' $p "$(cat /sys/module/msm/parameters/$p 2>&1)"; done; echo
                                  grep -h -E '^(export|unset)' /etc/profile.d/lumia-gpu.sh 2>&1; ls /run/lumia-gmem-* 2>&1
                                  echo "reserved contiguous memory (lumia-cma-watch): $(cat /run/lumia-cma 2>&1)"

@@ -3684,3 +3684,258 @@ edit('msm_fb.c',
      '\t\t\tret = -EINVAL;\n'
      '\t\t\tgoto fail;\n'
      '\t\t}\n')
+
+# 52. GPU fix test 1 (2026-12-20; user: "Look into the GPU bug", then "Yes, build it"). Step 2 (#50) gave 2-3 GPU
+#     hangs a boot and a hang loop after a theme change (test 9 boot: 53 hangs, the offending task always Xorg, CB0
+#     translation faults, one address 14 times across 14 GPU restarts). The a4xx has no per-process VMs: every
+#     context uses the one GPU VM (msm_gpu_create_private_vm returns gpu->vm). msm_gem_close unmaps the closing
+#     handle's buffer from ctx->vm and frees its address range, although other handles (another process, through
+#     DRI3/dma-buf: Xorg and every client window) still use it, and userspace keeps a buffer's GPU address for the
+#     buffer's life (msm_gem_get_iova: "iovas are currently valid for the life of the object"; Mesa writes it into
+#     its command streams). The next submit maps the buffer again at a NEW address while the other process's
+#     command stream still has the old one. Under #31 the address was the physical one and came back the same, so
+#     this showed only with step 2.
+#     Fix (step 2, shared VM only): msm_gem_open/close count a buffer's open handles (lumia_handles); close
+#     decrements it under the VM and object locks and leaves the mapping in place while other handles remain. The
+#     last handle's close unmaps it as before (a VMA holds a GEM reference through its drm_gpuvm_bo, so the mapping
+#     must still go at the last close or the buffer is never freed); a context that never made a VM uses the shared
+#     one for that. lumia_close_keep (0644, default 1; 0 = upstream behaviour) switches it; lumia_close_shared
+#     (closes with other handles left), lumia_close_kept (mappings kept), lumia_close_kept_live (buffers holding a
+#     kept mapping now) count; the first 20 kept mappings are logged.
+#     Diagnostics: a ring of the GPU VM's last 4096 map/unmap operations (time, operation or unmap reason, range,
+#     process) filled from vm_log() (msm's own vm->log is kept only for userspace-managed VMs); at each reported
+#     SMMU fault (lumia_smmu_stop, at most 24 a boot) the CPU's copy of both page tables for the fault address and
+#     the ring entries covering it (newest 8) are logged.
+import re
+
+
+def tabs(s):
+    """Leading groups of 4 spaces -> tabs (the C blocks below are written with 4-space indents)."""
+    return '\n'.join(re.sub(r'^((?:    )+)', lambda m: '\t' * (len(m.group(1)) // 4), l) for l in s.split('\n'))
+
+
+LUMIA_CLOSE_KEEP = tabs(r'''
+/* Lumia patch #52: the a4xx has one GPU VM for every context, and userspace keeps a buffer's GPU address for the
+ * buffer's life. In step 2 a closed handle must not unmap a buffer that other handles (another process, through
+ * DRI3/dma-buf) still use: the mapping stays until the last handle goes. lumia_handles counts open handles and is
+ * decremented under the VM and object locks, so a handle opened meanwhile either keeps the mapping alive or finds
+ * it gone and gets a new address. */
+static bool lumia_close_keep = true;
+module_param(lumia_close_keep, bool, 0644);
+MODULE_PARM_DESC(lumia_close_keep, "Lumia #52 (step 2): a closed handle leaves the GPU mapping of a buffer that "
+         "other handles still use (0 = unmap it, as upstream does)");
+static atomic_t lumia_close_shared, lumia_close_kept, lumia_close_kept_live, lumia_close_kept_logged;
+static int lumia_close_cnt_get(char *buf, const struct kernel_param *kp)
+{
+    return scnprintf(buf, PAGE_SIZE, "%d\n", atomic_read((atomic_t *)kp->arg));
+}
+static const struct kernel_param_ops lumia_close_cnt_ops = { .get = lumia_close_cnt_get };
+module_param_cb(lumia_close_shared, &lumia_close_cnt_ops, &lumia_close_shared, 0444);
+module_param_cb(lumia_close_kept, &lumia_close_cnt_ops, &lumia_close_kept, 0444);
+module_param_cb(lumia_close_kept_live, &lumia_close_cnt_ops, &lumia_close_kept_live, 0444);
+
+static struct drm_gpuva *lookup_vma(struct drm_gem_object *obj, struct drm_gpuvm *vm);
+
+/* msm_gem_close, VM and object locked: drop this handle from the count; true if the buffer's mapping in the shared
+ * VM stays because other handles remain */
+static bool lumia_close_keeps(struct drm_gem_object *obj, struct drm_gpuvm *vm)
+{
+    struct msm_gem_object *msm_obj = to_msm_bo(obj);
+    int left = atomic_dec_return(&msm_obj->lumia_handles);
+    struct drm_gpuva *vma;
+
+    if (left < 0)
+        pr_warn_once("msm8992 GPU (#52): a buffer's handle count went below zero\n");
+    if (vm != lumia_gpu_phys_vm || lumia_smmu_on != 2)
+        return false;
+    if (left <= 0) {
+        if (msm_obj->lumia_kept) {
+            msm_obj->lumia_kept = false;
+            atomic_dec(&lumia_close_kept_live);
+        }
+        return false;
+    }
+    atomic_inc(&lumia_close_shared);
+    if (!READ_ONCE(lumia_close_keep))
+        return false;
+    vma = lookup_vma(obj, vm);
+    if (!vma)
+        return false;	/* not mapped in this VM: nothing to keep */
+    atomic_inc(&lumia_close_kept);
+    if (!msm_obj->lumia_kept) {
+        msm_obj->lumia_kept = true;
+        atomic_inc(&lumia_close_kept_live);
+    }
+    lumia_vmlog_add("keep", vma->va.addr, vma->va.range);
+    if (atomic_inc_return(&lumia_close_kept_logged) <= 20)
+        pr_info("msm8992 GPU (#52): %s[%d] closed its handle to a %llu KiB buffer that %d other handle%s still "
+            "use%s: its GPU mapping 0x%llx-0x%llx stays\n", current->comm, task_pid_nr(current),
+            vma->va.range >> 10, left, left == 1 ? "" : "s", left == 1 ? "s" : "",
+            vma->va.addr, vma->va.addr + vma->va.range);
+    return true;
+}
+''')
+edit('msm_gem.c',
+     'module_param_cb(lumia_close_rewait, &lumia_close_rewait_ops, NULL, 0444);\n',
+     'module_param_cb(lumia_close_rewait, &lumia_close_rewait_ops, NULL, 0444);\n' + LUMIA_CLOSE_KEEP)
+edit('msm_gem.c',
+     '\tmsm_gem_vma_get(obj);\n\tupdate_ctx_mem(file, obj->size);\n\treturn 0;\n',
+     '\tmsm_gem_vma_get(obj);\n\tupdate_ctx_mem(file, obj->size);\n'
+     '\tatomic_inc(&to_msm_bo(obj)->lumia_handles);\t/* Lumia #52 */\n\treturn 0;\n')
+edit('msm_gem.c',
+     'static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)\n{\n'
+     '\tstruct msm_context *ctx = file->driver_priv;\n\tstruct drm_exec exec;\n',
+     'static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)\n{\n'
+     '\tstruct msm_context *ctx = file->driver_priv;\n\tstruct drm_exec exec;\n'
+     '\tstruct drm_gpuvm *vm;\t/* Lumia #52 */\n')
+edit('msm_gem.c',
+     '\t * down the mappings of shared buffers in other contexts.\n\t */\n\tif (!ctx->vm)\n\t\treturn;\n',
+     '\t * down the mappings of shared buffers in other contexts.\n\t */\n'
+     '\tvm = ctx->vm;\n'
+     '\tif (!vm && lumia_smmu_on == 2 && !msm_context_is_vmbind(ctx))\t/* Lumia #52: the a4xx has one VM for all */\n'
+     '\t\tvm = lumia_gpu_phys_vm;\t/* contexts; the last handle of a kept mapping may be in one that never made it */\n'
+     '\tif (!vm) {\n'
+     '\t\tatomic_dec(&to_msm_bo(obj)->lumia_handles);\t/* Lumia #52 */\n'
+     '\t\treturn;\n'
+     '\t}\n')
+edit('msm_gem.c',
+     '\t * is closed (see msm_gem_vm_close())\n\t */\n\tif (msm_context_is_vmbind(ctx))\n\t\treturn;\n',
+     '\t * is closed (see msm_gem_vm_close())\n\t */\n\tif (msm_context_is_vmbind(ctx)) {\n'
+     '\t\tatomic_dec(&to_msm_bo(obj)->lumia_handles);\t/* Lumia #52 */\n'
+     '\t\treturn;\n'
+     '\t}\n')
+edit('msm_gem.c',
+     '\t\tmsm_gem_lock_vm_and_obj(&exec, obj, ctx->vm);\n\t\tif (ctx->vm != lumia_gpu_phys_vm ||\n',
+     '\t\tmsm_gem_lock_vm_and_obj(&exec, obj, vm);\t/* Lumia #52: vm, not ctx->vm */\n'
+     '\t\tif (vm != lumia_gpu_phys_vm ||\n')
+edit('msm_gem.c',
+     '\tput_iova_spaces(obj, ctx->vm, true, "close");\n\tdrm_exec_fini(&exec);     /* drop locks */\n}\n',
+     '\tif (!lumia_close_keeps(obj, vm))\t/* Lumia #52 */\n'
+     '\t\tput_iova_spaces(obj, vm, true, "close");\n\tdrm_exec_fini(&exec);     /* drop locks */\n}\n')
+edit('msm_gem.h',
+     '\tbool lumia_contig;\t/* Lumia #24: pages are one CMA block from lumia_phys_dev */\n',
+     '\tbool lumia_contig;\t/* Lumia #24: pages are one CMA block from lumia_phys_dev */\n'
+     '\tatomic_t lumia_handles;\t/* Lumia #52: open handles (msm_gem_open/close) */\n'
+     '\tbool lumia_kept;\t/* Lumia #52: a close left the shared-VM mapping for the other handles (object lock) */\n')
+edit('msm_gem.h',
+     'int lumia_fb_check(struct drm_gem_object *obj, phys_addr_t *phys, const char *where);\t/* Lumia #51 */\n',
+     'int lumia_fb_check(struct drm_gem_object *obj, phys_addr_t *phys, const char *where);\t/* Lumia #51 */\n'
+     'void lumia_vmlog_add(const char *op, u64 iova, u64 range);\t/* Lumia #52 */\n'
+     'void lumia_vmlog_fault(u64 far);\t/* Lumia #52 */\n')
+
+LUMIA_VMLOG = tabs(r'''/* Lumia patch #52: the GPU VM's last LUMIA_VMLOG_N map/unmap operations with time and process (msm's own vm->log is
+ * kept only for userspace-managed VMs), so that a GPU SMMU fault can be traced to the operation that left its
+ * address unmapped: lumia_vmlog_fault, called from the fault report in adreno_gpu.c. */
+#define LUMIA_VMLOG_N 4096
+static struct lumia_vmlog_ent {
+    u64 t;		/* local_clock(): the kernel log's time base */
+    u64 iova, range;
+    const char *op;	/* "map", the unmap reason ("close", "evict", "purge", "free", ...), or "keep" (#52) */
+    pid_t pid;
+    char comm[TASK_COMM_LEN];
+} lumia_vmlog[LUMIA_VMLOG_N];
+static u64 lumia_vmlog_n;	/* operations logged since the driver loaded */
+static DEFINE_SPINLOCK(lumia_vmlog_lock);
+
+void lumia_vmlog_add(const char *op, u64 iova, u64 range)
+{
+    struct lumia_vmlog_ent *e;
+    unsigned long flags;
+
+    spin_lock_irqsave(&lumia_vmlog_lock, flags);
+    e = &lumia_vmlog[lumia_vmlog_n++ % LUMIA_VMLOG_N];
+    e->t = local_clock();
+    e->iova = iova;
+    e->range = range;
+    e->op = op;
+    e->pid = task_pid_nr(current);
+    memcpy(e->comm, current->comm, sizeof(e->comm));
+    spin_unlock_irqrestore(&lumia_vmlog_lock, flags);
+}
+
+/* At a reported GPU SMMU fault: the logged operations whose range covers far, newest first (at most 8 printed) */
+void lumia_vmlog_fault(u64 far)
+{
+    static u64 last_page = U64_MAX, last_newest;
+    struct lumia_vmlog_ent hit[8];
+    u64 i, n, first, newest = 0, oldest_t = 0;
+    unsigned int k = 0, total = 0, j;
+    unsigned long flags;
+
+    spin_lock_irqsave(&lumia_vmlog_lock, flags);
+    n = lumia_vmlog_n;
+    first = n > LUMIA_VMLOG_N ? n - LUMIA_VMLOG_N : 0;
+    if (n)
+        oldest_t = lumia_vmlog[first % LUMIA_VMLOG_N].t;
+    for (i = n; i-- > first;) {
+        struct lumia_vmlog_ent *e = &lumia_vmlog[i % LUMIA_VMLOG_N];
+
+        if (far < e->iova || far - e->iova >= e->range)
+            continue;
+        if (!total++)
+            newest = i + 1;
+        if (k < ARRAY_SIZE(hit))
+            hit[k++] = *e;
+    }
+    spin_unlock_irqrestore(&lumia_vmlog_lock, flags);
+
+    if (far >> PAGE_SHIFT == last_page && newest == last_newest) {
+        pr_info("msm8992 GPU SMMU (#52): 0x%llx: no map or unmap of this page since the last report\n", far);
+        return;
+    }
+    last_page = far >> PAGE_SHIFT;
+    last_newest = newest;
+    if (!total) {
+        pr_info("msm8992 GPU SMMU (#52): 0x%llx: none of the last %llu GPU map/unmap operations (since %llu.%06llu) "
+            "covers it\n", far, n - first, oldest_t / NSEC_PER_SEC, (oldest_t % NSEC_PER_SEC) / NSEC_PER_USEC);
+        return;
+    }
+    pr_info("msm8992 GPU SMMU (#52): 0x%llx: %u of the last %llu GPU map/unmap operations cover it, newest first:\n",
+        far, total, n - first);
+    for (j = 0; j < k; j++)
+        pr_info("msm8992 GPU SMMU (#52):   [%5llu.%06llu] %s 0x%llx-0x%llx (%llu KiB) by %s[%d]\n",
+            hit[j].t / NSEC_PER_SEC, (hit[j].t % NSEC_PER_SEC) / NSEC_PER_USEC, hit[j].op, hit[j].iova,
+            hit[j].iova + hit[j].range, hit[j].range >> 10, hit[j].comm, hit[j].pid);
+}
+
+''')
+edit('msm_gem_vma.c',
+     '#include "linux/sync_file.h"\n',
+     '#include "linux/sync_file.h"\n#include <linux/sched/clock.h>\t/* Lumia #52: local_clock */\n')
+edit('msm_gem_vma.c',
+     'static void\nvm_log(struct msm_gem_vm *vm, const char *op, uint64_t iova, uint64_t range, int queue_id)\n{\n',
+     LUMIA_VMLOG +
+     'static void\nvm_log(struct msm_gem_vm *vm, const char *op, uint64_t iova, uint64_t range, int queue_id)\n{\n')
+edit('msm_gem_vma.c',
+     '\tvm_dbg("%s:%p:%d: %016llx %016llx", op, vm, queue_id, iova, iova + range);\n',
+     '\tvm_dbg("%s:%p:%d: %016llx %016llx", op, vm, queue_id, iova, iova + range);\n'
+     '\n'
+     '\tif (lumia_gpu_phys_vm && &vm->base == lumia_gpu_phys_vm)\t/* Lumia #52 */\n'
+     '\t\tlumia_vmlog_add(op, iova, range);\n')
+
+LUMIA_SMMU_EXPLAIN = tabs(r'''/* Lumia patch #52: at a reported fault, what the CPU's copy of both page tables holds for the fault address, then the
+ * GPU VM's logged map/unmap operations that cover it (msm_gem_vma.c). At most 24 reports a boot. */
+static atomic_t lumia_fault_reports;
+static void lumia_smmu_explain(int cb, u64 far)
+{
+    u64 pu = 0, pp = 0;
+
+    if (atomic_inc_return(&lumia_fault_reports) > 24)
+        return;
+    if (lumia_smmu.ops)
+        pu = lumia_smmu.ops->iova_to_phys(lumia_smmu.ops, far);
+    if (lumia_smmu.ops_priv)
+        pp = lumia_smmu.ops_priv->iova_to_phys(lumia_smmu.ops_priv, far);
+    pr_info("msm8992 GPU SMMU (#52): fault in CB%d at 0x%llx: CPU page tables map it to user 0x%llx, priv 0x%llx "
+        "(0 = not mapped)\n", cb, far, pu, pp);
+    lumia_vmlog_fault(far);
+}
+
+''')
+edit('adreno/adreno_gpu.c',
+     '/* Read, log and clear both banks\' fault status',
+     LUMIA_SMMU_EXPLAIN + '/* Read, log and clear both banks\' fault status')
+edit('adreno/adreno_gpu.c',
+     '\t\t\t\tlumia_smmu_faults == 20 ? "; later faults only counted" : "");\n\t\t}\n',
+     '\t\t\t\tlumia_smmu_faults == 20 ? "; later faults only counted" : "");\n'
+     '\t\t\tlumia_smmu_explain(cb, far[cb]);\t/* Lumia #52 */\n\t\t}\n')
