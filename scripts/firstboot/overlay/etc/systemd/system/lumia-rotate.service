@@ -1,0 +1,19 @@
+[Unit]
+Description=Lumia auto-rotation: the screen turns with the phone
+# Not enabled: lumia-display starts it at every boot (unless D:\linux\norotate.flag, and not on an accel.flag
+# boot; with --test on a D:\linux\rotate.flag boot) and writes /run/lumia-rotate.env first.
+# When it stops it puts the accelerometer back to sleep and the pressure sensor's power setting back. At most 5
+# starts in 5 minutes; exit code 3 (it refused to start, nothing written to the chip) is not restarted.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+EnvironmentFile=/run/lumia-rotate.env
+ExecStart=/usr/local/sbin/lumia-rotate $LUMIA_ROTATE_ARGS
+Restart=on-failure
+RestartSec=2
+RestartPreventExitStatus=3
+WatchdogSec=30
+TimeoutStopSec=10

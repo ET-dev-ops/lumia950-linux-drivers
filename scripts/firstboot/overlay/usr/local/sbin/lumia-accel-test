@@ -1,0 +1,428 @@
+#!/usr/bin/python3
+"""lumia-accel-test: accelerometer test 2 (one boot, D:\\linux\\accel.flag; user 2026-12-20 "Build accel test 2").
+
+The motion sensor sits on the sensor bus (BLSP1 QUP5, f9927000.i2c) at 0x68, interrupt GPIO 64, as the Windows
+sensor table says. Its supply LVS2 (1.8 V) is switched by the compass and pressure sensor drivers; unpowered, the
+chip holds the bus and every read there times out. Test 1 (2026-12-20): with LVS2 held on, 0x68 answers 0xAB at
+register 0x00: an InvenSense ICM-20x48-family chip (the ADSP firmware's InvenSense "ivory" driver, register banks,
+WHO_AM_I at bank 0 register 0x00), not a BMI160. Linux has no driver for this family.
+
+This test:
+1. Logs LVS2 and L18 and the pressure sensor's runtime power state. Read-only.
+2. If the kernel's bmi160 driver is bound to 2-0068 (the DT still says bosch,bmi160), unbinds it.
+3. Keeps the pressure sensor powered through its runtime-PM setting (power/control = on), which keeps LVS2 on the
+   same way reading the pressure does. No PMIC register is written by this script. Reads 0x68's register 0x00 after
+   0.1, 0.5 and 2 s until it answers.
+4. Only if it answers 0xAB: reads bank 0's registers 0x00-0x7F (not 0x72, the FIFO port) without writing, and
+   checks the family's power-on values: PWR_MGMT_1 (0x06) 0x41, LP_CONFIG (0x05) 0x40, REG_BANK_SEL (0x7F) 0x00.
+5. Only if they match: writes PWR_MGMT_1 = 0x01 (awake, automatic clock) and PWR_MGMT_2 = 0x07 (accelerometer on,
+   gyro off), reading each back. Logs the temperature once (TEMP_OUT 0x39-0x3A) as a check.
+6. Waits for the desktop and for its notification service, then shows notifications telling the user how to hold
+   the phone (upright, top left, top right, upside down, flat), 20 s each, and logs ACCEL_XOUT..ZOUT (0x2D-0x32,
+   big-endian, +-2 g = 16384 per g, the power-on range) twice a second.
+7. Logs each pose's average in g and which axis carries gravity; puts the chip back to its power-on state
+   (PWR_MGMT_2 = 0x00, PWR_MGMT_1 = 0x41: asleep) and the pressure sensor's power setting back.
+Writes to the motion chip: registers 0x06 and 0x07 only.
+
+Usage: lumia-accel-test LOGDIR      Log: LOGDIR/accel-YYYYmmdd-HHMMSS.txt
+"""
+import fcntl
+import glob
+import math
+import os
+import pwd
+import signal
+import subprocess
+import sys
+import time
+import traceback
+
+SYS = '/sys'
+PROC = '/proc'
+DEV = '/dev'
+BUS_DEV = 'f9927000.i2c'
+ACCEL_ADDR = 0x68
+PRESSURE_ADDR = 0x5c
+I2C_SLAVE_FORCE = 0x0706
+ICM_WHOAMI = 0xAB
+REG_WHO_AM_I, REG_LP_CONFIG, REG_PWR_MGMT_1, REG_PWR_MGMT_2 = 0x00, 0x05, 0x06, 0x07
+REG_ACCEL_XOUT_H, REG_TEMP_OUT_H, REG_FIFO_R_W, REG_BANK_SEL = 0x2D, 0x39, 0x72, 0x7F
+POWER_ON = {REG_LP_CONFIG: 0x40, REG_PWR_MGMT_1: 0x41, REG_BANK_SEL: 0x00}   # the family's power-on values
+AWAKE = ((REG_PWR_MGMT_1, 0x01), (REG_PWR_MGMT_2, 0x07))                       # in this order
+ASLEEP = ((REG_PWR_MGMT_2, 0x00), (REG_PWR_MGMT_1, 0x41))                      # back to the power-on state
+LSB_PER_G = 16384.0
+RAILS = ('lvs2', 'l18')
+RETRY_S = (0.1, 0.5, 2.0)
+DRIVER_WAIT_S = 30      # the pressure sensor's driver (it holds LVS2) may still be loading
+DESKTOP_WAIT_S = 600
+NOTIFY_WAIT_S = 180     # in test 1 the notification service came up about 20 s after plasmashell
+NOTIFY_POLL_S = 2
+SETTLE_S = 3
+SAMPLE_S = 0.5
+POSES = (
+    ('ready', 10, 'Accelerometer test', 'Get ready: you will be asked to hold the phone 5 ways, 20 s each.'),
+    ('upright', 20, 'Hold the phone UPRIGHT', 'Portrait, screen facing you, top of the phone up. Hold it still.'),
+    ('top-left', 20, 'Turn the phone: top to the LEFT', 'Landscape, screen facing you, top of the phone pointing left.'),
+    ('top-right', 20, 'Turn the phone: top to the RIGHT', 'Landscape, screen facing you, top of the phone pointing right.'),
+    ('upside-down', 20, 'Hold the phone UPSIDE DOWN', 'Portrait, screen facing you, top of the phone pointing down.'),
+    ('flat', 20, 'Lay the phone FLAT', 'On the table, screen up. Don\'t touch it.'),
+)
+SKIP_S = 4          # the first seconds of each pose: the user is still turning the phone
+
+
+class Log:
+    def __init__(self, path):
+        self.f = open(path, 'a', buffering=1) if path else None
+
+    def __call__(self, msg):
+        try:
+            with open(PROC + '/uptime') as u:
+                t = float(u.read().split()[0])
+        except (OSError, ValueError):
+            t = time.monotonic()
+        for line in str(msg).splitlines() or ['']:
+            s = '%9.2f s  %s' % (t, line)
+            print(s, flush=True)
+            if self.f:
+                self.f.write(s + '\n')
+                self.f.flush()
+                os.fsync(self.f.fileno())
+
+
+def read(path, default=None):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def write(path, value):
+    with open(path, 'w') as f:
+        f.write(value)
+
+
+def bus_number():
+    for path in glob.glob(SYS + '/bus/i2c/devices/i2c-*'):
+        if BUS_DEV in os.path.realpath(path):
+            return int(path.rsplit('-', 1)[1])
+    return None
+
+
+def _open(bus, addr):
+    fd = os.open('%s/i2c-%d' % (DEV, bus), os.O_RDWR)
+    try:
+        fcntl.ioctl(fd, I2C_SLAVE_FORCE, addr)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def read_block(bus, addr, reg, n):
+    """Register-pointer write, then an n-byte read (the chip auto-increments)."""
+    fd = _open(bus, addr)
+    try:
+        os.write(fd, bytes([reg]))
+        return os.read(fd, n)
+    finally:
+        os.close(fd)
+
+
+def read_reg(bus, addr, reg):
+    return read_block(bus, addr, reg, 1)[0]
+
+
+def write_reg(bus, addr, reg, value):
+    fd = _open(bus, addr)
+    try:
+        os.write(fd, bytes([reg, value]))
+    finally:
+        os.close(fd)
+
+
+def chip_id(bus, log, label):
+    try:
+        v = read_reg(bus, ACCEL_ADDR, REG_WHO_AM_I)
+        log('chip ID %s: %#04x: %#04x%s' % (label, ACCEL_ADDR, v, ' (the InvenSense chip)' if v == ICM_WHOAMI else ''))
+        return v
+    except OSError as e:
+        log('chip ID %s: %#04x: error %d (%s)' % (label, ACCEL_ADDR, e.errno, os.strerror(e.errno)))
+        return None
+
+
+def rails(log, label):
+    seen = {}
+    for d in sorted(glob.glob(SYS + '/class/regulator/regulator.*')):
+        name = read(d + '/name')
+        if name in RAILS and name not in seen:
+            seen[name] = '%s %s, %s uV' % (name, read(d + '/state', '?'), read(d + '/microvolts', '?'))
+    log('rails %s: %s' % (label, '; '.join(seen[n] for n in RAILS if n in seen) or 'not found'))
+
+
+def client(bus, addr):
+    return '%s/bus/i2c/devices/%d-%04x' % (SYS, bus, addr)
+
+
+def driver_of(bus, addr):
+    c = client(bus, addr) + '/driver'
+    return os.path.basename(os.path.realpath(c)) if os.path.exists(c) else None
+
+
+def runtime(bus, addr):
+    c = client(bus, addr)
+    return 'driver %s, power/control %s, runtime %s' % (driver_of(bus, addr) or 'none', read(c + '/power/control', '?'),
+                                                         read(c + '/power/runtime_status', '?'))
+
+
+def dump(bus, log):
+    """Bank 0, 0x00-0x7F without the FIFO port; returns {reg: value}. Reads only."""
+    regs = {}
+    for row in range(0, 0x80, 16):
+        cells = []
+        for reg in range(row, row + 16):
+            if reg == REG_FIFO_R_W:
+                cells.append('--')
+                continue
+            try:
+                regs[reg] = read_reg(bus, ACCEL_ADDR, reg)
+                cells.append('%02x' % regs[reg])
+            except OSError:
+                cells.append('EE')
+        log('  %02x: %s' % (row, ' '.join(cells)))
+    return regs
+
+
+def set_regs(bus, log, pairs, label):
+    """Writes (reg, value) pairs to the motion chip and reads each back; True if all read back."""
+    ok = True
+    for reg, value in pairs:
+        write_reg(bus, ACCEL_ADDR, reg, value)
+        time.sleep(0.05)
+        back = read_reg(bus, ACCEL_ADDR, reg)
+        ok = ok and back == value
+        log('  %s: reg %#04x <- %#04x, reads back %#04x%s' % (label, reg, value, back, '' if back == value else ' (MISMATCH)'))
+    return ok
+
+
+def accel_g(bus):
+    b = read_block(bus, ACCEL_ADDR, REG_ACCEL_XOUT_H, 6)
+    raw = [int.from_bytes(b[i:i + 2], 'big', signed=True) for i in (0, 2, 4)]
+    return raw, [r / LSB_PER_G for r in raw]
+
+
+def read_environ(pid):
+    with open('%s/%s/environ' % (PROC, pid), 'rb') as f:
+        items = f.read().split(b'\0')
+    env = {}
+    for it in items:
+        k, sep, v = it.partition(b'=')
+        if sep:
+            env[k.decode(errors='replace')] = v.decode(errors='replace')
+    return env
+
+
+def find_session():
+    """(uid, gid, user name, environment) of the running Plasma session, or None."""
+    for pid in os.listdir(PROC):
+        if not pid.isdigit() or read('%s/%s/comm' % (PROC, pid)) != 'plasmashell':
+            continue
+        try:
+            env = read_environ(pid)
+            st = os.stat('%s/%s' % (PROC, pid))
+            user = pwd.getpwuid(st.st_uid)
+        except (OSError, KeyError):
+            continue
+        if env.get('DISPLAY') and env.get('DBUS_SESSION_BUS_ADDRESS'):
+            keep = {k: env[k] for k in ('DISPLAY', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR') if k in env}
+            keep['HOME'] = user.pw_dir
+            return st.st_uid, st.st_gid, user.pw_name, keep
+    return None
+
+
+def as_user(session, argv, timeout):
+    """Runs argv as the session's user, without a login session (setpriv: no PAM)."""
+    uid, gid, _, env = session
+    cmd = ['setpriv', '--reuid=%d' % uid, '--regid=%d' % gid, '--init-groups', 'env', '-i'] + \
+          ['%s=%s' % kv for kv in sorted(env.items())] + argv
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def notifications_ready(session):
+    try:
+        r = as_user(session, ['dbus-send', '--session', '--print-reply', '--dest=org.freedesktop.DBus',
+                              '/org/freedesktop/DBus', 'org.freedesktop.DBus.NameHasOwner',
+                              'string:org.freedesktop.Notifications'], 15)
+        return r.returncode == 0 and 'boolean true' in r.stdout
+    except Exception:
+        return False
+
+
+def notify(session, log, title, body, ms):
+    if not session:
+        return
+    try:
+        r = as_user(session, ['notify-send', '-a', 'Lumia accelerometer test', '-u', 'normal', '-t', str(ms),
+                              title, body], 30)
+        if r.returncode:
+            log('notify-send rc=%d: %s' % (r.returncode, (r.stderr or r.stdout).strip()[:200]))
+    except Exception as e:
+        log('notify-send failed: %s' % e)
+
+
+def wait_desktop(log):
+    """The session once its notification service is up; the session without it; or None."""
+    deadline = time.monotonic() + DESKTOP_WAIT_S
+    s = None
+    while time.monotonic() < deadline:
+        s = find_session()
+        if s:
+            break
+        time.sleep(1)
+    if not s:
+        log('no desktop after %d s: no notifications' % DESKTOP_WAIT_S)
+        return None
+    log('desktop found (user %s, DISPLAY %s); waiting for its notification service' % (s[2], s[3].get('DISPLAY')))
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < NOTIFY_WAIT_S:
+        if notifications_ready(s):
+            log('notification service up after %.0f s; waiting %d s' % (time.monotonic() - t0, SETTLE_S))
+            time.sleep(SETTLE_S)
+            return s
+        time.sleep(NOTIFY_POLL_S)
+    log('no notification service after %d s: the poses run without notifications' % NOTIFY_WAIT_S)
+    return None
+
+
+def summarize(log, samples):
+    """Per pose: mean and spread in g, and the axis that carries gravity."""
+    log('summary (+-2 g, 16384 per g; the first %g s of each pose skipped):' % SKIP_S)
+    for name, vals in samples.items():
+        if not vals:
+            log('  %-12s no samples' % name)
+            continue
+        n = len(vals)
+        mean = [sum(v[i] for v in vals) / n for i in range(3)]
+        spread = [math.sqrt(sum((v[i] - mean[i]) ** 2 for v in vals) / n) for i in range(3)]
+        mag = math.sqrt(sum(m * m for m in mean))
+        k = max(range(3), key=lambda i: abs(mean[i]))
+        log('  %-12s %2d samples: x %+.3f y %+.3f z %+.3f g (spread %.3f %.3f %.3f), |g| %.3f; gravity on %s%s'
+            % ((name, n) + tuple(mean) + tuple(spread) + (mag, '+-'[mean[k] < 0], 'xyz'[k])))
+
+
+def main(argv):
+    if len(argv) < 2:
+        print(__doc__)
+        return 2
+    os.makedirs(argv[1], exist_ok=True)
+    log = Log(os.path.join(argv[1], 'accel-%s.txt' % time.strftime('%Y%m%d-%H%M%S')))
+
+    def stop(signum, frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    log('lumia-accel-test (test 2) start (pid %d), kernel %s' % (os.getpid(), os.uname().release))
+    subprocess.run(['modprobe', 'i2c-dev'], capture_output=True)
+    bus = bus_number()
+    if bus is None:
+        log('sensor bus %s not found: stop' % BUS_DEV)
+        return 3
+    end = time.monotonic() + DRIVER_WAIT_S
+    while not driver_of(bus, PRESSURE_ADDR) and time.monotonic() < end:
+        time.sleep(0.5)
+    log('sensor bus %s = i2c-%d; motion sensor client %s' % (BUS_DEV, bus, runtime(bus, ACCEL_ADDR)))
+    log('pressure sensor (holds LVS2): %s' % runtime(bus, PRESSURE_ADDR))
+    rails(log, 'at start')
+
+    pctl = client(bus, PRESSURE_ADDR) + '/power/control'
+    saved = read(pctl)
+    awake = False
+    try:
+        drv = driver_of(bus, ACCEL_ADDR)
+        if drv:
+            write('%s/bus/i2c/drivers/%s/unbind' % (SYS, drv), '%d-%04x' % (bus, ACCEL_ADDR))
+            log('the %s driver was bound to the motion sensor: unbound (now %s)' % (drv, runtime(bus, ACCEL_ADDR)))
+        if saved is None:
+            log('no pressure sensor power setting (%s): LVS2 cannot be held on: stop' % pctl)
+            return 1
+        write(pctl, 'on')
+        log('pressure sensor power/control %s -> on: %s' % (saved, runtime(bus, PRESSURE_ADDR)))
+        t0 = time.monotonic()
+        cid = None
+        for wait in RETRY_S:
+            time.sleep(max(0.0, t0 + wait - time.monotonic()))
+            if wait == RETRY_S[0]:
+                rails(log, 'with LVS2 held')
+            cid = chip_id(bus, log, '%.1f s after holding LVS2' % wait)
+            if cid is not None:
+                break
+        if cid != ICM_WHOAMI:
+            log('not the InvenSense chip (%s): nothing written to it' % ('no answer' if cid is None else '%#04x' % cid))
+            notify(wait_desktop(log), log, 'Accelerometer test', 'The sensor did not answer as expected. '
+                   'Nothing to do: the test has ended.', 20000)
+            return 1
+        log('bank 0 registers (reads only; 72 = FIFO port, not read):')
+        regs = dump(bus, log)
+        bad = ['%#04x is %s, power-on value %#04x' % (r, '%#04x' % regs[r] if r in regs else 'unreadable', v)
+               for r, v in POWER_ON.items() if regs.get(r) != v]
+        if bad:
+            log('not in the ICM-20x48 power-on state: %s; nothing written to it' % '; '.join(bad))
+            notify(wait_desktop(log), log, 'Accelerometer test', 'The sensor is not in the expected state. '
+                   'Nothing to do: the test has ended.', 20000)
+            return 1
+        log('power-on values match (LP_CONFIG 0x40, PWR_MGMT_1 0x41, REG_BANK_SEL 0x00): waking the accelerometer')
+        awake = True
+        if not set_regs(bus, log, AWAKE, 'wake'):
+            log('a register did not read back: stop')
+            return 1
+        time.sleep(0.1)
+        t = int.from_bytes(read_block(bus, ACCEL_ADDR, REG_TEMP_OUT_H, 2), 'big', signed=True)
+        log('temperature: raw %d = %.1f C (raw / 333.87 + 21)' % (t, t / 333.87 + 21))
+        raw, g = accel_g(bus)
+        log('first reading: raw %s = %s g, |g| %.3f' % (raw, ' '.join('%+.3f' % v for v in g),
+                                                        math.sqrt(sum(v * v for v in g))))
+
+        session = wait_desktop(log)
+        samples = {}
+        for pose, secs, title, body in POSES:
+            notify(session, log, title, body, (secs - 1) * 1000)
+            log('pose %s (%d s): "%s"' % (pose, secs, title))
+            samples[pose] = []
+            start = time.monotonic()
+            k = 0
+            while time.monotonic() - start < secs:
+                t = time.monotonic() - start
+                try:
+                    raw, g = accel_g(bus)
+                    log('  %-12s %5.1f s accel raw %6d %6d %6d = %+.3f %+.3f %+.3f g' % ((pose, t) + tuple(raw) + tuple(g)))
+                    if pose != 'ready' and t >= SKIP_S:
+                        samples[pose].append(g)
+                except OSError as e:
+                    log('  %-12s read failed: %s' % (pose, e))
+                k += 1
+                time.sleep(max(0.0, start + k * SAMPLE_S - time.monotonic()))
+        del samples['ready']
+        summarize(log, samples)
+        notify(session, log, 'Accelerometer test done', 'Thanks. You can put the phone in mass storage now.', 30000)
+        return 0
+    except Exception:
+        log('error:\n' + traceback.format_exc())
+        return 1
+    finally:
+        if awake:
+            try:
+                set_regs(bus, log, ASLEEP, 'sleep')
+            except OSError as e:
+                log('putting the chip back to sleep failed: %s' % e)
+        if saved is not None:
+            try:
+                write(pctl, saved)
+                log('pressure sensor power/control back to %s: %s' % (saved, runtime(bus, PRESSURE_ADDR)))
+            except OSError as e:
+                log('restoring power/control failed: %s' % e)
+        rails(log, 'at the end')
+        log('lumia-accel-test stop')
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

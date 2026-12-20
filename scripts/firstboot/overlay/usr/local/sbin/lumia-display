@@ -370,6 +370,17 @@ VENUSBOOT=0
 if [ $VENUSTEST = 0 ]; then
     if [ -f $B/novenus.flag ]; then echo "video driver not loaded at boot: novenus.flag"; else VENUSBOOT=1; fi
 fi
+# Accelerometer test (D:\linux\accel.flag, one boot; user 2026-12-20 "Build accel test 1", then "Build accel test
+# 2"): lumia-accel-test keeps the pressure sensor powered (runtime PM), which keeps LVS2 on; checks that 0x68 answers
+# 0xAB (the InvenSense ICM-20x48-family chip) and is in its power-on state (register reads only); then wakes its
+# accelerometer (registers 0x06 and 0x07 only) and after the desktop logs it while notifications ask the user to hold
+# the phone 5 ways; puts it back to sleep. No PMIC register writes. Log accel-*.txt, plus the desktop log.
+ACCELTEST=0
+if [ -f $B/accel.flag ]; then
+    rm -f $B/accel.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    ACCELTEST=1
+    echo "accelerometer test armed (lumia-accel-test)"
+fi
 # Long-press right-click (lumia-touch.service; touch test 1, user 2026-12-20 "Do touch test 1 now", then "On lift"):
 # waits for the desktop, then passes the touchscreen on through a virtual touchscreen; a finger held still 0.6 s and
 # lifted becomes a right-click. Input devices and X only: no hardware access. If it stops, the kernel gives the real
@@ -386,6 +397,29 @@ elif [ -f $B/norightclick.flag ]; then
     echo "long-press right-click off: norightclick.flag"
 else
     TOUCHBOOT=1
+fi
+# Auto-rotation (lumia-rotate.service; user 2026-12-20 "Build auto-rotation", after accel tests 1-2): keeps the
+# pressure sensor powered (runtime PM), which keeps LVS2 on; wakes the InvenSense accelerometer at 0x68 (registers
+# 0x06 and 0x07 only, after read-only checks; back to sleep when it stops) and turns the screen with xrandr, as the
+# desktop's user (user "Faster turns"; kscreen-doctor when a turn does not take, and only kscreen-doctor while
+# D:\linux\rotatekscreen.flag is there, which stays until the user deletes it) once the phone has been held a new way
+# for 0.8 s; the KScreen daemon maps the touchscreen and lumia-touch copies it. No PMIC register writes. At every
+# boot (short log rotateboot-*.txt) unless D:\linux\norotate.flag is there (the off switch: not deleted here, so it
+# stays until the user deletes it); not on an accel.flag boot (the test uses the chip; rotate.flag then waits for the
+# next boot). D:\linux\rotate.flag (one boot) runs it with --test: a reading every second, every decision and whether
+# KScreen saved each turn (rotate-*.txt), plus the desktop log.
+ROTATETEST=0
+ROTATEBOOT=0
+if [ $ACCELTEST = 1 ]; then
+    echo "auto-rotation not started: the accelerometer test uses the chip this boot"
+elif [ -f $B/rotate.flag ]; then
+    rm -f $B/rotate.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    ROTATETEST=1
+    echo "rotation test armed (lumia-rotate --test)"
+elif [ -f $B/norotate.flag ]; then
+    echo "auto-rotation off: norotate.flag"
+else
+    ROTATEBOOT=1
 fi
 [ $SMMUON = 1 ] && MSMOPT="$MSMOPT lumia_gpu_smmu=$SMMUMODE"	# test 8's 2 MiB alignment option is gone (msm #47 now counts only)
 # GPU test: the GPU becomes its own DRM device, so a GPU failure cannot take the display down. The GPU desktop
@@ -515,6 +549,10 @@ if [ $VENUSBOOT = 1 ]; then
     systemd-run --unit=lumia-venus-boot --no-block /usr/local/sbin/lumia-venus-boot $VL
     echo "video driver load started (rc=$?): after the desktop (venusboot-*.txt, venus-*.txt in $VL)"
 fi
+if [ $ACCELTEST = 1 ] && [ -d $B/logs ]; then
+    systemd-run --unit=lumia-accel-test --no-block /usr/local/sbin/lumia-accel-test $B/logs
+    echo "accelerometer test started (rc=$?): chip check now, poses after the desktop (accel-*.txt)"
+fi
 if [ $TOUCHTEST = 1 ] || [ $TOUCHBOOT = 1 ]; then
     TL=$B/logs; [ -d $TL ] || { TL=/var/log/lumia; mkdir -p $TL; }
     if [ $TOUCHTEST = 1 ]; then TA="--test --log $TL/touch-$(date +%Y%m%d-%H%M%S).txt"
@@ -522,6 +560,15 @@ if [ $TOUCHTEST = 1 ] || [ $TOUCHBOOT = 1 ]; then
     printf 'LUMIA_TOUCH_ARGS=%s\n' "$TA" > /run/lumia-touch.env
     systemctl start --no-block lumia-touch.service
     echo "long-press right-click started (rc=$?): after the desktop, lumia-touch $TA"
+fi
+if [ $ROTATETEST = 1 ] || [ $ROTATEBOOT = 1 ]; then
+    RL=$B/logs; [ -d $RL ] || { RL=/var/log/lumia; mkdir -p $RL; }
+    if [ $ROTATETEST = 1 ]; then RA="--test --log $RL/rotate-$(date +%Y%m%d-%H%M%S).txt"
+    else RA="--log $RL/rotateboot-$(date +%Y%m%d-%H%M%S).txt"; fi
+    if [ -f $B/rotatekscreen.flag ]; then RA="--method kscreen $RA"; echo "auto-rotation turns with kscreen-doctor: rotatekscreen.flag"; fi
+    printf 'LUMIA_ROTATE_ARGS=%s\n' "$RA" > /run/lumia-rotate.env
+    systemctl start --no-block lumia-rotate.service
+    echo "auto-rotation started (rc=$?): lumia-rotate $RA"
 fi
 # GPU clock test (D:\linux\gpuclock.flag, one boot; frequency scaling, msm #39): lumia-gpuclock-test asks the RPM
 # for each vendor GPU level, measures the real clock and VDD_GFX, and ends with the boot's own request. The flag's
@@ -564,7 +611,7 @@ if [ -f $B/desklog.flag ]; then
     DESKLOG=1
     rm -f $B/desklog.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
 fi
-if [ $ok = 1 ] && [ -d $B/logs ] && { [ $DESKLOG = 1 ] || [ $GPUSMMU = 1 ] || [ $SCANOUTTEST = 1 ] || [ $VENUSTEST = 1 ] || [ $TOUCHTEST = 1 ] || [ $GPUTEST = 1 ] || [ $PANELTEST = 1 ]; }; then
+if [ $ok = 1 ] && [ -d $B/logs ] && { [ $DESKLOG = 1 ] || [ $GPUSMMU = 1 ] || [ $SCANOUTTEST = 1 ] || [ $VENUSTEST = 1 ] || [ $TOUCHTEST = 1 ] || [ $ACCELTEST = 1 ] || [ $ROTATETEST = 1 ] || [ $GPUTEST = 1 ] || [ $PANELTEST = 1 ]; }; then
     systemd-run --unit=lumia-desktop-log --no-block /usr/local/sbin/lumia-desktop-log $B/logs 480
     echo "live desktop log started (rc=$?)"
 fi

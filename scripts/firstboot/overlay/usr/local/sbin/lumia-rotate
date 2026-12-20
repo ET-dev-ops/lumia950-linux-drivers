@@ -1,0 +1,598 @@
+#!/usr/bin/python3
+"""lumia-rotate: auto-rotation for the Lumia 950's X11 desktop: the screen turns with the phone.
+
+Built 2026-12-20 (user: "Build auto-rotation") on accelerometer tests 1-2: the motion sensor at 0x68 on the sensor
+bus (BLSP1 QUP5, f9927000.i2c) is an InvenSense ICM-20x48-family chip (WHO_AM_I 0xAB at bank 0 register 0x00) that
+Linux has no driver for; its axes are the phone's (x to the right edge, y to the top, z out of the screen).
+lumia-display starts it as lumia-rotate.service at every boot unless D:\\linux\\norotate.flag is there (the off switch;
+it stays until the user deletes it), and not on an accel.flag boot; a D:\\linux\\rotate.flag boot runs it with --test.
+
+How it works:
+- Keeps the pressure sensor (2-005c) powered through its runtime-PM setting (power/control = on), which keeps LVS2,
+  the motion chip's supply, on. No PMIC register is written. The kernel's bmi160 driver is kept from loading
+  (/etc/modprobe.d/lumia-no-bmi160.conf); if any driver is bound to 2-0068 anyway, it is unbound first.
+- Checks, reading only, that 0x68 answers 0xAB and is in its power-on state (LP_CONFIG 0x40, PWR_MGMT_1 0x41,
+  PWR_MGMT_2 0x00, REG_BANK_SEL 0x00) or in the state this service keeps it in (PWR_MGMT_1 0x01, PWR_MGMT_2 0x07: a
+  restart). Anything else: it stops without writing to the chip.
+- Wakes the accelerometer: PWR_MGMT_1 = 0x01, PWR_MGMT_2 = 0x07 (gyro off), each read back. When it stops it writes
+  PWR_MGMT_2 = 0x00 and PWR_MGMT_1 = 0x41 (asleep: the power-on state) and puts the power setting back. Writes to
+  the chip: registers 0x06 and 0x07 only.
+- Reads the accelerometer 5 times a second. The way up is gravity's direction in the screen's plane: upright, top to
+  the left, top to the right or upside down, each within 35 degrees (nothing is decided near the diagonals), with
+  the screen at least 27 degrees from flat and the reading between 0.7 and 1.4 g (not shaken). A way up seen in 4
+  readings in a row (0.8 s) becomes the phone's orientation; flat or in between changes nothing.
+- Once the desktop runs (plasmashell with DISPLAY and a session bus), and 8 s after that, it turns the screen to the
+  phone's orientation with xrandr (xrandr --output NAME --rotate normal|right|left|inverted), run as the desktop's
+  user (setpriv, no login session). The KScreen daemon (kded) sees the change like any other and, as it did for
+  kscreen-doctor's turns on the rotation test boot, maps the touchscreen to the turned screen (the libinput
+  Calibration Matrix; only kded's kscreen module sets it) and saves the layout; lumia-touch copies the mapping to its
+  virtual touchscreen at the next touch. kscreen-doctor (output.NAME.rotation.none|right|left|inverted) took
+  2.3-3.6 s per turn, ~1.9 s of it starting up; it stays as the fallback: a turn xrandr could not make is tried with
+  kscreen-doctor, after 3 of those in a row kscreen-doctor is used from then on, and --method kscreen uses only it.
+  The screen's rotation is read back with xrandr --current after each turn and every 5 s (KScreen can apply its
+  saved layout late after login). At most one turn every 2 s; after 3 turns in a row that did not take, it waits
+  60 s.
+- systemd restarts it after a failure (at most 5 starts in 5 minutes; exit code 3, a refusal, is not restarted) and
+  kills it if its loop stops answering the watchdog for 30 s.
+
+Orientation -> KScreen rotation (accel test 2: the landscape layout KScreen restores, Rotate_270 = right, is viewed
+with the phone's top to the left): upright -> none, top left -> right, top right -> left, upside down -> inverted.
+
+Usage: lumia-rotate [--test] [--method xrandr|kscreen] [--log FILE]
+  --test    also log a reading every second with what it decided, the screen's xrandr line after each turn, and
+            whether KScreen saved the layout 2 s after each turn (the newest file in ~/.local/share/kscreen).
+  --method  how to turn the screen: xrandr (the default; kscreen-doctor when a turn does not take) or kscreen
+            (kscreen-doctor only; lumia-display passes it when D:\\linux\\rotatekscreen.flag is there).
+Exit codes: 0 stopped, 3 refused (no sensor bus or power setting, no answer, not the expected chip or state),
+  1 any other error (logged with its traceback).
+"""
+import fcntl
+import glob
+import math
+import os
+import pwd
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+import traceback
+
+SYS = '/sys'
+PROC = '/proc'
+DEV = '/dev'
+HELD_MARK = '/run/lumia-rotate.held'   # the pressure sensor's power setting from before this service held it
+BUS_DEV = 'f9927000.i2c'
+ACCEL_ADDR = 0x68
+PRESSURE_ADDR = 0x5c
+I2C_SLAVE_FORCE = 0x0706
+ICM_WHOAMI = 0xAB
+REG_WHO_AM_I, REG_LP_CONFIG, REG_PWR_MGMT_1, REG_PWR_MGMT_2 = 0x00, 0x05, 0x06, 0x07
+REG_ACCEL_XOUT_H, REG_BANK_SEL = 0x2D, 0x7F
+STATE_REGS = (REG_LP_CONFIG, REG_PWR_MGMT_1, REG_PWR_MGMT_2, REG_BANK_SEL)
+POWER_ON = {REG_LP_CONFIG: 0x40, REG_PWR_MGMT_1: 0x41, REG_PWR_MGMT_2: 0x00, REG_BANK_SEL: 0x00}
+RUNNING = {REG_LP_CONFIG: 0x40, REG_PWR_MGMT_1: 0x01, REG_PWR_MGMT_2: 0x07, REG_BANK_SEL: 0x00}
+AWAKE = ((REG_PWR_MGMT_1, 0x01), (REG_PWR_MGMT_2, 0x07))
+ASLEEP = ((REG_PWR_MGMT_2, 0x00), (REG_PWR_MGMT_1, 0x41))
+LSB_PER_G = 16384.0
+RETRY_S = (0.1, 0.5, 2.0)
+DRIVER_WAIT_S = 30
+SAMPLE_S = 0.2
+STABLE_N = 4
+G_MIN, G_MAX = 0.7, 1.4
+TILT_MIN = 0.45         # gravity's share in the screen's plane: sin(27 degrees)
+SECTOR_DEG = 35
+# (centre angle of atan2(x, y) in degrees, orientation, KScreen rotation)
+ORIENTATIONS = ((0, 'upright', 'none'), (90, 'top-left', 'right'), (-90, 'top-right', 'left'),
+                (180, 'upside-down', 'inverted'))
+ROTATION_OF = {name: rot for _, name, rot in ORIENTATIONS}
+XRANDR_ROTATIONS = ('left', 'right', 'inverted')     # xrandr prints nothing for normal (KScreen: none)
+XRANDR_NAME = {'none': 'normal', 'left': 'left', 'right': 'right', 'inverted': 'inverted'}
+KSCREEN_DIR = '.local/share/kscreen'                 # where the KScreen daemon saves layouts
+SAVE_CHECK_S = 2
+SESSION_POLL_S = 2
+SESSION_SETTLE_S = 8
+SCREEN_CHECK_S = 5
+APPLY_GAP_S = 2
+FAILS_BEFORE_WAIT, FAIL_WAIT_S = 3, 60
+READBACK_TRIES, READBACK_GAP_S = 3, 0.5
+READ_FAIL_LIMIT = 25    # 5 s of failed readings: stop (systemd restarts it)
+CMD_TIMEOUT_S = 12      # under the 30 s watchdog
+SESSION_VARS = ('DISPLAY', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'XDG_SESSION_TYPE',
+                'XDG_CURRENT_DESKTOP', 'KDE_FULL_SESSION', 'KDE_SESSION_VERSION', 'LANG')
+USER_PATH = '/usr/local/bin:/usr/bin'
+
+clock = time.monotonic
+sleep = time.sleep
+
+
+class Log:
+    def __init__(self, path):
+        self.f = open(path, 'a', buffering=1) if path else None
+
+    def __call__(self, msg):
+        try:
+            with open(PROC + '/uptime') as u:
+                t = float(u.read().split()[0])
+        except (OSError, ValueError):
+            t = clock()
+        for line in str(msg).splitlines() or ['']:
+            s = '%9.2f s  %s' % (t, line)
+            print(s, flush=True)
+            if self.f:
+                self.f.write(s + '\n')
+                self.f.flush()
+                os.fsync(self.f.fileno())
+
+
+class Notify:
+    """sd_notify: READY=1 once, WATCHDOG=1 at most once a second."""
+    def __init__(self):
+        self.addr = os.environ.get('NOTIFY_SOCKET')
+        self.sock = None
+        self.last = None
+        if self.addr:
+            if self.addr.startswith('@'):
+                self.addr = '\0' + self.addr[1:]
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+
+    def send(self, msg):
+        if self.sock:
+            try:
+                self.sock.sendto(msg.encode(), self.addr)
+            except OSError:
+                pass
+
+    def ping(self):
+        now = clock()
+        if self.last is None or now - self.last >= 1.0:
+            self.last = now
+            self.send('WATCHDOG=1')
+
+
+def read(path, default=None):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def write(path, value):
+    with open(path, 'w') as f:
+        f.write(value)
+
+
+def bus_number():
+    for path in glob.glob(SYS + '/bus/i2c/devices/i2c-*'):
+        if BUS_DEV in os.path.realpath(path):
+            return int(path.rsplit('-', 1)[1])
+    return None
+
+
+def _open(bus, addr):
+    fd = os.open('%s/i2c-%d' % (DEV, bus), os.O_RDWR)
+    try:
+        fcntl.ioctl(fd, I2C_SLAVE_FORCE, addr)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def read_block(bus, addr, reg, n):
+    """Register-pointer write, then an n-byte read (the chip auto-increments)."""
+    fd = _open(bus, addr)
+    try:
+        os.write(fd, bytes([reg]))
+        return os.read(fd, n)
+    finally:
+        os.close(fd)
+
+
+def read_reg(bus, addr, reg):
+    return read_block(bus, addr, reg, 1)[0]
+
+
+def write_reg(bus, addr, reg, value):
+    fd = _open(bus, addr)
+    try:
+        os.write(fd, bytes([reg, value]))
+    finally:
+        os.close(fd)
+
+
+def client(bus, addr):
+    return '%s/bus/i2c/devices/%d-%04x' % (SYS, bus, addr)
+
+
+def driver_of(bus, addr):
+    c = client(bus, addr) + '/driver'
+    return os.path.basename(os.path.realpath(c)) if os.path.exists(c) else None
+
+
+def runtime(bus, addr):
+    c = client(bus, addr)
+    return 'driver %s, power/control %s, runtime %s' % (driver_of(bus, addr) or 'none', read(c + '/power/control', '?'),
+                                                         read(c + '/power/runtime_status', '?'))
+
+
+def chip_id(bus, log, label):
+    try:
+        v = read_reg(bus, ACCEL_ADDR, REG_WHO_AM_I)
+        log('chip ID %s: %#04x' % (label, v))
+        return v
+    except OSError as e:
+        log('chip ID %s: error %d (%s)' % (label, e.errno, os.strerror(e.errno)))
+        return None
+
+
+def set_regs(bus, log, pairs, label):
+    """Writes (reg, value) pairs to the motion chip and reads each back; True if all read back."""
+    ok = True
+    for reg, value in pairs:
+        write_reg(bus, ACCEL_ADDR, reg, value)
+        sleep(0.05)
+        back = read_reg(bus, ACCEL_ADDR, reg)
+        ok = ok and back == value
+        log('  %s: reg %#04x <- %#04x, reads back %#04x%s' % (label, reg, value, back, '' if back == value else ' (MISMATCH)'))
+    return ok
+
+
+def accel_g(bus):
+    b = read_block(bus, ACCEL_ADDR, REG_ACCEL_XOUT_H, 6)
+    if len(b) != 6:
+        raise OSError(5, 'short read (%d bytes)' % len(b))
+    return [int.from_bytes(b[i:i + 2], 'big', signed=True) / LSB_PER_G for i in (0, 2, 4)]
+
+
+def classify(g):
+    """The phone's way up from one reading in g: an orientation name, or None (flat, in between or shaken)."""
+    x, y, z = g
+    m = math.sqrt(x * x + y * y + z * z)
+    if not G_MIN <= m <= G_MAX or math.hypot(x, y) < TILT_MIN * m:
+        return None
+    a = math.degrees(math.atan2(x, y))
+    for centre, name, _ in ORIENTATIONS:
+        if abs((a - centre + 180) % 360 - 180) <= SECTOR_DEG:
+            return name
+    return None
+
+
+def read_environ(pid):
+    with open('%s/%s/environ' % (PROC, pid), 'rb') as f:
+        items = f.read().split(b'\0')
+    env = {}
+    for it in items:
+        k, sep, v = it.partition(b'=')
+        if sep:
+            env[k.decode(errors='replace')] = v.decode(errors='replace')
+    return env
+
+
+def find_session():
+    """{pid, uid, gid, user, env} of the running Plasma session, or None."""
+    for pid in sorted(p for p in os.listdir(PROC) if p.isdigit()):
+        if read('%s/%s/comm' % (PROC, pid)) != 'plasmashell':
+            continue
+        try:
+            env = read_environ(pid)
+            st = os.stat('%s/%s' % (PROC, pid))
+            user = pwd.getpwuid(st.st_uid)
+        except (OSError, KeyError):
+            continue
+        if env.get('DISPLAY') and env.get('DBUS_SESSION_BUS_ADDRESS'):
+            keep = {k: env[k] for k in SESSION_VARS if k in env}
+            keep.setdefault('XAUTHORITY', os.path.join(user.pw_dir, '.Xauthority'))
+            keep['HOME'] = user.pw_dir
+            keep['PATH'] = USER_PATH
+            return {'pid': pid, 'uid': st.st_uid, 'gid': st.st_gid, 'user': user.pw_name, 'home': user.pw_dir,
+                    'env': keep}
+    return None
+
+
+def as_user(session, argv, timeout=CMD_TIMEOUT_S):
+    """Runs argv as the session's user, without a login session (setpriv: no PAM)."""
+    cmd = ['setpriv', '--reuid=%d' % session['uid'], '--regid=%d' % session['gid'], '--init-groups', 'env', '-i'] + \
+          ['%s=%s' % kv for kv in sorted(session['env'].items())] + argv
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+GEOMETRY = re.compile(r'\d+x\d+\+\d+\+\d+$')
+
+
+def parse_xrandr(text):
+    """(output, KScreen rotation name or None if the output is off, the output's line) of the first connected
+    output in xrandr --current's text; (None, None, '') if none."""
+    for line in text.splitlines():
+        t = line.split()
+        if len(t) < 2 or t[1] != 'connected':
+            continue
+        rest = t[2:]
+        if rest and rest[0] == 'primary':
+            rest = rest[1:]
+        if not rest or not GEOMETRY.match(rest[0]):
+            return t[0], None, line.strip()
+        return t[0], rest[1] if len(rest) > 1 and rest[1] in XRANDR_ROTATIONS else 'none', line.strip()
+    return None, None, ''
+
+
+class Rotator:
+    def __init__(self, bus, log, test, notify, method='xrandr'):
+        self.bus, self.log, self.test, self.notify, self.method = bus, log, test, notify, method
+        self.xrandr_fails = 0
+        self.save_check = None
+        self.cand, self.cand_n, self.orient = None, 0, None
+        self.session, self.session_t, self.next_session = None, 0.0, 0.0
+        self.out = self.rot = None
+        self.screen_t = None
+        self.last_apply = None
+        self.fails, self.wait_until = 0, 0.0
+        self.read_errs = 0
+        self.turns = self.failed = self.read_err_total = 0
+        self.last_report = None
+
+    def screen(self, why):
+        """Reads the screen's rotation back; logs it when it changed outside this service."""
+        self.screen_t = clock()
+        self.notify.ping()
+        try:
+            r = as_user(self.session, ['xrandr', '--current'])
+        except Exception as e:
+            self.log('xrandr failed: %s' % e)
+            return False
+        if r.returncode:
+            self.log('xrandr rc=%d: %s' % (r.returncode, (r.stderr or r.stdout).strip()[:200]))
+            return False
+        out, rot, line = parse_xrandr(r.stdout)
+        if (out, rot) != (self.out, self.rot) and why != 'after a turn':
+            self.log('screen (%s): %s' % (why, line or 'no connected output'))
+        elif self.test and why == 'after a turn':
+            self.log('  xrandr: %s' % line)
+        self.out, self.rot = out, rot
+        return True
+
+    def readback(self, want):
+        for i in range(READBACK_TRIES):
+            if self.screen('after a turn') and self.rot == want:
+                return True
+            if i + 1 < READBACK_TRIES:
+                sleep(READBACK_GAP_S)
+        return False
+
+    def run_as_user(self, argv):
+        self.notify.ping()
+        t0 = clock()
+        try:
+            r = as_user(self.session, argv)
+            rc, msg = r.returncode, (r.stderr or r.stdout).strip()[:200]
+        except Exception as e:
+            rc, msg = -1, str(e)
+        return rc, msg, clock() - t0
+
+    def turn(self, want):
+        since = time.time()
+        how = None
+        if self.method == 'xrandr':
+            rc, msg, took = self.run_as_user(['xrandr', '--output', self.out, '--rotate', XRANDR_NAME[want]])
+            if self.readback(want):
+                how = 'xrandr %.2f s' % took
+                self.xrandr_fails = 0
+            else:
+                self.xrandr_fails += 1
+                self.log('xrandr turn to %s did not take: rc=%s%s; the screen is %s: trying kscreen-doctor'
+                         % (want, rc, ': ' + msg if msg else '', self.rot))
+                if self.xrandr_fails >= FAILS_BEFORE_WAIT:
+                    self.method = 'kscreen'
+                    self.log('%d xrandr turns in a row did not take: kscreen-doctor from now on' % FAILS_BEFORE_WAIT)
+        if how is None:
+            rc, msg, took = self.run_as_user(['kscreen-doctor', 'output.%s.rotation.%s' % (self.out, want)])
+            if self.readback(want):
+                how = 'kscreen-doctor %.1f s' % took
+        self.last_apply = clock()
+        if how:
+            self.turns += 1
+            self.fails = 0
+            self.log('turned the screen to %s for the phone %s (%s)' % (want, self.orient, how))
+            if self.test:
+                self.save_check = (since, clock() + SAVE_CHECK_S)
+            return
+        self.failed += 1
+        self.fails += 1
+        self.log('turn to %s did not take: kscreen-doctor rc=%s%s; the screen is %s'
+                 % (want, rc, ': ' + msg if msg else '', self.rot))
+        if self.fails >= FAILS_BEFORE_WAIT:
+            self.wait_until = clock() + FAIL_WAIT_S
+            self.fails = 0
+            self.log('%d turns in a row did not take: waiting %d s' % (FAILS_BEFORE_WAIT, FAIL_WAIT_S))
+
+    def log_saved(self, since):
+        """Test mode: whether the KScreen daemon saved a layout since a turn (it saves on every change it sees)."""
+        d = os.path.join(self.session['home'], KSCREEN_DIR)
+        newest = None
+        for top, _, files in os.walk(d):
+            for f in files:
+                try:
+                    mt = os.stat(os.path.join(top, f)).st_mtime
+                except OSError:
+                    continue
+                if newest is None or mt > newest[0]:
+                    newest = (mt, os.path.relpath(os.path.join(top, f), d))
+        if newest and newest[0] >= since - 0.5:
+            self.log('  KScreen saved its layout %.1f s after the turn (%s)' % (newest[0] - since, newest[1]))
+        elif newest:
+            self.log('  KScreen has not saved its layout since the turn (newest file %s, %.0f s before it)'
+                     % (newest[1], since - newest[0]))
+        else:
+            self.log('  KScreen has not saved its layout since the turn (no files in %s)' % d)
+
+    def step(self, now):
+        try:
+            g = accel_g(self.bus)
+        except OSError as e:
+            self.read_errs += 1
+            self.read_err_total += 1
+            if self.read_errs == 1 or self.test:
+                self.log('accelerometer read failed: %s' % e)
+            if self.read_errs >= READ_FAIL_LIMIT:
+                raise RuntimeError('%d accelerometer reads in a row failed' % self.read_errs)
+            return
+        if self.read_errs:
+            self.log('accelerometer reads again after %d failures' % self.read_errs)
+            self.read_errs = 0
+        c = classify(g)
+        self.cand_n = self.cand_n + 1 if c == self.cand else 1
+        self.cand = c
+        if c and self.cand_n >= STABLE_N and c != self.orient:
+            self.orient = c
+            self.log('phone held %s' % c)
+        if self.test and (self.last_report is None or now - self.last_report >= 1.0):
+            self.last_report = now
+            m = math.sqrt(sum(v * v for v in g))
+            self.log('  reading %+.3f %+.3f %+.3f g, |g| %.3f: %s; phone %s; screen %s'
+                     % (g[0], g[1], g[2], m, c or 'no way up', self.orient, self.rot))
+
+        if self.session and not os.path.exists('%s/%s' % (PROC, self.session['pid'])):
+            self.log('the desktop is gone (plasmashell %s ended)' % self.session['pid'])
+            self.session = None
+            self.out = self.rot = self.screen_t = None
+        if not self.session and now >= self.next_session:
+            self.next_session = now + SESSION_POLL_S
+            self.session = find_session()
+            if self.session:
+                self.session_t = now
+                self.log('desktop found (user %s, DISPLAY %s); turning the screen from %d s on'
+                         % (self.session['user'], self.session['env'].get('DISPLAY'), SESSION_SETTLE_S))
+        if self.save_check and now >= self.save_check[1]:
+            if self.session:
+                self.log_saved(self.save_check[0])
+            self.save_check = None
+        if not self.session or now - self.session_t < SESSION_SETTLE_S:
+            return
+        if self.screen_t is None:
+            self.screen('at the start')
+        elif now - self.screen_t >= SCREEN_CHECK_S:
+            self.screen('changed by something else')
+        if not self.orient or not self.out or self.rot is None:
+            return
+        want = ROTATION_OF[self.orient]
+        if want != self.rot and now >= self.wait_until and (self.last_apply is None or now - self.last_apply >= APPLY_GAP_S):
+            self.turn(want)
+
+    def run(self):
+        nxt = clock()
+        while True:
+            self.notify.ping()
+            self.step(clock())
+            nxt += SAMPLE_S
+            now = clock()
+            if nxt < now:
+                nxt = now
+            sleep(nxt - now)
+
+
+def main(argv):
+    test = '--test' in argv
+    path = argv[argv.index('--log') + 1] if '--log' in argv else None
+    method = argv[argv.index('--method') + 1] if '--method' in argv else 'xrandr'
+    if path:
+        os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    log = Log(path)
+
+    def stop(signum, frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    notify = Notify()
+    log('lumia-rotate start (pid %d%s), kernel %s' % (os.getpid(), ', test' if test else '', os.uname().release))
+    subprocess.run(['modprobe', 'i2c-dev'], capture_output=True)
+    bus = bus_number()
+    if bus is None:
+        log('sensor bus %s not found: stop' % BUS_DEV)
+        return 3
+    end = clock() + DRIVER_WAIT_S
+    while not driver_of(bus, PRESSURE_ADDR) and clock() < end:
+        sleep(0.5)
+    log('sensor bus %s = i2c-%d; motion sensor client: %s' % (BUS_DEV, bus, runtime(bus, ACCEL_ADDR)))
+    log('pressure sensor (holds LVS2): %s' % runtime(bus, PRESSURE_ADDR))
+
+    pctl = client(bus, PRESSURE_ADDR) + '/power/control'
+    saved = read(pctl)
+    if saved == 'on' and os.path.exists(HELD_MARK):
+        saved = read(HELD_MARK) or 'auto'         # held by an earlier run of this service that did not stop cleanly
+    held = awake = False
+    rotator = None
+    try:
+        drv = driver_of(bus, ACCEL_ADDR)
+        if drv:
+            write('%s/bus/i2c/drivers/%s/unbind' % (SYS, drv), '%d-%04x' % (bus, ACCEL_ADDR))
+            log('the %s driver was bound to the motion sensor: unbound (now %s)' % (drv, runtime(bus, ACCEL_ADDR)))
+        if saved is None:
+            log('no pressure sensor power setting (%s): LVS2 cannot be held on: stop' % pctl)
+            return 3
+        write(pctl, 'on')
+        held = True
+        write(HELD_MARK, saved)
+        log('pressure sensor power/control %s -> on: %s' % (saved, runtime(bus, PRESSURE_ADDR)))
+        t0 = clock()
+        cid = None
+        for wait in RETRY_S:
+            sleep(max(0.0, t0 + wait - clock()))
+            cid = chip_id(bus, log, '%.1f s after holding LVS2' % wait)
+            if cid is not None:
+                break
+        if cid != ICM_WHOAMI:
+            log('not the InvenSense chip (%s): nothing written to it: stop'
+                % ('no answer' if cid is None else '%#04x' % cid))
+            return 3
+        regs = {r: read_reg(bus, ACCEL_ADDR, r) for r in STATE_REGS}
+        shown = ', '.join('%#04x = %#04x' % (r, regs[r]) for r in STATE_REGS)
+        if regs == POWER_ON:
+            log('state %s: the power-on state' % shown)
+        elif regs == RUNNING:
+            log('state %s: already awake (an earlier run of this service)' % shown)
+        else:
+            log('state %s: neither the power-on state nor this service\'s: nothing written to it: stop' % shown)
+            return 3
+        awake = True
+        if not set_regs(bus, log, AWAKE, 'wake'):
+            log('a register did not read back: stop')
+            return 3
+        notify.send('READY=1')
+        if method not in ('xrandr', 'kscreen'):
+            log('unknown --method %s: using xrandr' % method)
+            method = 'xrandr'
+        log('accelerometer on: reading it every %.1f s; turning the screen with %s' %
+            (SAMPLE_S, 'xrandr (kscreen-doctor when a turn does not take)' if method == 'xrandr' else 'kscreen-doctor'))
+        rotator = Rotator(bus, log, test, notify, method)
+        rotator.run()
+        return 0
+    except Exception:
+        log('error:\n' + traceback.format_exc())
+        return 1
+    finally:
+        if rotator:
+            log('%d turns, %d that did not take, %d failed readings; the phone was last %s'
+                % (rotator.turns, rotator.failed, rotator.read_err_total, rotator.orient))
+        if awake:
+            try:
+                set_regs(bus, log, ASLEEP, 'sleep')
+            except OSError as e:
+                log('putting the chip back to sleep failed: %s' % e)
+        if held:
+            try:
+                write(pctl, saved)
+                log('pressure sensor power/control back to %s: %s' % (saved, runtime(bus, PRESSURE_ADDR)))
+            except OSError as e:
+                log('restoring power/control failed: %s' % e)
+            else:
+                try:
+                    os.unlink(HELD_MARK)
+                except OSError:
+                    pass
+        log('lumia-rotate stop')
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))
