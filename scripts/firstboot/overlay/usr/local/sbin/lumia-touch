@@ -1,0 +1,921 @@
+#!/usr/bin/python3
+"""lumia-touch: long-press right-click on the Lumia 950 touchscreen in the X11 desktop.
+
+Touch test 1 (2026-12-20, user: "Do touch test 1 now"); right-click on lift and every boot after it (user: "On lift").
+lumia-display starts it as lumia-touch.service at every boot unless D:\\linux\\norightclick.flag is there (the off
+switch; it stays until the user deletes it); a D:\\linux\\touch.flag boot runs it with --test. No hardware access: it
+only uses the kernel's input devices (the touchscreen's event node, read-only, and /dev/uinput) and the X server.
+
+How it works:
+- Waits for the desktop (kwin_x11 or plasmashell running, with DISPLAY and an X authority file), then opens X.
+- Creates a virtual touchscreen (/dev/uinput) with the axes, slots, resolution and properties of the Synaptics
+  S3708AR, waits until X lists it as a direct-touch device, and only then takes the real touchscreen for itself
+  (EVIOCGRAB, only while no finger is down). From then on every touch reaches X through the virtual touchscreen,
+  so X, libinput and the apps still get every finger.
+- One finger held still (moved less than 1.5 mm) for at least 0.6 s and then lifted becomes a right-click at that
+  spot through XTest (as on Windows touchscreens), and that touch never reaches X, so no left click lands under the
+  menu. A finger that moves after the hold, or a second finger, turns it back into an ordinary touch (a drag from
+  where it started, or a multi-finger touch). For that, the start of a one-finger touch is held back: a tap reaches X
+  when the finger lifts, a drag once the finger has moved 1.5 mm, and a multi-finger touch as soon as the second
+  finger lands.
+- X maps touches to the rotated screen through each device's "libinput Calibration Matrix" (what KScreen sets on the
+  touchscreens it finds when it applies a layout; touch test 1) and "Coordinate Transformation Matrix". At the start
+  of every touch the real touchscreen's matrices are copied to the virtual one if they differ, and the right-click
+  position goes through the same matrices.
+- It keeps its own copy of the touchscreen's state (every slot's values), and brings the virtual device to that
+  state at each forwarded frame, so a dropped touch never leaves a stale position on the virtual device.
+- If it stops for any reason, the kernel ends the grab and removes the virtual device, and X gets the real
+  touchscreen back. The real touchscreen's X device is never disabled. systemd restarts it after a failure (at most
+  5 starts in 5 minutes) and kills it if the main loop stops answering the watchdog for 20 s.
+
+Usage: lumia-touch [--test] [--log FILE]
+  --test  also log the touchscreen's limits, X's touch devices, libinput's view and every touch (fingers, outcome);
+          without it the log has only the start, the matrix copies, errors and a summary at the end.
+Exit codes: 0 stopped, 3 refused to start (no touchscreen, no uinput, X did not list the virtual touchscreen),
+  4 X connection lost (systemd restarts it), 1 any other error (logged with its traceback).
+"""
+import ctypes
+import fcntl
+import glob
+import math
+import os
+import pwd
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+import traceback
+
+TOUCH_NAME = 'Synaptics S3708AR'
+VIRT_NAME = 'Lumia touchscreen (long-press right-click)'
+HOLD_S = 0.6            # still this long, then lifted: right-click
+SLOP_MM = 1.5           # moved further: not a long press
+PING_S = 5.0            # watchdog pings at least this often (WatchdogSec=20)
+PANEL_MM = (64.7, 115.1)  # 5.2-inch 1440x2560 panel: the touchscreen's reported size is swapped (120 x 66 mm)
+XWAIT_S = 20.0          # X must list the virtual touchscreen within this time
+
+EV_SYN, EV_KEY, EV_ABS = 0x00, 0x01, 0x03
+SYN_REPORT, SYN_DROPPED = 0, 3
+KEY_BYTES = 0x2ff // 8 + 1
+BTN_TOUCH = 0x14a
+ABS_X, ABS_Y = 0x00, 0x01
+ABS_MT_SLOT = 0x2f
+ABS_MT_FIRST, ABS_MT_LAST = 0x30, 0x3d
+ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID = 0x35, 0x36, 0x39
+BUS_VIRTUAL = 0x06
+EVENT = struct.Struct('qqHHi')   # struct input_event on a 64-bit kernel
+
+
+def _ioc(d, t, nr, size):
+    return (d << 30) | (size << 16) | (ord(t) << 8) | nr
+
+
+_W, _R = 1, 2
+EVIOCGID = _ioc(_R, 'E', 0x02, 8)
+EVIOCGRAB = _ioc(_W, 'E', 0x90, 4)
+UI_DEV_CREATE = _ioc(0, 'U', 1, 0)
+UI_DEV_DESTROY = _ioc(0, 'U', 2, 0)
+UI_DEV_SETUP = _ioc(_W, 'U', 3, 92)
+UI_ABS_SETUP = _ioc(_W, 'U', 4, 28)
+UI_SET_EVBIT = _ioc(_W, 'U', 100, 4)
+UI_SET_KEYBIT = _ioc(_W, 'U', 101, 4)
+UI_SET_ABSBIT = _ioc(_W, 'U', 103, 4)
+UI_SET_PROPBIT = _ioc(_W, 'U', 110, 4)
+
+
+def EVIOCGNAME(n): return _ioc(_R, 'E', 0x06, n)
+def EVIOCGPROP(n): return _ioc(_R, 'E', 0x09, n)
+def EVIOCGMTSLOTS(n): return _ioc(_R, 'E', 0x0a, n)
+def EVIOCGKEY(n): return _ioc(_R, 'E', 0x18, n)
+def EVIOCGBIT(ev, n): return _ioc(_R, 'E', 0x20 + ev, n)
+def EVIOCGABS(code): return _ioc(_R, 'E', 0x40 + code, 24)
+def UI_GET_SYSNAME(n): return _ioc(_R, 'U', 44, n)
+
+
+def ioctl_read(fd, req, size, prefill=b''):
+    buf = bytearray(size)
+    buf[:len(prefill)] = prefill
+    fcntl.ioctl(fd, req, buf, True)
+    return bytes(buf)
+
+
+def bitlist(data):
+    return [i for i in range(len(data) * 8) if data[i >> 3] >> (i & 7) & 1]
+
+
+def uptime():
+    with open('/proc/uptime') as f:
+        return float(f.read().split()[0])
+
+
+class Log:
+    def __init__(self, path):
+        self.f = open(path, 'a', buffering=1) if path else sys.stdout
+
+    def __call__(self, msg):
+        for line in str(msg).splitlines() or ['']:
+            self.f.write('%8.2f s  %s\n' % (uptime(), line))
+        self.f.flush()
+        try:
+            os.fsync(self.f.fileno())
+        except OSError:
+            pass
+
+
+class Notify:
+    """sd_notify: READY=1 once, WATCHDOG=1 at most once a second."""
+    def __init__(self):
+        self.addr = os.environ.get('NOTIFY_SOCKET')
+        self.sock = None
+        self.last = 0.0
+        if self.addr:
+            if self.addr.startswith('@'):
+                self.addr = '\0' + self.addr[1:]
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+
+    def send(self, msg):
+        if self.sock:
+            try:
+                self.sock.sendto(msg.encode(), self.addr)
+            except OSError:
+                pass
+
+    def ping(self):
+        now = time.monotonic()
+        if now - self.last >= 1.0:
+            self.last = now
+            self.send('WATCHDOG=1')
+
+
+class State:
+    """What a client of the touchscreen has seen: the current slot, every slot's values, the other axes, the keys."""
+    def __init__(self, nslots, mtcodes, stcodes, keys, stvalues=None):
+        self.slot = 0
+        self.mt = [{c: (-1 if c == ABS_MT_TRACKING_ID else 0) for c in mtcodes} for _ in range(nslots)]
+        self.abs = {c: (stvalues or {}).get(c, 0) for c in stcodes}
+        self.keys = {k: 0 for k in keys}
+
+    def copy(self):
+        n = State.__new__(State)
+        n.slot = self.slot
+        n.mt = [dict(s) for s in self.mt]
+        n.abs = dict(self.abs)
+        n.keys = dict(self.keys)
+        return n
+
+    def fingers(self):
+        if self.mt and ABS_MT_TRACKING_ID in self.mt[0]:
+            return sum(1 for s in self.mt if s[ABS_MT_TRACKING_ID] != -1)
+        return 1 if self.keys.get(BTN_TOUCH) else 0
+
+    def point(self):
+        """The first finger's position in touchscreen units."""
+        for s in self.mt:
+            if s.get(ABS_MT_TRACKING_ID, -1) != -1 and ABS_MT_POSITION_X in s:
+                return s[ABS_MT_POSITION_X], s[ABS_MT_POSITION_Y]
+        return self.abs.get(ABS_X, 0), self.abs.get(ABS_Y, 0)
+
+    def apply(self, typ, code, value):
+        if typ == EV_ABS:
+            if code == ABS_MT_SLOT:
+                self.slot = value
+            elif ABS_MT_FIRST <= code <= ABS_MT_LAST:
+                if 0 <= self.slot < len(self.mt):
+                    self.mt[self.slot][code] = value
+            else:
+                self.abs[code] = value
+        elif typ == EV_KEY:
+            self.keys[code] = value
+
+
+class Device:
+    """The real touchscreen: identity, capabilities and state through read-only ioctls."""
+    def __init__(self, path):
+        self.path = path
+        self.fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        self.grabbed = False
+        self.name = ioctl_read(self.fd, EVIOCGNAME(256), 256).split(b'\0', 1)[0].decode(errors='replace')
+        self.ident = struct.unpack('4H', ioctl_read(self.fd, EVIOCGID, 8))
+        self.evbits = bitlist(ioctl_read(self.fd, EVIOCGBIT(0, 4), 4))
+        self.keys = bitlist(ioctl_read(self.fd, EVIOCGBIT(EV_KEY, KEY_BYTES), KEY_BYTES)) if EV_KEY in self.evbits else []
+        self.absbits = bitlist(ioctl_read(self.fd, EVIOCGBIT(EV_ABS, 8), 8)) if EV_ABS in self.evbits else []
+        self.props = bitlist(ioctl_read(self.fd, EVIOCGPROP(4), 4))
+        self.absinfo = {c: list(struct.unpack('6i', ioctl_read(self.fd, EVIOCGABS(c), 24))) for c in self.absbits}
+        self.nslots = self.absinfo[ABS_MT_SLOT][2] + 1 if ABS_MT_SLOT in self.absinfo else 0
+        self.mtcodes = sorted([c for c in self.absbits if ABS_MT_FIRST <= c <= ABS_MT_LAST],
+                              key=lambda c: (c != ABS_MT_TRACKING_ID, c))
+        self.stcodes = [c for c in self.absbits if c < ABS_MT_SLOT or c > ABS_MT_LAST]
+        self.xcode, self.ycode = ((ABS_MT_POSITION_X, ABS_MT_POSITION_Y) if ABS_MT_POSITION_X in self.absinfo
+                                  else (ABS_X, ABS_Y))
+        # Movement limits from the panel's size. The touchscreen reports X 12 and Y 39 units/mm (120 x 66 mm, width
+        # and height swapped; touch test 1); a reported resolution is used only if it matches the panel within 20 %.
+        rx = self.absinfo[self.xcode][2] - self.absinfo[self.xcode][1] + 1
+        ry = self.absinfo[self.ycode][2] - self.absinfo[self.ycode][1] + 1
+        short, long_ = PANEL_MM
+        px, py = (rx / short, ry / long_) if rx <= ry else (rx / long_, ry / short)
+        ux, uy = self.absinfo[self.xcode][5], self.absinfo[self.ycode][5]
+        self.res_used = ux > 0 and uy > 0 and abs(ux / px - 1) <= 0.2 and abs(uy / py - 1) <= 0.2
+        self.units_per_mm = (float(ux), float(uy)) if self.res_used else (px, py)
+
+    def read_state(self):
+        st = State(self.nslots, self.mtcodes, self.stcodes, self.keys)
+        if self.nslots:
+            st.slot = struct.unpack('6i', ioctl_read(self.fd, EVIOCGABS(ABS_MT_SLOT), 24))[0]
+            n = 4 * (1 + self.nslots)
+            for c in self.mtcodes:
+                vals = struct.unpack('%di' % (1 + self.nslots),
+                                     ioctl_read(self.fd, EVIOCGMTSLOTS(n), n, struct.pack('I', c)))[1:]
+                for s in range(self.nslots):
+                    st.mt[s][c] = vals[s]
+        for c in self.stcodes:
+            st.abs[c] = struct.unpack('6i', ioctl_read(self.fd, EVIOCGABS(c), 24))[0]
+        down = set(bitlist(ioctl_read(self.fd, EVIOCGKEY(KEY_BYTES), KEY_BYTES)))
+        for k in self.keys:
+            st.keys[k] = 1 if k in down else 0
+        return st
+
+    def grab(self, on):
+        fcntl.ioctl(self.fd, EVIOCGRAB, 1 if on else 0)
+        self.grabbed = on
+
+    def drain(self):
+        while True:
+            try:
+                if not os.read(self.fd, EVENT.size * 256):
+                    return
+            except BlockingIOError:
+                return
+
+    def describe(self):
+        names = {ABS_X: 'X', ABS_Y: 'Y', 0x18: 'PRESSURE', ABS_MT_SLOT: 'MT_SLOT', 0x30: 'MT_TOUCH_MAJOR',
+                 0x31: 'MT_TOUCH_MINOR', 0x32: 'MT_WIDTH_MAJOR', 0x33: 'MT_WIDTH_MINOR', 0x34: 'MT_ORIENTATION',
+                 0x35: 'MT_POSITION_X', 0x36: 'MT_POSITION_Y', 0x37: 'MT_TOOL_TYPE', 0x39: 'MT_TRACKING_ID',
+                 0x3a: 'MT_PRESSURE', 0x3b: 'MT_DISTANCE'}
+        out = ['touchscreen %s: "%s", bus 0x%04x vendor 0x%04x product 0x%04x version 0x%04x'
+               % (self.path, self.name, *self.ident),
+               '  events %s, keys %s, properties %s (1 = direct: a touchscreen)'
+               % (self.evbits, ['0x%x' % k for k in self.keys], self.props),
+               '  slots: %d (the most fingers the driver can report at once)' % self.nslots]
+        for c in self.absbits:
+            v, lo, hi, fuzz, flat, res = self.absinfo[c]
+            out.append('  ABS 0x%02x %-15s %6d..%-6d fuzz %d flat %d resolution %d' % (c, names.get(c, '?'), lo, hi,
+                                                                                    fuzz, flat, res))
+        out.append('  movement limit for a long press: %.1f mm = %.0f x %.0f units (%.2f, %.2f units/mm%s)'
+                   % (SLOP_MM, SLOP_MM * self.units_per_mm[0], SLOP_MM * self.units_per_mm[1],
+                      self.units_per_mm[0], self.units_per_mm[1],
+                      ', the reported resolution' if self.res_used else
+                      ', from the panel size %.1f x %.1f mm (reported: %d x %d units/mm)'
+                      % (PANEL_MM + (self.absinfo[self.xcode][5], self.absinfo[self.ycode][5]))))
+        return '\n'.join(out)
+
+
+class Virtual:
+    """The virtual touchscreen (uinput) with the real one's capabilities. self.state is what its clients have seen."""
+    def __init__(self, src, name):
+        try:
+            self.fd = os.open('/dev/uinput', os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError:
+            subprocess.run(['modprobe', 'uinput'], timeout=20)
+            self.fd = os.open('/dev/uinput', os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        for ev in (EV_SYN, EV_KEY, EV_ABS):
+            if ev == EV_SYN or ev in src.evbits:
+                fcntl.ioctl(self.fd, UI_SET_EVBIT, ev)
+        for k in src.keys:
+            fcntl.ioctl(self.fd, UI_SET_KEYBIT, k)
+        for p in src.props:
+            fcntl.ioctl(self.fd, UI_SET_PROPBIT, p)
+        stvalues = {}
+        for c in src.absbits:
+            v, lo, hi, fuzz, flat, res = src.absinfo[c]
+            v = lo if (ABS_MT_SLOT <= c <= ABS_MT_LAST) else min(max(v, lo), hi)
+            if c in src.stcodes:
+                stvalues[c] = v
+            fcntl.ioctl(self.fd, UI_SET_ABSBIT, c)
+            # fuzz and flat 0: the real device already filtered, and the kernel must pass our values unchanged
+            fcntl.ioctl(self.fd, UI_ABS_SETUP, struct.pack('H2x6i', c, v, lo, hi, 0, 0, res))
+        bus, vendor, product, version = src.ident
+        fcntl.ioctl(self.fd, UI_DEV_SETUP, struct.pack('4H80sI', BUS_VIRTUAL, vendor, product, version,
+                                                       name.encode()[:79], 0))
+        fcntl.ioctl(self.fd, UI_DEV_CREATE)
+        self.sysname = ioctl_read(self.fd, UI_GET_SYSNAME(64), 64).split(b'\0', 1)[0].decode()
+        self.state = State(src.nslots, src.mtcodes, src.stcodes, src.keys, stvalues)
+        self.order = src.mtcodes
+        self.frames = 0
+
+    def nodes(self):
+        return [os.path.basename(p) for p in glob.glob('/sys/devices/virtual/input/%s/event*' % self.sysname)]
+
+    def sync_to(self, target):
+        """Writes the events that bring the virtual touchscreen to target, as one frame. Returns the event count."""
+        out = []
+        cur = self.state
+        for s, tv in enumerate(target.mt):
+            vv = cur.mt[s]
+            changed = [c for c in self.order if tv[c] != vv[c]]
+            if not changed:
+                continue
+            if cur.slot != s:
+                out.append((EV_ABS, ABS_MT_SLOT, s))
+                cur.slot = s
+            for c in changed:
+                out.append((EV_ABS, c, tv[c]))
+                vv[c] = tv[c]
+        for c, v in target.abs.items():
+            if cur.abs.get(c) != v:
+                out.append((EV_ABS, c, v))
+                cur.abs[c] = v
+        for k, v in target.keys.items():
+            if cur.keys.get(k) != v:
+                out.append((EV_KEY, k, v))
+                cur.keys[k] = v
+        if out:
+            out.append((EV_SYN, SYN_REPORT, 0))
+            os.write(self.fd, b''.join(EVENT.pack(0, 0, t, c, v) for t, c, v in out))
+            self.frames += 1
+        return len(out)
+
+    def close(self):
+        try:
+            fcntl.ioctl(self.fd, UI_DEV_DESTROY)
+        except OSError:
+            pass
+        os.close(self.fd)
+
+
+def apply_matrix(m, x, y):
+    X = m[0] * x + m[1] * y + m[2]
+    Y = m[3] * x + m[4] * y + m[5]
+    W = m[6] * x + m[7] * y + m[8]
+    return (X / W, Y / W) if W else (X, Y)
+
+
+def screen_point(xinfo, yinfo, x, y, cal, ctm, w, h):
+    """X's mapping of an absolute touch: libinput scales to [0, 1) and applies its calibration matrix, the X server
+    applies the Coordinate Transformation Matrix and scales to the screen."""
+    nx = (x - xinfo[1]) / float(xinfo[2] - xinfo[1] + 1)
+    ny = (y - yinfo[1]) / float(yinfo[2] - yinfo[1] + 1)
+    if cal:
+        nx, ny = apply_matrix(cal, nx, ny)
+    if ctm:
+        nx, ny = apply_matrix(ctm, nx, ny)
+    return min(max(int(nx * w), 0), w - 1), min(max(int(ny * h), 0), h - 1)
+
+
+class XIAnyClassInfo(ctypes.Structure):
+    _fields_ = [('type', ctypes.c_int), ('sourceid', ctypes.c_int)]
+
+
+class XITouchClassInfo(ctypes.Structure):
+    _fields_ = [('type', ctypes.c_int), ('sourceid', ctypes.c_int), ('mode', ctypes.c_int), ('num_touches', ctypes.c_int)]
+
+
+class XIDeviceInfo(ctypes.Structure):
+    _fields_ = [('deviceid', ctypes.c_int), ('name', ctypes.c_char_p), ('use', ctypes.c_int),
+                ('attachment', ctypes.c_int), ('enabled', ctypes.c_int), ('num_classes', ctypes.c_int),
+                ('classes', ctypes.POINTER(ctypes.POINTER(XIAnyClassInfo)))]
+
+
+class XErrorEvent(ctypes.Structure):
+    _fields_ = [('type', ctypes.c_int), ('display', ctypes.c_void_p), ('resourceid', ctypes.c_ulong),
+                ('serial', ctypes.c_ulong), ('error_code', ctypes.c_ubyte), ('request_code', ctypes.c_ubyte),
+                ('minor_code', ctypes.c_ubyte)]
+
+
+_ERRH = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(XErrorEvent))
+_IOERRH = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+XITouchClass, XIDirectTouch, XIAllDevices = 8, 1, 0
+USES = {1: 'master pointer', 2: 'master keyboard', 3: 'pointer', 4: 'keyboard', 5: 'floating'}
+
+
+class XConn:
+    """X through libX11, libXi (XInput 2.2: devices, touch classes, device properties) and libXtst (the click)."""
+    def __init__(self, display, xauth, log):
+        self.log = log
+        self.errors = []
+        if xauth:
+            os.environ['XAUTHORITY'] = xauth
+        c = ctypes
+        P = c.POINTER
+        self.x11 = x11 = c.CDLL('libX11.so.6')
+        self.xi = xi = c.CDLL('libXi.so.6')
+        self.xtst = xtst = c.CDLL('libXtst.so.6')
+        x11.XSetErrorHandler.restype = c.c_void_p
+        x11.XSetErrorHandler.argtypes = [_ERRH]
+        x11.XSetIOErrorHandler.restype = c.c_void_p
+        x11.XSetIOErrorHandler.argtypes = [_IOERRH]
+        x11.XOpenDisplay.restype = c.c_void_p
+        x11.XOpenDisplay.argtypes = [c.c_char_p]
+        x11.XInternAtom.restype = c.c_ulong
+        x11.XInternAtom.argtypes = [c.c_void_p, c.c_char_p, c.c_int]
+        x11.XDefaultRootWindow.restype = c.c_ulong
+        x11.XDefaultRootWindow.argtypes = [c.c_void_p]
+        x11.XGetGeometry.restype = c.c_int
+        x11.XGetGeometry.argtypes = [c.c_void_p, c.c_ulong, P(c.c_ulong), P(c.c_int), P(c.c_int),
+                                     P(c.c_uint), P(c.c_uint), P(c.c_uint), P(c.c_uint)]
+        x11.XSync.argtypes = [c.c_void_p, c.c_int]
+        x11.XFlush.argtypes = [c.c_void_p]
+        x11.XFree.argtypes = [c.c_void_p]
+        xi.XIQueryVersion.restype = c.c_int
+        xi.XIQueryVersion.argtypes = [c.c_void_p, P(c.c_int), P(c.c_int)]
+        xi.XIQueryDevice.restype = P(XIDeviceInfo)
+        xi.XIQueryDevice.argtypes = [c.c_void_p, c.c_int, P(c.c_int)]
+        xi.XIFreeDeviceInfo.restype = None
+        xi.XIFreeDeviceInfo.argtypes = [P(XIDeviceInfo)]
+        xi.XIGetProperty.restype = c.c_int
+        xi.XIGetProperty.argtypes = [c.c_void_p, c.c_int, c.c_ulong, c.c_long, c.c_long, c.c_int, c.c_ulong,
+                                     P(c.c_ulong), P(c.c_int), P(c.c_ulong), P(c.c_ulong), P(P(c.c_ubyte))]
+        xi.XIChangeProperty.restype = None
+        xi.XIChangeProperty.argtypes = [c.c_void_p, c.c_int, c.c_ulong, c.c_ulong, c.c_int, c.c_int,
+                                        P(c.c_ubyte), c.c_int]
+        xtst.XTestQueryExtension.restype = c.c_int
+        xtst.XTestQueryExtension.argtypes = [c.c_void_p, P(c.c_int), P(c.c_int), P(c.c_int), P(c.c_int)]
+        xtst.XTestFakeMotionEvent.argtypes = [c.c_void_p, c.c_int, c.c_int, c.c_int, c.c_ulong]
+        xtst.XTestFakeButtonEvent.argtypes = [c.c_void_p, c.c_uint, c.c_int, c.c_ulong]
+
+        def on_error(dpy, ev):
+            e = ev.contents
+            self.errors.append((e.error_code, e.request_code, e.minor_code))
+            return 0
+
+        def on_ioerror(dpy):
+            log('X connection lost (X server stopped or restarted): exiting; the kernel returns the touchscreen to X')
+            os._exit(4)
+            return 0
+
+        self._handlers = (_ERRH(on_error), _IOERRH(on_ioerror))   # kept: X calls them later
+        x11.XSetErrorHandler(self._handlers[0])
+        x11.XSetIOErrorHandler(self._handlers[1])
+        self.dpy = x11.XOpenDisplay(display.encode())
+        if not self.dpy:
+            raise OSError('cannot open X display %s' % display)
+        major, minor = c.c_int(2), c.c_int(2)
+        if xi.XIQueryVersion(self.dpy, c.byref(major), c.byref(minor)) != 0 or (major.value, minor.value) < (2, 2):
+            raise OSError('X has no XInput 2.2 (%d.%d)' % (major.value, minor.value))
+        n = [c.c_int() for _ in range(4)]
+        if not xtst.XTestQueryExtension(self.dpy, *[c.byref(v) for v in n]):
+            raise OSError('X has no XTEST extension')
+        self.version = '%d.%d' % (major.value, minor.value)
+        self.root = x11.XDefaultRootWindow(self.dpy)
+        self.float_atom = x11.XInternAtom(self.dpy, b'FLOAT', 0)
+        self.atoms = {'transformation': x11.XInternAtom(self.dpy, b'Coordinate Transformation Matrix', 1),
+                      'libinput calibration': x11.XInternAtom(self.dpy, b'libinput Calibration Matrix', 1)}
+        self.real_id = self.virt_id = None
+        self.current = {}
+
+    def take_errors(self):
+        self.x11.XSync(self.dpy, 0)
+        e, self.errors = self.errors, []
+        return e
+
+    def devices(self):
+        n = ctypes.c_int(0)
+        p = self.xi.XIQueryDevice(self.dpy, XIAllDevices, ctypes.byref(n))
+        out = []
+        if not p:
+            return out
+        try:
+            for i in range(n.value):
+                d = p[i]
+                touch = None
+                for j in range(d.num_classes):
+                    if d.classes[j].contents.type == XITouchClass:
+                        t = ctypes.cast(d.classes[j], ctypes.POINTER(XITouchClassInfo)).contents
+                        touch = (t.mode, t.num_touches)
+                out.append({'id': d.deviceid, 'name': (d.name or b'').decode(errors='replace'), 'use': d.use,
+                            'enabled': d.enabled, 'touch': touch})
+        finally:
+            self.xi.XIFreeDeviceInfo(p)
+        return out
+
+    def direct_touch(self, name):
+        return [d for d in self.devices() if d['name'] == name and d['touch'] and d['touch'][0] == XIDirectTouch]
+
+    def refresh_ids(self):
+        r, v = self.direct_touch(TOUCH_NAME), self.direct_touch(VIRT_NAME)
+        self.real_id = r[0]['id'] if r else None
+        self.virt_id = v[-1]['id'] if v else None
+        return r, v
+
+    def get_matrix(self, devid, atom):
+        if devid is None or not atom:
+            return None
+        c = ctypes
+        t, f, n, after = c.c_ulong(), c.c_int(), c.c_ulong(), c.c_ulong()
+        data = c.POINTER(c.c_ubyte)()
+        st = self.xi.XIGetProperty(self.dpy, devid, atom, 0, 9, 0, 0, c.byref(t), c.byref(f), c.byref(n),
+                                   c.byref(after), c.byref(data))
+        try:
+            if st != 0 or not data or f.value != 32 or n.value != 9 or t.value != self.float_atom:
+                return None
+            return list(struct.unpack('9f', c.string_at(data, 36)))
+        finally:
+            if data:
+                self.x11.XFree(data)
+
+    def set_matrix(self, devid, atom, vals):
+        buf = (ctypes.c_ubyte * 36).from_buffer_copy(struct.pack('9f', *vals))
+        self.xi.XIChangeProperty(self.dpy, devid, atom, self.float_atom, 32, 0, buf, 9)
+
+    def mirror(self):
+        """Copies the real touchscreen's matrices to the virtual one where they differ. Returns what it copied."""
+        copied = []
+        for attempt in (0, 1):
+            if self.real_id is None or self.virt_id is None or attempt:
+                self.refresh_ids()
+            real = {k: self.get_matrix(self.real_id, a) for k, a in self.atoms.items()}
+            virt = {k: self.get_matrix(self.virt_id, a) for k, a in self.atoms.items()}
+            if not self.take_errors():
+                break
+        self.current = real
+        for k, a in self.atoms.items():
+            if real[k] and virt[k] and any(abs(p - q) > 1e-6 for p, q in zip(real[k], virt[k])):
+                self.set_matrix(self.virt_id, a, real[k])
+                copied.append(k)
+        err = self.take_errors()
+        if err:
+            raise OSError('X errors while copying matrices: %s' % err)
+        return copied
+
+    def root_size(self):
+        c = ctypes
+        r, x, y = c.c_ulong(), c.c_int(), c.c_int()
+        w, h, b, d = c.c_uint(), c.c_uint(), c.c_uint(), c.c_uint()
+        self.x11.XGetGeometry(self.dpy, self.root, c.byref(r), c.byref(x), c.byref(y), c.byref(w), c.byref(h),
+                              c.byref(b), c.byref(d))
+        return w.value, h.value
+
+    def right_click(self, src, x, y):
+        w, h = self.root_size()
+        sx, sy = screen_point(src.absinfo[src.xcode], src.absinfo[src.ycode], x, y,
+                              self.current.get('libinput calibration'), self.current.get('transformation'), w, h)
+        self.xtst.XTestFakeMotionEvent(self.dpy, -1, sx, sy, 0)
+        self.xtst.XTestFakeButtonEvent(self.dpy, 3, 1, 0)
+        self.xtst.XTestFakeButtonEvent(self.dpy, 3, 0, 0)
+        self.x11.XFlush(self.dpy)
+        return sx, sy, w, h
+
+    def report(self):
+        out = ['X %s, XInput %s, root window %dx%d' % (os.environ.get('DISPLAY', '?'), self.version, *self.root_size())]
+        for d in self.devices():
+            if d['use'] in (1, 2):
+                continue
+            t = ''
+            if d['touch']:
+                t = ', touch %s, %d touches' % ('direct' if d['touch'][0] == XIDirectTouch else 'dependent',
+                                                d['touch'][1])
+            out.append('  X device %2d "%s": %s, %s%s' % (d['id'], d['name'], USES.get(d['use'], d['use']),
+                                                         'enabled' if d['enabled'] else 'disabled', t))
+            if d['touch']:
+                for k, a in self.atoms.items():
+                    m = self.get_matrix(d['id'], a)
+                    out.append('      %s matrix: %s' % (k, ' '.join('%g' % v for v in m) if m else 'none'))
+        err = self.take_errors()
+        if err:
+            out.append('  X errors: %s' % err)
+        return '\n'.join(out)
+
+
+IDLE, PENDING, HELD, PASS = 'idle', 'pending', 'held', 'pass'
+
+
+class Processor:
+    """Turns the real touchscreen's frames into frames on the virtual one, and long presses into right-clicks."""
+    def __init__(self, src, virt, xc, log, test):
+        self.src, self.virt, self.xc, self.log, self.test = src, virt, xc, log, test
+        self.real = src.read_state()
+        self.mode = IDLE
+        self.pending = []
+        self.t0 = 0.0
+        self.start = (0, 0)
+        self.seq = 0
+        self.seq_t0 = 0.0
+        self.seq_max = 0
+        self.click = None
+        self.max_ever = 0
+        self.held = False
+        self.multi = False
+        self.counts = {'tap': 0, 'drag': 0, 'multi-finger': 0, 'long press': 0, 'held, then dragged': 0,
+                       'held, then more fingers': 0}
+        self.dropping = False
+        self.dropped = 0
+
+    def deadline(self):
+        return self.t0 + HOLD_S if self.mode == PENDING else None
+
+    def moved_mm(self, p):
+        return math.hypot((p[0] - self.start[0]) / self.src.units_per_mm[0],
+                          (p[1] - self.start[1]) / self.src.units_per_mm[1])
+
+    def event(self, typ, code, value, now):
+        if typ == EV_SYN:
+            if code == SYN_DROPPED:
+                self.dropping = True
+            elif code == SYN_REPORT:
+                if self.dropping:
+                    self.dropping = False
+                    self.dropped += 1
+                    self.real = self.src.read_state()
+                    self.log('the kernel dropped touchscreen events (buffer full): state read again (%d times)'
+                             % self.dropped)
+                self.frame(now)
+            return
+        if not self.dropping:
+            self.real.apply(typ, code, value)
+
+    def frame(self, now):
+        n = self.real.fingers()
+        if self.mode == IDLE:
+            if n == 0:
+                self.virt.sync_to(self.real)
+                return
+            self.begin(now, n)
+            if n == 1:
+                self.mode = PENDING
+                self.t0 = now
+                self.start = self.real.point()
+                self.pending = [self.real.copy()]
+            else:
+                self.mode, self.multi = PASS, True
+                self.virt.sync_to(self.real)
+            return
+        self.seq_max = max(self.seq_max, n)
+        if self.mode in (PENDING, HELD):
+            self.pending[1:] = [self.real.copy()]      # the first frame and the latest are enough
+            if n == 0:
+                if self.mode == HELD:                  # held still, then lifted: right-click, nothing to X
+                    self.pending = []
+                    self.right_click()
+                    self.end(now, 'long press')
+                else:
+                    self.flush()
+                    self.end(now, 'tap')
+            elif n > 1:
+                self.flush()
+                self.mode, self.multi = PASS, True
+            elif self.moved_mm(self.real.point()) > SLOP_MM:
+                self.flush()
+                self.mode = PASS
+        elif self.mode == PASS:
+            if n > 1:
+                self.multi = True
+            self.virt.sync_to(self.real)
+            if n == 0:
+                if self.held:
+                    self.end(now, 'held, then more fingers' if self.multi else 'held, then dragged')
+                else:
+                    self.end(now, 'multi-finger' if self.multi else 'drag')
+
+    def flush(self):
+        for st in self.pending:
+            self.virt.sync_to(st)
+        self.pending = []
+
+    def begin(self, now, n):
+        self.seq += 1
+        self.seq_t0 = now
+        self.seq_max = n
+        self.held = self.multi = False
+        self.click = None
+        try:
+            copied = self.xc.mirror()
+            if copied:
+                self.log('copied the real touchscreen\'s matrices to the virtual one: %s'
+                         % '; '.join('%s %s' % (k, ' '.join('%g' % v for v in self.xc.current[k])) for k in copied))
+        except Exception as e:      # touches still pass on; only the mapping may lag
+            self.log('matrix copy failed: %s' % e)
+
+    def timeout(self, now):
+        if self.mode == PENDING and now >= self.t0 + HOLD_S:
+            self.mode, self.held = HELD, True       # the right-click comes when the finger lifts
+
+    def right_click(self):
+        x, y = self.start
+        try:
+            self.click = (x, y) + self.xc.right_click(self.src, x, y)
+        except Exception as e:
+            self.log('right-click failed: %s' % e)
+
+    def end(self, now, outcome):
+        self.mode = IDLE
+        self.counts[outcome] = self.counts.get(outcome, 0) + 1
+        if self.test:
+            msg = '#%d %s: %d finger%s at most, %.2f s' % (self.seq, outcome, self.seq_max,
+                                                          '' if self.seq_max == 1 else 's', now - self.seq_t0)
+            if outcome == 'long press' and self.click:
+                msg += ', right-click at touch (%d, %d) -> screen (%d, %d) of %dx%d' % self.click
+            self.log(msg)
+            if self.seq_max > self.max_ever:
+                self.log('new maximum: %d finger%s at once (the touchscreen has %d slots)'
+                         % (self.seq_max, '' if self.seq_max == 1 else 's', self.src.nslots))
+            if self.seq % 20 == 0:
+                self.log(self.summary())
+        self.max_ever = max(self.max_ever, self.seq_max)
+
+    def summary(self):
+        return ('after %d touches: %s; most fingers at once %d of %d slots; %d frames to the virtual touchscreen'
+                % (self.seq, ', '.join('%s %d' % kv for kv in self.counts.items()), self.max_ever, self.src.nslots,
+                   self.virt.frames))
+
+
+def grab_when_idle(src, notify):
+    """Takes the touchscreen only while no finger is down, so X never keeps a touch it never sees end."""
+    while True:
+        st = src.read_state()
+        if st.fingers() == 0 and not st.keys.get(BTN_TOUCH):
+            src.drain()
+            src.grab(True)
+            st = src.read_state()
+            if st.fingers() == 0 and not st.keys.get(BTN_TOUCH):
+                return
+            src.grab(False)             # a finger landed just then: X keeps that touch
+        notify.ping()
+        time.sleep(0.05)
+
+
+def find_touchscreen():
+    for p in sorted(glob.glob('/sys/class/input/event*')):
+        try:
+            with open(p + '/device/name') as f:
+                if f.read().strip() == TOUCH_NAME:
+                    return '/dev/input/' + os.path.basename(p)
+        except OSError:
+            pass
+    return None
+
+
+def read_environ(pid):
+    with open('/proc/%s/environ' % pid, 'rb') as f:
+        items = f.read().split(b'\0')
+    env = {}
+    for it in items:
+        k, sep, v = it.partition(b'=')
+        if sep:
+            env[k.decode(errors='replace')] = v.decode(errors='replace')
+    return env
+
+
+def find_procs(names):
+    out = []
+    for pid in os.listdir('/proc'):
+        if pid.isdigit():
+            try:
+                with open('/proc/%s/comm' % pid) as f:
+                    if f.read().strip() in names:
+                        out.append(pid)
+            except OSError:
+                pass
+    return out
+
+
+def find_session():
+    """(DISPLAY, XAUTHORITY, environment) of the running KDE session, or None."""
+    for pid in find_procs(('kwin_x11', 'plasmashell')):
+        try:
+            env = read_environ(pid)
+            home = pwd.getpwuid(os.stat('/proc/' + pid).st_uid).pw_dir
+        except (OSError, KeyError):
+            continue
+        disp = env.get('DISPLAY')
+        xa = env.get('XAUTHORITY') or os.path.join(home, '.Xauthority')
+        if disp and os.path.exists(xa):
+            return disp, xa, env
+    return None
+
+
+def libinput_view(names):
+    try:
+        r = subprocess.run(['libinput', 'list-devices'], capture_output=True, text=True, timeout=30)
+    except Exception as e:
+        return 'libinput list-devices: %s' % e
+    blocks = [b for b in r.stdout.split('\n\n') if any(('Device:' in b and n in b) for n in names)]
+    return 'libinput list-devices (rc=%d), the touchscreens:\n%s' % (r.returncode, '\n\n'.join(blocks) or '(none)')
+
+
+def main(argv):
+    test = '--test' in argv
+    path = argv[argv.index('--log') + 1] if '--log' in argv else None
+    log = Log(path)
+    notify = Notify()
+    notify.send('READY=1')
+
+    def stop(signum, frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    log('lumia-touch start (pid %d%s): held %.1f s within %.1f mm, then lifted = right-click'
+        % (os.getpid(), ', test mode' if test else '', HOLD_S, SLOP_MM))
+    tpath = find_touchscreen()
+    if not tpath:
+        log('no "%s" input device: not started' % TOUCH_NAME)
+        return 3
+    src = Device(tpath)
+    log(src.describe())
+    if not src.nslots or ABS_MT_POSITION_X not in src.absinfo or 1 not in src.props:
+        log('the touchscreen is not a direct multi-touch device: not started')
+        return 3
+
+    log('waiting for the desktop (kwin_x11 or plasmashell with DISPLAY and an X authority file)')
+    while True:
+        s = find_session()
+        if s:
+            break
+        notify.ping()
+        time.sleep(2)
+    disp, xauth, senv = s
+    os.environ['DISPLAY'] = disp
+    log('desktop found: DISPLAY=%s, XAUTHORITY=%s; the session has MOZ_USE_XINPUT2=%s'
+        % (disp, xauth, senv.get('MOZ_USE_XINPUT2', '(unset)')))
+    for _ in range(3):                  # let the session settle
+        notify.ping()
+        time.sleep(2)
+    xc = XConn(disp, xauth, log)
+    if test:
+        log(xc.report())
+
+    virt = Virtual(src, VIRT_NAME)
+    log('virtual touchscreen created: %s (%s), "%s"' % (virt.sysname, ' '.join(virt.nodes()) or 'no event node yet',
+                                                       VIRT_NAME))
+    try:
+        t_end = time.monotonic() + XWAIT_S
+        while not xc.direct_touch(VIRT_NAME):
+            if time.monotonic() > t_end:
+                log('X did not list the virtual touchscreen as a direct-touch device within %.0f s: the real '
+                    'touchscreen is left to X' % XWAIT_S)
+                return 3
+            notify.ping()
+            time.sleep(0.2)
+        r, v = xc.refresh_ids()
+        log('X lists the real touchscreen as device %s and the virtual one as device %s (%d touches)'
+            % (xc.real_id, xc.virt_id, v[-1]['touch'][1]))
+        if xc.real_id is None:
+            log('X does not list "%s" as a direct-touch device: the real touchscreen is left to X' % TOUCH_NAME)
+            return 3
+        copied = xc.mirror()
+        log('matrices of the real touchscreen: %s; copied to the virtual one: %s'
+            % ('; '.join('%s %s' % (k, ' '.join('%g' % x for x in m) if m else 'none') for k, m in xc.current.items()),
+               ', '.join(copied) or 'nothing (already equal)'))
+        if test:
+            log(libinput_view((TOUCH_NAME, VIRT_NAME)))
+
+        grab_when_idle(src, notify)
+        proc = Processor(src, virt, xc, log, test)
+        log('ready: the touchscreen now reaches X through the virtual touchscreen; hold 0.6 s and lift = right-click')
+
+        last_firefox = 0.0
+        firefox_done = not test
+        partial = b''
+        while True:
+            now = time.monotonic()
+            dl = proc.deadline()
+            wait = PING_S if dl is None else max(0.0, min(PING_S, dl - now))
+            r, _, _ = select.select([src.fd], [], [], wait)
+            now = time.monotonic()
+            notify.ping()
+            if r:
+                try:
+                    data = os.read(src.fd, EVENT.size * 256)
+                except BlockingIOError:
+                    data = b''
+                data = partial + data
+                full = len(data) - len(data) % EVENT.size
+                partial = data[full:]
+                for off in range(0, full, EVENT.size):
+                    _, _, typ, code, value = EVENT.unpack_from(data, off)
+                    proc.event(typ, code, value, now)
+            proc.timeout(time.monotonic())
+            if not firefox_done and now - last_firefox > 30:
+                last_firefox = now
+                for pid in find_procs(('firefox', 'GeckoMain', 'firefox-bin')):
+                    try:
+                        val = read_environ(pid).get('MOZ_USE_XINPUT2', '(unset)')
+                    except OSError:
+                        continue
+                    log('Firefox (pid %s) runs with MOZ_USE_XINPUT2=%s' % (pid, val))
+                    firefox_done = True
+                    break
+    finally:
+        if src.grabbed:
+            try:
+                src.grab(False)
+            except OSError:
+                pass
+        virt.close()
+        if 'proc' in locals():
+            log(proc.summary())
+        log('lumia-touch stopped: the real touchscreen is X\'s again')
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except SystemExit:
+        raise
+    except BaseException:
+        try:
+            Log(sys.argv[sys.argv.index('--log') + 1] if '--log' in sys.argv else None)(traceback.format_exc())
+        except Exception:
+            traceback.print_exc()
+        sys.exit(1)

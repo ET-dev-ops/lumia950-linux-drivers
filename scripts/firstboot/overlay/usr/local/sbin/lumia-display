@@ -370,6 +370,23 @@ VENUSBOOT=0
 if [ $VENUSTEST = 0 ]; then
     if [ -f $B/novenus.flag ]; then echo "video driver not loaded at boot: novenus.flag"; else VENUSBOOT=1; fi
 fi
+# Long-press right-click (lumia-touch.service; touch test 1, user 2026-12-20 "Do touch test 1 now", then "On lift"):
+# waits for the desktop, then passes the touchscreen on through a virtual touchscreen; a finger held still 0.6 s and
+# lifted becomes a right-click. Input devices and X only: no hardware access. If it stops, the kernel gives the real
+# touchscreen back to X. At every boot (short log touchboot-*.txt) unless D:\linux\norightclick.flag is there (the
+# off switch: not deleted here, so it stays until the user deletes it). D:\linux\touch.flag (one boot) runs it with
+# --test: the touchscreen's limits, X's touch devices and every touch (touch-*.txt), plus the desktop log.
+TOUCHTEST=0
+TOUCHBOOT=0
+if [ -f $B/touch.flag ]; then
+    rm -f $B/touch.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    TOUCHTEST=1
+    echo "touch test armed (lumia-touch --test after the desktop)"
+elif [ -f $B/norightclick.flag ]; then
+    echo "long-press right-click off: norightclick.flag"
+else
+    TOUCHBOOT=1
+fi
 [ $SMMUON = 1 ] && MSMOPT="$MSMOPT lumia_gpu_smmu=$SMMUMODE"	# test 8's 2 MiB alignment option is gone (msm #47 now counts only)
 # GPU test: the GPU becomes its own DRM device, so a GPU failure cannot take the display down. The GPU desktop
 # test keeps one device (display and GPU), as X with glamor and Mesa 22 need.
@@ -498,6 +515,14 @@ if [ $VENUSBOOT = 1 ]; then
     systemd-run --unit=lumia-venus-boot --no-block /usr/local/sbin/lumia-venus-boot $VL
     echo "video driver load started (rc=$?): after the desktop (venusboot-*.txt, venus-*.txt in $VL)"
 fi
+if [ $TOUCHTEST = 1 ] || [ $TOUCHBOOT = 1 ]; then
+    TL=$B/logs; [ -d $TL ] || { TL=/var/log/lumia; mkdir -p $TL; }
+    if [ $TOUCHTEST = 1 ]; then TA="--test --log $TL/touch-$(date +%Y%m%d-%H%M%S).txt"
+    else TA="--log $TL/touchboot-$(date +%Y%m%d-%H%M%S).txt"; fi
+    printf 'LUMIA_TOUCH_ARGS=%s\n' "$TA" > /run/lumia-touch.env
+    systemctl start --no-block lumia-touch.service
+    echo "long-press right-click started (rc=$?): after the desktop, lumia-touch $TA"
+fi
 # GPU clock test (D:\linux\gpuclock.flag, one boot; frequency scaling, msm #39): lumia-gpuclock-test asks the RPM
 # for each vendor GPU level, measures the real clock and VDD_GFX, and ends with the boot's own request. The flag's
 # first word picks the mode: levels (test 1, the default), units (test 2), ocmem (test 3), scale, power or bus. GPU desktop only.
@@ -539,7 +564,7 @@ if [ -f $B/desklog.flag ]; then
     DESKLOG=1
     rm -f $B/desklog.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
 fi
-if [ $ok = 1 ] && [ -d $B/logs ] && { [ $DESKLOG = 1 ] || [ $GPUSMMU = 1 ] || [ $SCANOUTTEST = 1 ] || [ $VENUSTEST = 1 ] || [ $GPUTEST = 1 ] || [ $PANELTEST = 1 ]; }; then
+if [ $ok = 1 ] && [ -d $B/logs ] && { [ $DESKLOG = 1 ] || [ $GPUSMMU = 1 ] || [ $SCANOUTTEST = 1 ] || [ $VENUSTEST = 1 ] || [ $TOUCHTEST = 1 ] || [ $GPUTEST = 1 ] || [ $PANELTEST = 1 ]; }; then
     systemd-run --unit=lumia-desktop-log --no-block /usr/local/sbin/lumia-desktop-log $B/logs 480
     echo "live desktop log started (rc=$?)"
 fi

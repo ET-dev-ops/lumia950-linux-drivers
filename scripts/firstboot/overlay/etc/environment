@@ -6,3 +6,5 @@
 # Lumia 950: 1440x2560 at ~560 ppi, so scale Qt and GTK apps 2x.
 QT_SCALE_FACTOR=2
 GDK_SCALE=2
+# Firefox: X input through XInput 2, for touch scrolling and pinch-zoom (touch test 1, 2026-12-20).
+MOZ_USE_XINPUT2=1

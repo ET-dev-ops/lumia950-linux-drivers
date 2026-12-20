@@ -1,0 +1,19 @@
+[Unit]
+Description=Lumia touchscreen: long-press right-click
+# Not enabled: lumia-display starts it at every boot (unless D:\linux\norightclick.flag; with --test on a
+# D:\linux\touch.flag boot) and writes /run/lumia-touch.env first.
+# If it stops for any reason the kernel ends its grab and X gets the real touchscreen back. At most 5 starts in
+# 5 minutes; exit code 3 (it refused to start, the touchscreen untouched) is not restarted.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+EnvironmentFile=/run/lumia-touch.env
+ExecStart=/usr/local/sbin/lumia-touch $LUMIA_TOUCH_ARGS
+Restart=on-failure
+RestartSec=2
+RestartPreventExitStatus=3
+WatchdogSec=20
+TimeoutStopSec=5
