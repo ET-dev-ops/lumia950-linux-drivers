@@ -388,6 +388,9 @@ fi
 # touchscreen back to X. At every boot (short log touchboot-*.txt) unless D:\linux\norightclick.flag is there (the
 # off switch: not deleted here, so it stays until the user deletes it). D:\linux\touch.flag (one boot) runs it with
 # --test: the touchscreen's limits, X's touch devices and every touch (touch-*.txt), plus the desktop log.
+# Touches that start while the screen is off are dropped (2026-12-21, user: "Touch wake fix"): they no longer wake the
+# screen or land as clicks; only the power button wakes it. D:\linux\touchwake.flag (stays until the user deletes
+# it) passes them on again (--touch-wakes). With norightclick.flag, X has the touchscreen itself and touches wake it.
 TOUCHTEST=0
 TOUCHBOOT=0
 if [ -f $B/touch.flag ]; then
@@ -456,29 +459,26 @@ fi
 # KDE's power profiles (/etc/xdg/powermanagementprofilesrc; the image's file, no package owns it): copied from
 # /usr/local/share/lumia/kde at every boot. The overlay is unpacked only when its version changes, so an edit made
 # for one boot stayed until then (power key test 2's 60 s screen-off did, 2026-12-21); now every boot starts from the
-# stored copy. D:\linux\kdepower.flag (stays until the user deletes it; for A/B tests: plasmashell crashed ~1 s after
-# "Forcing completion" while the profile had lidAction=0, see the profile's comment), first word: "image" = the
+# stored copy. D:\linux\kdepower.flag (stays until the user deletes it; for A/B tests), first word: "image" = the
 # image's own profile (no idle screen-off on AC or battery, power button = logout dialog, which never arrives while X
-# ignores the key); "nodpms" = ours without its screen-off groups; "nobuttons" = ours without its button groups;
-# "lid0" = ours with lidAction=0 (the profile that crashed plasmashell).
+# ignores the key); "nodpms" = ours without its screen-off groups; "nobuttons" = ours without its button groups.
 P=/etc/xdg/powermanagementprofilesrc
 KP=/usr/local/share/lumia/kde/powermanagementprofilesrc
 KDEPOWER=lumia
 if [ -f $B/kdepower.flag ]; then
     KDEPOWER=$(head -c 64 $B/kdepower.flag | tr -d '\r' | awk 'NR == 1 { print $1 }')
-    case "$KDEPOWER" in image|nodpms|nobuttons|lid0) ;; *) echo "kdepower.flag: unknown word '$KDEPOWER': using the lumia profile"; KDEPOWER=lumia;; esac
+    case "$KDEPOWER" in image|nodpms|nobuttons) ;; *) echo "kdepower.flag: unknown word '$KDEPOWER': using the lumia profile"; KDEPOWER=lumia;; esac
 fi
 if [ $KDEPOWER = image ] && [ -f $KP.image ]; then cp -f $KP.image $P
 elif [ -f $KP ]; then
     cp -f $KP $P
     [ $KDEPOWER = nodpms ] && sed -i '/^\[[A-Za-z]*\]\[DPMSControl\]$/,/^$/d' $P
     [ $KDEPOWER = nobuttons ] && sed -i '/^\[[A-Za-z]*\]\[HandleButtonEvents\]$/,/^$/d' $P
-    [ $KDEPOWER = lid0 ] && sed -i 's/^lidAction=.*/lidAction=0/' $P
 fi
 if [ $POWERKEYTEST = 1 ] && [ -f $P ]; then
     sed -i -e '/^\[[A-Za-z]*\]\[DPMSControl\]$/{n;s/^idleTime=.*/idleTime=60/}' $P
 fi
-echo "KDE power profile: $KDEPOWER ($(sha256sum $P | cut -c1-12)); screen off (s): $(grep -A1 -E '\]\[DPMSControl\]$' $P | sed -n 's/^idleTime=//p' | tr '\n' ' ')- button groups: $(grep -c '\]\[HandleButtonEvents\]$' $P); lidAction: $(sed -n 's/^lidAction=//p' $P | tr '\n' ' ')"
+echo "KDE power profile: $KDEPOWER ($(sha256sum $P | cut -c1-12)); screen off (s): $(grep -A1 -E '\]\[DPMSControl\]$' $P | sed -n 's/^idleTime=//p' | tr '\n' ' ')- button groups: $(grep -c '\]\[HandleButtonEvents\]$' $P); powerButtonAction: $(sed -n 's/^powerButtonAction=//p' $P | tr '\n' ' ')- lidAction: $(sed -n 's/^lidAction=//p' $P | tr '\n' ' ')"
 # KDE's power settings in effect: the defaults in $P, and any user's own file (System Settings), which overrides them.
 for h in /home/*; do
     f=$h/.config/powermanagementprofilesrc
@@ -621,6 +621,7 @@ if [ $TOUCHTEST = 1 ] || [ $TOUCHBOOT = 1 ]; then
     TL=$B/logs; [ -d $TL ] || { TL=/var/log/lumia; mkdir -p $TL; }
     if [ $TOUCHTEST = 1 ]; then TA="--test --log $TL/touch-$(date +%Y%m%d-%H%M%S).txt"
     else TA="--log $TL/touchboot-$(date +%Y%m%d-%H%M%S).txt"; fi
+    [ -f $B/touchwake.flag ] && TA="--touch-wakes $TA" && echo "touches wake the screen: touchwake.flag"
     printf 'LUMIA_TOUCH_ARGS=%s\n' "$TA" > /run/lumia-touch.env
     systemctl start --no-block lumia-touch.service
     echo "long-press right-click started (rc=$?): after the desktop, lumia-touch $TA"

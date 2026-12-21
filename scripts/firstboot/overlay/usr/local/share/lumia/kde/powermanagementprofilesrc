@@ -10,11 +10,7 @@
 # - Power button: nothing here (powerButtonAction=0). X ignores the key and lumia-powerkey switches the screen off and
 #   on: under X11, KDE's "toggle screen" finds the screen already on (X wakes it for the key press) and switches it off.
 # - Lid: lidAction=1 (sleep), the image's value, harmless here: the Hall sensor (SW_LID) reads "closed" without a
-#   cover, logind ignores the lid, every sleep state is masked, and no sleep attempt was logged on the 9 boots with
-#   it. UPower does report the lid
-#   (IgnoreLid=false), and with lidAction=0 plasmashell's battery applet sees "lid present, no lid action" and builds
-#   its "lid action blocked" item at startup: plasmashell then crashed ~1 s after loading (SIGSEGV in Qt's QML garbage
-#   collector) on all 4 boots that had it, and on none of the 9 with lidAction=1 (lid A/B, 2026-12-21).
+#   cover, but logind ignores the lid and every sleep state is masked, so nothing happens.
 # - No suspend on low battery (the image had it after 5 min): all sleep states are masked, suspend froze the phone.
 [AC]
 icon=battery-charging

@@ -24,11 +24,18 @@ How it works:
   position goes through the same matrices.
 - It keeps its own copy of the touchscreen's state (every slot's values), and brings the virtual device to that
   state at each forwarded frame, so a dropped touch never leaves a stale position on the virtual device.
+- A touch that starts while the screen is off (the power button or KDE's idle time; 2026-12-21, user: "Touch wake
+  fix") reaches nothing: X would wake the screen for it and pass it on as a click (in a pocket, say), so the whole
+  touch, from the first finger down until the last one lifts, is dropped and only the power button wakes the screen.
+  The screen's state is the display connector's DPMS state in sysfs, read once at each first finger down. A touch
+  that started while the screen was on is passed on to its end even if the screen goes off meanwhile. --touch-wakes
+  turns this off (touches wake the screen, as before).
 - If it stops for any reason, the kernel ends the grab and removes the virtual device, and X gets the real
   touchscreen back. The real touchscreen's X device is never disabled. systemd restarts it after a failure (at most
   5 starts in 5 minutes) and kills it if the main loop stops answering the watchdog for 20 s.
 
-Usage: lumia-touch [--test] [--log FILE]
+Usage: lumia-touch [--test] [--touch-wakes] [--log FILE]
+  --touch-wakes  pass on touches while the screen is off too (they wake it and reach the app under the finger)
   --test  also log the touchscreen's limits, X's touch devices, libinput's view and every touch (fingers, outcome);
           without it the log has only the start, the matrix copies, errors and a summary at the end.
 Exit codes: 0 stopped, 3 refused to start (no touchscreen, no uinput, X did not list the virtual touchscreen),
@@ -56,6 +63,7 @@ SLOP_MM = 1.5           # moved further: not a long press
 PING_S = 5.0            # watchdog pings at least this often (WatchdogSec=20)
 PANEL_MM = (64.7, 115.1)  # 5.2-inch 1440x2560 panel: the touchscreen's reported size is swapped (120 x 66 mm)
 XWAIT_S = 20.0          # X must list the virtual touchscreen within this time
+DPMS_GLOB = '/sys/class/drm/card*-DSI-*/dpms'   # the panel connector's DPMS state: On, Off (also Standby, Suspend)
 
 EV_SYN, EV_KEY, EV_ABS = 0x00, 0x01, 0x03
 SYN_REPORT, SYN_DROPPED = 0, 3
@@ -578,13 +586,44 @@ class XConn:
         return '\n'.join(out)
 
 
-IDLE, PENDING, HELD, PASS = 'idle', 'pending', 'held', 'pass'
+IDLE, PENDING, HELD, PASS, DARK = 'idle', 'pending', 'held', 'pass', 'dark'
+
+
+class Screen:
+    """Whether the panel is switched off, from the display connector's DPMS state in sysfs (what X's DPMS sets: it
+    followed X exactly in power key tests 1 and 2). No connector or a read error counts as on, so touches pass."""
+    def __init__(self, pattern=DPMS_GLOB):
+        self.pattern = pattern
+        self.paths = sorted(glob.glob(pattern))
+
+    def describe(self):
+        return ', '.join('%s=%s' % (p.split('/')[-2], self.read(p)) for p in self.paths) or 'no connector found'
+
+    @staticmethod
+    def read(path):
+        try:
+            with open(path) as f:
+                return f.read().strip()
+        except OSError as e:
+            return 'unreadable (%s)' % e.strerror
+
+    def dark(self):
+        if not self.paths:
+            self.paths = sorted(glob.glob(self.pattern))    # none yet (or it went away): look at every touch
+            if not self.paths:
+                return False
+        states = [self.read(p) for p in self.paths]
+        if any(st.startswith('unreadable') for st in states):
+            self.paths = sorted(glob.glob(self.pattern))      # the connector may have been renamed: look again
+            return False
+        return all(st != 'On' for st in states)
 
 
 class Processor:
     """Turns the real touchscreen's frames into frames on the virtual one, and long presses into right-clicks."""
-    def __init__(self, src, virt, xc, log, test):
+    def __init__(self, src, virt, xc, log, test, screen=None):
         self.src, self.virt, self.xc, self.log, self.test = src, virt, xc, log, test
+        self.screen = screen            # None: touches pass while the screen is off too (--touch-wakes)
         self.real = src.read_state()
         self.mode = IDLE
         self.pending = []
@@ -598,7 +637,7 @@ class Processor:
         self.held = False
         self.multi = False
         self.counts = {'tap': 0, 'drag': 0, 'multi-finger': 0, 'long press': 0, 'held, then dragged': 0,
-                       'held, then more fingers': 0}
+                       'held, then more fingers': 0, 'dropped, screen off': 0}
         self.dropping = False
         self.dropped = 0
 
@@ -631,6 +670,10 @@ class Processor:
             if n == 0:
                 self.virt.sync_to(self.real)
                 return
+            if self.screen is not None and self.screen.dark():
+                self.begin(now, n, mirror=False)
+                self.mode = DARK                # nothing reaches X until the last finger lifts
+                return
             self.begin(now, n)
             if n == 1:
                 self.mode = PENDING
@@ -642,6 +685,10 @@ class Processor:
                 self.virt.sync_to(self.real)
             return
         self.seq_max = max(self.seq_max, n)
+        if self.mode == DARK:
+            if n == 0:                          # the virtual touchscreen catches up at the next forwarded frame
+                self.end(now, 'dropped, screen off')
+            return
         if self.mode in (PENDING, HELD):
             self.pending[1:] = [self.real.copy()]      # the first frame and the latest are enough
             if n == 0:
@@ -673,12 +720,14 @@ class Processor:
             self.virt.sync_to(st)
         self.pending = []
 
-    def begin(self, now, n):
+    def begin(self, now, n, mirror=True):
         self.seq += 1
         self.seq_t0 = now
         self.seq_max = n
         self.held = self.multi = False
         self.click = None
+        if not mirror:
+            return
         try:
             copied = self.xc.mirror()
             if copied:
@@ -796,6 +845,7 @@ def libinput_view(names):
 
 def main(argv):
     test = '--test' in argv
+    wakes = '--touch-wakes' in argv
     path = argv[argv.index('--log') + 1] if '--log' in argv else None
     log = Log(path)
     notify = Notify()
@@ -860,8 +910,13 @@ def main(argv):
         if test:
             log(libinput_view((TOUCH_NAME, VIRT_NAME)))
 
+        screen = None if wakes else Screen()
+        if screen is None:
+            log('touches pass while the screen is off too (--touch-wakes): they wake it')
+        else:
+            log('touches that start while the screen is off are dropped (connector DPMS now: %s)' % screen.describe())
         grab_when_idle(src, notify)
-        proc = Processor(src, virt, xc, log, test)
+        proc = Processor(src, virt, xc, log, test, screen)
         log('ready: the touchscreen now reaches X through the virtual touchscreen; hold 0.6 s and lift = right-click')
 
         last_firefox = 0.0
