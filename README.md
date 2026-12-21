@@ -14,14 +14,14 @@ every test.
 |---|---|---|
 | CPU, 4× Cortex-A53 + 2× Cortex-A57 | PSCI (stock kernel) | Works: 6/6 cores online |
 | CPU frequency scaling | | Not working |
-| Display: dual-DSI command-mode AMOLED | `msm` DRM driver with the Lumia patches, `panel-lumia-talkman` | Works: continuous splash from the bootloader, brightness, screen off, panel sleep, DPMS, up to 60 frames/s |
+| Display: dual-DSI command-mode AMOLED | `msm` DRM driver with the Lumia patches, `panel-lumia-talkman` | Works: continuous splash from the bootloader, brightness, screen off, panel sleep, DPMS, up to 60 frames/s. The power button switches the screen off and on (`lumia-powerkey`; `D:\linux\nopowerkey.flag` turns it off), and KDE switches it off when idle: after 5 min plugged in, 2 min on battery |
 | Multimedia clocks | `mmcc-msm8994` (upstream, patched) | Works (display bus clocks and power domain kept on) |
 | GPU: Adreno 418 | `msm` (A418 added to the a4xx support), Mesa freedreno | Works: the desktop renders on the GPU, in its tile memory (next row) with a depth buffer, and KWin composites windows with OpenGL (on by default from 2026-12-16; `D:\linux\nokwin.flag` turns it off). Frequency scaling works: 180 to 600 MHz with load, the RPM setting the voltage (700 to 945 mV), and the lowest level while the GPU is idle; `D:\linux\gpumax.flag` keeps the GPU at 600 MHz |
 | GPU tile memory (GMEM in OCMEM) | `ocmem` (upstream, patched), `msm` | Works, on by default since 2026-12-16: 512 KiB of OCMEM locked for the GPU, Mesa renders in GMEM with a working depth test, and the desktop runs on it (5 min with Firefox, Okular and Kate, no GPU hang). A boot whose GMEM checks fail falls back to system memory; `D:\linux\nogmem.flag` turns it off |
 | Touchscreen: Synaptics S3708AR | `rmi_i2c` (built for the stock kernel) | Works |
-| Auto-rotation; accelerometer/gyro at I2C 2-0068 | | Not working: no answer from the sensor |
+| Auto-rotation; accelerometer/gyro at I2C 2-0068 | `lumia-rotate` (from userspace over I2C) | Works: the accelerometer (an InvenSense ICM-20x48-family chip) turns the screen with an animated turn; turns wait while the screen is off; `D:\linux\norotate.flag` turns it off. Gyro unused |
 | Compass, pressure, light/proximity | | Detected |
-| Hall sensor (flip cover) | | Detected |
+| Hall sensor (flip cover) | | Detected; it reads "closed" without a cover, so lid actions are off |
 | Bluetooth: QCA6174 over UART | | Firmware loads, setup completes |
 | Wi-Fi: QCA6174 over PCIe | | Not working |
 | USB | | Not working yet |

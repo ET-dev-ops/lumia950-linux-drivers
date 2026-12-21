@@ -41,7 +41,9 @@ How it works:
   with kscreen-doctor, after 3 of those in a row kscreen-doctor is used from then on, and --method kscreen uses only
   it. The screen's rotation and size are read back with xrandr --current after each turn and every 5 s (KScreen can
   apply its saved layout late after login). At most one turn every 2 s; after 3 turns in a row that did not take,
-  it waits 60 s.
+  it waits 60 s. No turn while X has the screen switched off (the power key, lumia-powerkey, or KDE's idle time;
+  2026-12-21): a mode set would light the panel again while X counts it as off. Checked with xset q only while a
+  turn is due, at most every 2 s; the turn follows once the screen is on.
 - systemd restarts it after a failure (at most 5 starts in 5 minutes; exit code 3, a refusal, is not restarted) and
   kills it if its loop stops answering the watchdog for 30 s.
 
@@ -109,6 +111,7 @@ SESSION_POLL_S = 2
 SESSION_SETTLE_S = 8
 SCREEN_CHECK_S = 5
 APPLY_GAP_S = 2
+DARK_CHECK_S = 2
 FAILS_BEFORE_WAIT, FAIL_WAIT_S = 3, 60
 READBACK_TRIES, READBACK_GAP_S = 3, 0.5
 READ_FAIL_LIMIT = 25    # 5 s of failed readings: stop (systemd restarts it)
@@ -363,6 +366,7 @@ class Rotator:
         self.read_errs = 0
         self.turns = self.failed = self.read_err_total = 0
         self.last_report = None
+        self.dark, self.dark_t = False, None
 
     def screen(self, why):
         """Reads the screen's rotation back; logs it when it changed outside this service."""
@@ -496,6 +500,27 @@ class Rotator:
         else:
             self.log('  KScreen has not saved its layout since the turn (no files in %s)' % d)
 
+    def screen_dark(self, now):
+        """Whether X has the screen switched off (DPMS: the power key or KDE's idle time). A turn sets a mode, and
+        that lights the output again while X still counts the screen as off, so turns wait until the screen is on.
+        Asked (xset q) only while a turn is due, at most every DARK_CHECK_S."""
+        if self.dark_t is not None and now - self.dark_t < DARK_CHECK_S:
+            return self.dark
+        self.dark_t = now
+        rc, out = -1, ''
+        try:
+            r = as_user(self.session, ['xset', 'q'])
+            rc, out = r.returncode, r.stdout
+        except Exception as e:
+            out = str(e)
+        m = re.search(r'Monitor is (?:in )?(\w+)', out) if rc == 0 else None
+        dark = bool(m) and m.group(1) != 'On'
+        if dark != self.dark:
+            self.log('the screen is off (X: monitor %s): turns wait until it is on' % m.group(1) if dark
+                     else 'the screen is on again: turning it')
+        self.dark = dark
+        return dark
+
     def step(self, now):
         try:
             g = accel_g(self.bus)
@@ -547,7 +572,8 @@ class Rotator:
             return
         want = ROTATION_OF[self.orient]
         if want != self.rot and now >= self.wait_until and (self.last_apply is None or now - self.last_apply >= APPLY_GAP_S):
-            self.turn(want)
+            if not self.screen_dark(now):
+                self.turn(want)
 
     def run(self):
         nxt = clock()

@@ -1,0 +1,19 @@
+[Unit]
+Description=Lumia power button: switches the screen off and on
+# Not enabled: lumia-display starts it at every boot (unless D:\linux\nopowerkey.flag; with --test on a
+# D:\linux\powerkey.flag boot), writes /run/lumia-powerkey.env first and installs the X setting that leaves the key
+# to it. It only reads the key's input device (no grab) and runs xset as the desktop's user. At most 5 starts in
+# 5 minutes; exit code 3 (no power key device) is not restarted.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+EnvironmentFile=/run/lumia-powerkey.env
+ExecStart=/usr/local/sbin/lumia-powerkey $LUMIA_POWERKEY_ARGS
+Restart=on-failure
+RestartSec=2
+RestartPreventExitStatus=3
+WatchdogSec=30
+TimeoutStopSec=5

@@ -1,0 +1,378 @@
+#!/usr/bin/python3
+"""lumia-powerkey: the Lumia 950's power button switches the screen off and on in the X11 desktop.
+
+Built 2026-12-21 (user: "lets finish the work"; display item 1 of what remained: the power button did nothing).
+lumia-display starts it as lumia-powerkey.service at every boot unless D:\\linux\\nopowerkey.flag is there (the off
+switch; it stays until the user deletes it); a D:\\linux\\powerkey.flag boot runs it with --test. No hardware access:
+it only reads the power key's input device and asks the X server (xset).
+
+Why not KDE: PowerDevil 5.26 has a "toggle screen" power-button action (powerButtonAction=128 = DPMSControl
+"ToggleOnOff", read from powerdevil_handlebuttoneventsaction.so), but under X11 it asks X for the screen's state when
+the key arrives, and X has already switched the screen on for that key press (X wakes the screen for any input
+event): a press on a dark screen would find it on and switch it off again. So X ignores the power key
+(30-lumia-powerkey.conf, which lumia-display installs only while this service runs), KDE's power-button action is
+"nothing" (/etc/xdg/powermanagementprofilesrc), and this service reads the key.
+
+How it works:
+- Opens the input device named pm8941_pwrkey read-only, without a grab: logind reads it too and keeps its long press
+  (HandlePowerKeyLongPress=poweroff); logind's short press stays "ignore".
+- Once the desktop runs (plasmashell with DISPLAY and a session bus), a press (KEY_POWER down) reads the screen's
+  state from the DSI connector's dpms in sysfs (On/Off; it followed X's DPMS state exactly in power key test 1; xset q
+  only if there is no connector): on -> xset dpms force off; off -> xset dpms force on, then xset s reset (counts as
+  activity, so KDE's idle count starts again). xset runs as the desktop's user (setpriv, no login session). Touching
+  the screen also switches it on (X does that for any input).
+- DPMS: PowerDevil 5.26 keeps X's DPMS disabled with all X timeouts 0 and enables it itself when it switches the
+  screen off (powerdevil_dpmsaction.so, test 1). xset enables it too; with the timeouts at 0 X never blanks by itself,
+  so it is left enabled.
+- Idle count: KDE counts the idle time from PowerDevil's start (test 1: ~6 s after plasmashell started, while the
+  desktop was still loading). 20 s after a new plasmashell appears (also after a restart), if the screen is on, one
+  xset s reset restarts the count from the loaded desktop.
+- A press within 0.5 s of the last one it acted on is ignored. Before the desktop runs (the login screen) a press
+  does nothing.
+- systemd restarts it after a failure (at most 5 starts in 5 minutes; exit code 3, no power key, is not restarted)
+  and kills it if its loop stops answering the watchdog for 30 s.
+
+Usage: lumia-powerkey [--test] [--log FILE]
+  --test  also logs every release (how long the key was held) and, when they change, the backlight's brightness and
+          the DSI connector's dpms (every 2 s) and X's monitor state and DPMS timeouts (xset q, every 10 s): shows KDE
+          switching the screen off when idle.
+Exit codes: 0 stopped, 3 refused (no power key device), 1 any other error (logged with its traceback).
+"""
+import errno
+import glob
+import os
+import pwd
+import re
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+import traceback
+
+PROC = '/proc'
+SYS = '/sys'
+KEY_NAME = 'pm8941_pwrkey'
+EV_KEY, KEY_POWER = 0x01, 116
+EVENT = struct.Struct('llHHi')      # struct input_event (64-bit): timeval, type, code, value
+DEVICE_WAIT_S = 30
+DEBOUNCE_S = 0.5
+SESSION_POLL_S = 2.0
+WATCH_S = 2.0
+XWATCH_S = 10.0
+LOADED_S = 20.0                     # after a new plasmashell: the desktop has loaded, the idle count restarts
+LOOP_S = 1.0
+CMD_TIMEOUT_S = 8                   # under the 30 s watchdog
+SESSION_VARS = ('DISPLAY', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'XDG_SESSION_TYPE',
+                'XDG_CURRENT_DESKTOP', 'KDE_FULL_SESSION', 'KDE_SESSION_VERSION', 'LANG')
+USER_PATH = '/usr/local/bin:/usr/bin'
+MONITOR = re.compile(r'Monitor is (?:in )?(\w+)')
+DPMS_STATE = re.compile(r'DPMS is (\w+)')
+TIMEOUTS = re.compile(r'Standby:\s*(\d+)\s+Suspend:\s*(\d+)\s+Off:\s*(\d+)')
+
+clock = time.monotonic
+sleep = time.sleep
+
+
+class Log:
+    def __init__(self, path):
+        self.f = open(path, 'a', buffering=1) if path else None
+
+    def __call__(self, msg):
+        try:
+            with open(PROC + '/uptime') as u:
+                t = float(u.read().split()[0])
+        except (OSError, ValueError):
+            t = clock()
+        for line in str(msg).splitlines() or ['']:
+            s = '%9.2f s  %s' % (t, line)
+            print(s, flush=True)
+            if self.f:
+                self.f.write(s + '\n')
+                self.f.flush()
+                os.fsync(self.f.fileno())
+
+
+class Notify:
+    """sd_notify: READY=1 once, WATCHDOG=1 at most once a second."""
+    def __init__(self):
+        self.addr = os.environ.get('NOTIFY_SOCKET')
+        self.sock = None
+        self.last = None
+        if self.addr:
+            if self.addr.startswith('@'):
+                self.addr = '\0' + self.addr[1:]
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+
+    def send(self, msg):
+        if self.sock:
+            try:
+                self.sock.sendto(msg.encode(), self.addr)
+            except OSError:
+                pass
+
+    def ping(self):
+        now = clock()
+        if self.last is None or now - self.last >= 1.0:
+            self.last = now
+            self.send('WATCHDOG=1')
+
+
+def read(path, default=None):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def find_key():
+    """/dev/input/eventN of the power key, or None."""
+    for d in sorted(glob.glob(SYS + '/class/input/event*')):
+        if read(d + '/device/name') == KEY_NAME:
+            return '/dev/input/' + os.path.basename(d)
+    return None
+
+
+def read_environ(pid):
+    with open('%s/%s/environ' % (PROC, pid), 'rb') as f:
+        items = f.read().split(b'\0')
+    env = {}
+    for it in items:
+        k, sep, v = it.partition(b'=')
+        if sep:
+            env[k.decode(errors='replace')] = v.decode(errors='replace')
+    return env
+
+
+def find_session():
+    """{pid, uid, gid, user, env} of the running Plasma session, or None (as lumia-rotate finds it)."""
+    for pid in sorted(p for p in os.listdir(PROC) if p.isdigit()):
+        if read('%s/%s/comm' % (PROC, pid)) != 'plasmashell':
+            continue
+        try:
+            env = read_environ(pid)
+            st = os.stat('%s/%s' % (PROC, pid))
+            user = pwd.getpwuid(st.st_uid)
+        except (OSError, KeyError):
+            continue
+        if env.get('DISPLAY') and env.get('DBUS_SESSION_BUS_ADDRESS'):
+            keep = {k: env[k] for k in SESSION_VARS if k in env}
+            keep.setdefault('XAUTHORITY', os.path.join(user.pw_dir, '.Xauthority'))
+            keep['HOME'] = user.pw_dir
+            keep['PATH'] = USER_PATH
+            return {'pid': pid, 'uid': st.st_uid, 'gid': st.st_gid, 'user': user.pw_name, 'env': keep}
+    return None
+
+
+def as_user(session, argv, timeout=CMD_TIMEOUT_S):
+    """Runs argv as the session's user, without a login session (setpriv: no PAM)."""
+    cmd = ['setpriv', '--reuid=%d' % session['uid'], '--regid=%d' % session['gid'], '--init-groups', 'env', '-i'] + \
+          ['%s=%s' % kv for kv in sorted(session['env'].items())] + argv
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+class PowerKey:
+    def __init__(self, log, test, notify):
+        self.log, self.test, self.notify = log, test, notify
+        self.session, self.next_session = None, 0.0
+        self.last_act = None
+        self.down_t = None
+        self.loaded_at = None            # when to restart the idle count for the current plasmashell
+        self.watch_t, self.xwatch_t, self.xseen, self.watched = None, None, None, None
+        self.presses = self.offs = self.ons = self.ignored = self.failed = 0
+
+    def update_session(self, now):
+        if self.session and not os.path.exists('%s/%s' % (PROC, self.session['pid'])):
+            self.log('the desktop is gone (plasmashell %s ended)' % self.session['pid'])
+            self.session = None
+        if not self.session and now >= self.next_session:
+            self.next_session = now + SESSION_POLL_S
+            self.session = find_session()
+            if self.session:
+                self.loaded_at = now + LOADED_S
+                self.log('desktop found (user %s, DISPLAY %s): the power key switches the screen off and on'
+                         % (self.session['user'], self.session['env'].get('DISPLAY')))
+
+    def xset(self, *args):
+        """(exit code, stdout, message) of xset ARGS as the desktop's user."""
+        self.notify.ping()
+        try:
+            r = as_user(self.session, ['xset'] + list(args))
+            return r.returncode, r.stdout, (r.stderr or '').strip()[:200]
+        except Exception as e:
+            return -1, '', str(e)[:200]
+
+    def x_state(self):
+        """{monitor, dpms, timeouts} from xset q, or None. With DPMS disabled xset prints no monitor line: on."""
+        rc, out, msg = self.xset('q')
+        if rc:
+            self.log('xset q failed: rc=%s %s' % (rc, msg))
+            return None
+        d = DPMS_STATE.search(out)
+        m = MONITOR.search(out)
+        t = TIMEOUTS.search(out)
+        dpms = d.group(1) if d else '?'
+        return {'monitor': m.group(1) if m else ('On' if dpms == 'Disabled' else '?'), 'dpms': dpms,
+                'timeouts': '/'.join(t.groups()) if t else '?'}
+
+    def screen_on(self):
+        """(True/False/None, where from): the DSI connector's dpms in sysfs, else X's monitor state (xset q)."""
+        vals = [read(c + '/dpms') for c in sorted(glob.glob(SYS + '/class/drm/card*-DSI-*'))]
+        vals = [v for v in vals if v]
+        if vals:
+            return vals[0] == 'On', 'connector ' + vals[0]
+        st = self.x_state()
+        if st is None:
+            return None, 'xset q failed'
+        return st['monitor'] == 'On', 'X monitor %s' % st['monitor']
+
+    def press(self, now):
+        self.presses += 1
+        if self.last_act is not None and now - self.last_act < DEBOUNCE_S:
+            self.ignored += 1
+            if self.test:
+                self.log('power key pressed %.2f s after the last one: ignored' % (now - self.last_act))
+            return
+        self.update_session(now)
+        if not self.session:
+            self.log('power key pressed: no desktop yet: nothing done')
+            return
+        t0 = clock()
+        on, how = self.screen_on()
+        if on is None:
+            self.failed += 1
+            self.log('power key: screen state unknown (%s): nothing done' % how)
+            return
+        steps = []
+        if on:
+            rc, _, msg = self.xset('dpms', 'force', 'off')
+            steps.append('force off rc=%s%s %.0f ms' % (rc, ' ' + msg if msg else '', (clock() - t0) * 1000))
+            to = 'off'
+        else:
+            rc, _, msg = self.xset('dpms', 'force', 'on')
+            steps.append('force on rc=%s%s %.0f ms' % (rc, ' ' + msg if msg else '', (clock() - t0) * 1000))
+            rc2, _, msg2 = self.xset('s', 'reset')
+            steps.append('s reset rc=%s%s' % (rc2, ' ' + msg2 if msg2 else ''))
+            to = 'on'
+        self.last_act = clock()
+        if self.loaded_at is not None:
+            self.loaded_at = None            # the user is active: no idle-count restart needed
+        if rc:
+            self.failed += 1
+        elif to == 'off':
+            self.offs += 1
+        else:
+            self.ons += 1
+        self.log('power key: screen %s -> %s: %s; %.0f ms' % (how, to, '; '.join(steps), (clock() - t0) * 1000))
+        self.watch_t = None              # test mode: look again at once
+
+    def loaded(self, now):
+        """Once per plasmashell, LOADED_S after it appeared: restart KDE's idle count if the screen is on."""
+        if self.loaded_at is None or now < self.loaded_at or not self.session:
+            return
+        self.loaded_at = None
+        on, how = self.screen_on()
+        if not on:
+            self.log('desktop loaded: screen not on (%s): idle count left alone' % how)
+            return
+        rc, _, msg = self.xset('s', 'reset')
+        self.log('desktop loaded: idle count restarted (xset s reset rc=%s%s)' % (rc, ' ' + msg if msg else ''))
+
+    def watch(self, now):
+        """Test mode: the backlight and the connector's dpms (every 2 s), X's monitor state and DPMS timeouts (every
+        10 s), logged when they change."""
+        if not self.session or (self.watch_t is not None and now - self.watch_t < WATCH_S):
+            return
+        self.watch_t = now
+        if self.xwatch_t is None or now - self.xwatch_t >= XWATCH_S:
+            self.xwatch_t = now
+            st = self.x_state()
+            self.xseen = (st['monitor'], st['dpms'], st['timeouts']) if st else ('?', '?', '?')
+        bl = ' '.join('%s=%s' % (os.path.basename(d), read(d + '/brightness', '?'))
+                      for d in sorted(glob.glob(SYS + '/class/backlight/*'))) or 'none'
+        cn = ' '.join('%s=%s' % (os.path.basename(c), read(c + '/dpms', '?'))
+                      for c in sorted(glob.glob(SYS + '/class/drm/card*-DSI-*'))) or 'none'
+        seen = (cn, bl) + self.xseen
+        if seen != self.watched:
+            self.watched = seen
+            self.log('  watch: connector dpms %s; backlight %s; X (every 10 s): monitor %s, DPMS %s, timeouts '
+                     '(standby/suspend/off s) %s' % seen)
+
+    def run(self, fd):
+        while True:
+            self.notify.ping()
+            r, _, _ = select.select([fd], [], [], LOOP_S)
+            if r:
+                try:
+                    data = os.read(fd, EVENT.size * 32)
+                except BlockingIOError:
+                    data = b''
+                except OSError as e:
+                    if e.errno == errno.ENODEV:
+                        raise RuntimeError('the power key device went away')
+                    raise
+                for off in range(0, len(data) - EVENT.size + 1, EVENT.size):
+                    _, _, typ, code, val = EVENT.unpack_from(data, off)
+                    if typ != EV_KEY or code != KEY_POWER:
+                        continue
+                    now = clock()
+                    if val == 1:
+                        self.down_t = now
+                        self.press(now)
+                    elif val == 0 and self.test:
+                        self.log('  power key released after %.2f s'
+                                 % (now - self.down_t if self.down_t is not None else -1))
+            now = clock()
+            self.update_session(now)
+            self.loaded(now)
+            if self.test:
+                self.watch(now)
+
+
+def main(argv):
+    test = '--test' in argv
+    path = argv[argv.index('--log') + 1] if '--log' in argv else None
+    if path:
+        os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    log = Log(path)
+
+    def stop(signum, frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    notify = Notify()
+    log('lumia-powerkey start (pid %d%s), kernel %s' % (os.getpid(), ', test' if test else '', os.uname().release))
+    keys = None
+    fd = None
+    try:
+        end = clock() + DEVICE_WAIT_S
+        dev = find_key()
+        while dev is None and clock() < end:
+            sleep(0.5)
+            dev = find_key()
+        if dev is None:
+            log('no input device named %s: stop' % KEY_NAME)
+            return 3
+        fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+        log('power key %s = %s, read without a grab (logind keeps its long press)' % (KEY_NAME, dev))
+        notify.send('READY=1')
+        keys = PowerKey(log, test, notify)
+        keys.run(fd)
+        return 0
+    except Exception:
+        log('error:\n' + traceback.format_exc())
+        return 1
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if keys:
+            log('%d presses: %d switched the screen off, %d on, %d ignored (too soon), %d failed'
+                % (keys.presses, keys.offs, keys.ons, keys.ignored, keys.failed))
+        log('lumia-powerkey stop')
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

@@ -13,7 +13,8 @@
 # Logs to D:\linux\logs\display-*.txt.
 set -u
 # GPU desktop settings last one boot: SDDM's X server wrapper and the session's Mesa setting go at every boot.
-rm -f /etc/sddm.conf.d/zz-lumia-gpu.conf /etc/profile.d/lumia-gpu.sh
+# So does the X setting that leaves the power key to lumia-powerkey (put back below when that service starts).
+rm -f /etc/sddm.conf.d/zz-lumia-gpu.conf /etc/profile.d/lumia-gpu.sh /etc/X11/xorg.conf.d/30-lumia-powerkey.conf
 grep -qE '(^| )lumia\.kmstest( |$)' /proc/cmdline && exit 0     # the display test loads the modules itself
 
 L=/usr/local/lib/lumia
@@ -425,6 +426,65 @@ elif [ -f $B/norotate.flag ]; then
 else
     ROTATEBOOT=1
 fi
+# Power button (lumia-powerkey.service; 2026-12-21, user: "lets finish the work"): a press switches the screen off,
+# the next one on (xset as the desktop's user). X must not see the key (X wakes the screen for any key press, so a
+# toggle that X saw would never switch the screen back on): 30-lumia-powerkey.conf makes X ignore it, installed only
+# while the service runs. KDE's power-button action is "nothing" (/etc/xdg/powermanagementprofilesrc, which also
+# sets KDE's idle screen-off times, without dimming: KDE's dimming ends at brightness 0, black on this panel; power
+# key test 1). Once the desktop has loaded, lumia-powerkey restarts the idle count (xset s reset), so the idle time
+# is counted from a usable desktop, not from PowerDevil's start. Input device and X only: no hardware access. At
+# every boot (short log powerkeyboot-*.txt) unless D:\linux\nopowerkey.flag is there (the off switch: not deleted
+# here, so it stays until the user deletes it; X then keeps the key, and with KDE's action "nothing" it does
+# nothing). D:\linux\powerkey.flag (one boot) runs it with --test (powerkey-*.txt: every press and release, and
+# every 2 s X's screen state, DPMS timeouts and the backlight when they change) and shortens KDE's idle time for that
+# boot only (screen off after 60 s, plugged in or not), plus the desktop log.
+POWERKEYTEST=0
+POWERKEYBOOT=0
+if [ -f $B/powerkey.flag ]; then
+    rm -f $B/powerkey.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    POWERKEYTEST=1
+    echo "power key test armed (lumia-powerkey --test; KDE idle: screen off after 60 s this boot)"
+elif [ -f $B/nopowerkey.flag ]; then
+    echo "power key off: nopowerkey.flag (X keeps the key; it does nothing)"
+else
+    POWERKEYBOOT=1
+fi
+if [ $POWERKEYTEST = 1 ] || [ $POWERKEYBOOT = 1 ]; then
+    cp -f $T/30-lumia-powerkey.conf $D/30-lumia-powerkey.conf
+    echo "X: leaves the power key to lumia-powerkey (rc=$?)"
+fi
+# KDE's power profiles (/etc/xdg/powermanagementprofilesrc; the image's file, no package owns it): copied from
+# /usr/local/share/lumia/kde at every boot. The overlay is unpacked only when its version changes, so an edit made
+# for one boot stayed until then (power key test 2's 60 s screen-off did, 2026-12-21); now every boot starts from the
+# stored copy. D:\linux\kdepower.flag (stays until the user deletes it; for A/B tests: plasmashell crashed ~1 s after
+# "Forcing completion" while the profile had lidAction=0, see the profile's comment), first word: "image" = the
+# image's own profile (no idle screen-off on AC or battery, power button = logout dialog, which never arrives while X
+# ignores the key); "nodpms" = ours without its screen-off groups; "nobuttons" = ours without its button groups;
+# "lid0" = ours with lidAction=0 (the profile that crashed plasmashell).
+P=/etc/xdg/powermanagementprofilesrc
+KP=/usr/local/share/lumia/kde/powermanagementprofilesrc
+KDEPOWER=lumia
+if [ -f $B/kdepower.flag ]; then
+    KDEPOWER=$(head -c 64 $B/kdepower.flag | tr -d '\r' | awk 'NR == 1 { print $1 }')
+    case "$KDEPOWER" in image|nodpms|nobuttons|lid0) ;; *) echo "kdepower.flag: unknown word '$KDEPOWER': using the lumia profile"; KDEPOWER=lumia;; esac
+fi
+if [ $KDEPOWER = image ] && [ -f $KP.image ]; then cp -f $KP.image $P
+elif [ -f $KP ]; then
+    cp -f $KP $P
+    [ $KDEPOWER = nodpms ] && sed -i '/^\[[A-Za-z]*\]\[DPMSControl\]$/,/^$/d' $P
+    [ $KDEPOWER = nobuttons ] && sed -i '/^\[[A-Za-z]*\]\[HandleButtonEvents\]$/,/^$/d' $P
+    [ $KDEPOWER = lid0 ] && sed -i 's/^lidAction=.*/lidAction=0/' $P
+fi
+if [ $POWERKEYTEST = 1 ] && [ -f $P ]; then
+    sed -i -e '/^\[[A-Za-z]*\]\[DPMSControl\]$/{n;s/^idleTime=.*/idleTime=60/}' $P
+fi
+echo "KDE power profile: $KDEPOWER ($(sha256sum $P | cut -c1-12)); screen off (s): $(grep -A1 -E '\]\[DPMSControl\]$' $P | sed -n 's/^idleTime=//p' | tr '\n' ' ')- button groups: $(grep -c '\]\[HandleButtonEvents\]$' $P); lidAction: $(sed -n 's/^lidAction=//p' $P | tr '\n' ' ')"
+# KDE's power settings in effect: the defaults in $P, and any user's own file (System Settings), which overrides them.
+for h in /home/*; do
+    f=$h/.config/powermanagementprofilesrc
+    if [ -f "$f" ]; then echo "KDE power settings of $(basename $h) (override $P): $(grep -v '^$' "$f" | tr '\n' ' ' | cut -c1-700)"
+    else echo "KDE power settings of $(basename $h): none of their own ($P applies)"; fi
+done
 [ $SMMUON = 1 ] && MSMOPT="$MSMOPT lumia_gpu_smmu=$SMMUMODE"	# test 8's 2 MiB alignment option is gone (msm #47 now counts only)
 # GPU test: the GPU becomes its own DRM device, so a GPU failure cannot take the display down. The GPU desktop
 # test keeps one device (display and GPU), as X with glamor and Mesa 22 need.
@@ -575,6 +635,14 @@ if [ $ROTATETEST = 1 ] || [ $ROTATEBOOT = 1 ]; then
     systemctl start --no-block lumia-rotate.service
     echo "auto-rotation started (rc=$?): lumia-rotate $RA"
 fi
+if [ $POWERKEYTEST = 1 ] || [ $POWERKEYBOOT = 1 ]; then
+    PL=$B/logs; [ -d $PL ] || { PL=/var/log/lumia; mkdir -p $PL; }
+    if [ $POWERKEYTEST = 1 ]; then PA="--test --log $PL/powerkey-$(date +%Y%m%d-%H%M%S).txt"
+    else PA="--log $PL/powerkeyboot-$(date +%Y%m%d-%H%M%S).txt"; fi
+    printf 'LUMIA_POWERKEY_ARGS=%s\n' "$PA" > /run/lumia-powerkey.env
+    systemctl start --no-block lumia-powerkey.service
+    echo "power key started (rc=$?): lumia-powerkey $PA"
+fi
 # GPU clock test (D:\linux\gpuclock.flag, one boot; frequency scaling, msm #39): lumia-gpuclock-test asks the RPM
 # for each vendor GPU level, measures the real clock and VDD_GFX, and ends with the boot's own request. The flag's
 # first word picks the mode: levels (test 1, the default), units (test 2), ocmem (test 3), scale, power or bus. GPU desktop only.
@@ -616,7 +684,7 @@ if [ -f $B/desklog.flag ]; then
     DESKLOG=1
     rm -f $B/desklog.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
 fi
-if [ $ok = 1 ] && [ -d $B/logs ] && { [ $DESKLOG = 1 ] || [ $GPUSMMU = 1 ] || [ $SCANOUTTEST = 1 ] || [ $VENUSTEST = 1 ] || [ $TOUCHTEST = 1 ] || [ $ACCELTEST = 1 ] || [ $ROTATETEST = 1 ] || [ $GPUTEST = 1 ] || [ $PANELTEST = 1 ]; }; then
+if [ $ok = 1 ] && [ -d $B/logs ] && { [ $DESKLOG = 1 ] || [ $GPUSMMU = 1 ] || [ $SCANOUTTEST = 1 ] || [ $VENUSTEST = 1 ] || [ $TOUCHTEST = 1 ] || [ $ACCELTEST = 1 ] || [ $ROTATETEST = 1 ] || [ $POWERKEYTEST = 1 ] || [ $GPUTEST = 1 ] || [ $PANELTEST = 1 ]; }; then
     systemd-run --unit=lumia-desktop-log --no-block /usr/local/sbin/lumia-desktop-log $B/logs 480
     echo "live desktop log started (rc=$?)"
 fi

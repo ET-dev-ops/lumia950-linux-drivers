@@ -1,0 +1,59 @@
+# Lumia 950: KDE PowerDevil 5.26's default profiles (lumia overlay, 2026-12-21). lumia-display copies it to
+# /etc/xdg/powermanagementprofilesrc at every boot (that file came with the image and no package owns it; the
+# image's own version is kept next to this one as powermanagementprofilesrc.image). A user's own
+# ~/.config/powermanagementprofilesrc (System Settings > Power Management) overrides any key here.
+# - Idle: the screen switches off (X DPMS: the whole display pipeline goes down with the panel asleep, panel test 4).
+#   Plugged in ("AC"; the PC's USB port counts): after 5 min. On battery: 2 min. Low battery: 1 min (seconds below).
+# - No dimming: PowerDevil 5.26 dims in steps to half brightness, 1/8, then brightness 0, and on this panel 0 is
+#   black with the screen still on (power key test 1, 2026-12-21: black 30 s into the idle time, so a power key press
+#   then "switched off" a screen that already looked off).
+# - Power button: nothing here (powerButtonAction=0). X ignores the key and lumia-powerkey switches the screen off and
+#   on: under X11, KDE's "toggle screen" finds the screen already on (X wakes it for the key press) and switches it off.
+# - Lid: lidAction=1 (sleep), the image's value, harmless here: the Hall sensor (SW_LID) reads "closed" without a
+#   cover, logind ignores the lid, every sleep state is masked, and no sleep attempt was logged on the 9 boots with
+#   it. UPower does report the lid
+#   (IgnoreLid=false), and with lidAction=0 plasmashell's battery applet sees "lid present, no lid action" and builds
+#   its "lid action blocked" item at startup: plasmashell then crashed ~1 s after loading (SIGSEGV in Qt's QML garbage
+#   collector) on all 4 boots that had it, and on none of the 9 with lidAction=1 (lid A/B, 2026-12-21).
+# - No suspend on low battery (the image had it after 5 min): all sleep states are masked, suspend froze the phone.
+[AC]
+icon=battery-charging
+
+[AC][BrightnessControl]
+value=80
+
+[AC][DPMSControl]
+idleTime=300
+
+[AC][HandleButtonEvents]
+lidAction=1
+powerButtonAction=0
+
+[Battery]
+icon=battery-060
+
+[Battery][BrightnessControl]
+value=30
+
+[Battery][DPMSControl]
+idleTime=120
+
+[Battery][HandleButtonEvents]
+lidAction=1
+powerButtonAction=0
+
+[LowBattery]
+icon=battery-low
+
+[LowBattery][BrightnessControl]
+value=30
+
+[LowBattery][DPMSControl]
+idleTime=60
+
+[LowBattery][HandleButtonEvents]
+lidAction=1
+powerButtonAction=0
+
+[migration]
+kdedShortcutMigration=true
