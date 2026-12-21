@@ -126,6 +126,25 @@ aarch64-linux-gnu-gcc --sysroot=$M -O2 -s -Wall -Wextra -Werror -o usr/local/bin
     $SRC/scripts/gltest/lumia-gl-test.c -lEGL -lGLESv2 -lgbm
 aarch64-linux-gnu-gcc --sysroot=$M -O2 -s -Wall -Wextra -Werror -o usr/local/bin/lumia-xshot \
     $SRC/scripts/gltest/lumia-xshot.c -lX11
+# Screen turns for lumia-rotate: no dark panel, and the turn animation (X RandR + RENDER + DAMAGE; no hardware writes)
+aarch64-linux-gnu-gcc --sysroot=$M -O2 -s -Wall -Wextra -Werror -o usr/local/bin/lumia-rotate-anim \
+    $SRC/scripts/rotate/lumia-rotate-anim.c -lXrandr -lXrender -lXdamage -lXfixes -lX11 -lm
+# Screen-sized copies of the default wallpaper (North: one 5120x2880 PNG per colour scheme), which Plasma picks for
+# the screen's size: a quarter of the pixels to decode again on each turn between portrait and landscape (the turn
+# animation's test, 2026-12-21: the rest of the screen stayed black while Plasma redrew it). Made on the PC from the
+# image's PNGs by scripts/wallpaper/make-north-copies.ps1 into out/wallpaper/North (not in git). Binary: after the
+# CR-stripping pass.
+for d in images images_dark; do
+    for f in 2560x1440.jpg 1440x2560.jpg; do
+        [ -s $OUT/wallpaper/North/$d/$f ] || { echo "missing out/wallpaper/North/$d/$f: run scripts/wallpaper/make-north-copies.ps1" >&2; exit 1; }
+        install -D -m 644 $OUT/wallpaper/North/$d/$f usr/share/wallpapers/North/contents/$d/$f
+    done
+    # The 2560x1440 copy again as 5120x2880.jpg (rotation build 5): with QT_SCALE_FACTOR=2 Plasma asks for twice the
+    # screen, 5120x2880 in landscape, which the PNG matched exactly (build 4's test: it decoded the 16.6 MB PNG on
+    # every turn to landscape, ~2.5 s). Same name size, so it ties with the PNG; the package's file list is sorted
+    # by name and Plasma keeps the first of equals, so the JPEG is used. Its pixels fit the real 2560x1440 screen.
+    install -m 644 $OUT/wallpaper/North/$d/2560x1440.jpg usr/share/wallpapers/North/contents/$d/5120x2880.jpg
+done
 # CPU and memory numbers for the CPU memory test (lumia-gpuclock-test mode cpubw)
 aarch64-linux-gnu-gcc --sysroot=$M -O2 -s -Wall -Wextra -Werror -pthread -o usr/local/bin/lumia-membench \
     $SRC/scripts/cputest/lumia-membench.c

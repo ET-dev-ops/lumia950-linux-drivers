@@ -407,7 +407,11 @@ fi
 # boot (short log rotateboot-*.txt) unless D:\linux\norotate.flag is there (the off switch: not deleted here, so it
 # stays until the user deletes it); not on an accel.flag boot (the test uses the chip; rotate.flag then waits for the
 # next boot). D:\linux\rotate.flag (one boot) runs it with --test: a reading every second, every decision and whether
-# KScreen saved each turn (rotate-*.txt), plus the desktop log.
+# KScreen saved each turn (rotate-*.txt), plus the desktop log. Since 2026-12-21 (user: "i want the turns smooth")
+# lumia-rotate-anim makes each turn: no dark panel (the screen goes through a 2560x2560 square under an X server
+# grab instead of switching the output off) and an animation: the old picture pulls in a little from the edges,
+# held while Plasma lays out, then turns upright while it dissolves into the new desktop; xrandr when it fails. D:\linux\norotateanim.flag (stays until the user deletes it):
+# the same turn without the animation.
 ROTATETEST=0
 ROTATEBOOT=0
 if [ $ACCELTEST = 1 ]; then
@@ -566,6 +570,7 @@ if [ $ROTATETEST = 1 ] || [ $ROTATEBOOT = 1 ]; then
     if [ $ROTATETEST = 1 ]; then RA="--test --log $RL/rotate-$(date +%Y%m%d-%H%M%S).txt"
     else RA="--log $RL/rotateboot-$(date +%Y%m%d-%H%M%S).txt"; fi
     if [ -f $B/rotatekscreen.flag ]; then RA="--method kscreen $RA"; echo "auto-rotation turns with kscreen-doctor: rotatekscreen.flag"; fi
+    if [ -f $B/norotateanim.flag ]; then RA="--anim switch $RA"; echo "auto-rotation turns without the animation: norotateanim.flag"; fi
     printf 'LUMIA_ROTATE_ARGS=%s\n' "$RA" > /run/lumia-rotate.env
     systemctl start --no-block lumia-rotate.service
     echo "auto-rotation started (rc=$?): lumia-rotate $RA"

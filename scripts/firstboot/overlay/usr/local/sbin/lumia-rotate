@@ -22,27 +22,41 @@ How it works:
   the screen at least 27 degrees from flat and the reading between 0.7 and 1.4 g (not shaken). A way up seen in 4
   readings in a row (0.8 s) becomes the phone's orientation; flat or in between changes nothing.
 - Once the desktop runs (plasmashell with DISPLAY and a session bus), and 8 s after that, it turns the screen to the
-  phone's orientation with xrandr (xrandr --output NAME --rotate normal|right|left|inverted), run as the desktop's
-  user (setpriv, no login session). The KScreen daemon (kded) sees the change like any other and, as it did for
+  phone's orientation with lumia-rotate-anim (2026-12-21, user: "i want the turns smooth ... i need that animation
+  that pulls in the desktop and switches it"), run as the desktop's user (setpriv, no login session). It turns the
+  screen without the panel going dark (xrandr --rotate between portrait and landscape switches the output off, and
+  the panel driver puts the panel to sleep for 0.5-0.67 s): under one X server grab the screen grows to a square
+  that holds both shapes, the output turns, the screen shrinks to its new size. Around that, it covers the screen
+  with a still copy of it that pulls in a little from the screen's edges (as Windows tablets do), holds it while
+  Plasma lays the desktop out again (between portrait and landscape: until the wallpaper is redrawn for the new
+  size, at most 3 s), then turns the copy upright while it dissolves into the new desktop (builds 2-4,
+  2026-12-21: build 1's copy shrank to fit and took ~3.3 s a turn, "too extreme"). A turn it does not make (exit
+  code not 0, or the rotation or screen size does not read back) is made with xrandr (xrandr --output NAME --rotate normal|right|left|inverted, build 2's way, where the
+  panel goes dark); after 3 of those in a row, xrandr from then on. --anim switch: the turn without the animation;
+  --anim off: xrandr only. The KScreen daemon (kded) sees the change like any other and, as it did for
   kscreen-doctor's turns on the rotation test boot, maps the touchscreen to the turned screen (the libinput
   Calibration Matrix; only kded's kscreen module sets it) and saves the layout; lumia-touch copies the mapping to its
   virtual touchscreen at the next touch. kscreen-doctor (output.NAME.rotation.none|right|left|inverted) took
-  2.3-3.6 s per turn, ~1.9 s of it starting up; it stays as the fallback: a turn xrandr could not make is tried with
-  kscreen-doctor, after 3 of those in a row kscreen-doctor is used from then on, and --method kscreen uses only it.
-  The screen's rotation is read back with xrandr --current after each turn and every 5 s (KScreen can apply its
-  saved layout late after login). At most one turn every 2 s; after 3 turns in a row that did not take, it waits
-  60 s.
+  2.3-3.6 s per turn, ~1.9 s of it starting up; it stays as the last fallback: a turn xrandr could not make is tried
+  with kscreen-doctor, after 3 of those in a row kscreen-doctor is used from then on, and --method kscreen uses only
+  it. The screen's rotation and size are read back with xrandr --current after each turn and every 5 s (KScreen can
+  apply its saved layout late after login). At most one turn every 2 s; after 3 turns in a row that did not take,
+  it waits 60 s.
 - systemd restarts it after a failure (at most 5 starts in 5 minutes; exit code 3, a refusal, is not restarted) and
   kills it if its loop stops answering the watchdog for 30 s.
 
 Orientation -> KScreen rotation (accel test 2: the landscape layout KScreen restores, Rotate_270 = right, is viewed
 with the phone's top to the left): upright -> none, top left -> right, top right -> left, upside down -> inverted.
 
-Usage: lumia-rotate [--test] [--method xrandr|kscreen] [--log FILE]
+Usage: lumia-rotate [--test] [--method xrandr|kscreen] [--anim on|switch|off] [--log FILE]
   --test    also log a reading every second with what it decided, the screen's xrandr line after each turn, and
-            whether KScreen saved the layout 2 s after each turn (the newest file in ~/.local/share/kscreen).
-  --method  how to turn the screen: xrandr (the default; kscreen-doctor when a turn does not take) or kscreen
-            (kscreen-doctor only; lumia-display passes it when D:\\linux\\rotatekscreen.flag is there).
+            whether KScreen saved the layout 2 s after each turn (the newest file in ~/.local/share/kscreen); and
+            runs lumia-rotate-anim with --verbose.
+  --method  how to turn the screen: xrandr (the default: lumia-rotate-anim, then xrandr, then kscreen-doctor when a
+            turn does not take) or kscreen (kscreen-doctor only; lumia-display passes it when
+            D:\\linux\\rotatekscreen.flag is there).
+  --anim    on (the default): lumia-rotate-anim with its animation; switch: lumia-rotate-anim --no-anim (lumia-display
+            passes it when D:\\linux\\norotateanim.flag is there); off: xrandr only.
 Exit codes: 0 stopped, 3 refused (no sensor bus or power setting, no answer, not the expected chip or state),
   1 any other error (logged with its traceback).
 """
@@ -99,6 +113,8 @@ FAILS_BEFORE_WAIT, FAIL_WAIT_S = 3, 60
 READBACK_TRIES, READBACK_GAP_S = 3, 0.5
 READ_FAIL_LIMIT = 25    # 5 s of failed readings: stop (systemd restarts it)
 CMD_TIMEOUT_S = 12      # under the 30 s watchdog
+ANIM_BIN = '/usr/local/bin/lumia-rotate-anim'      # gives up by itself after 6 s
+ANIM_MODES = ('on', 'switch', 'off')
 SESSION_VARS = ('DISPLAY', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'XDG_SESSION_TYPE',
                 'XDG_CURRENT_DESKTOP', 'KDE_FULL_SESSION', 'KDE_SESSION_VERSION', 'LANG')
 USER_PATH = '/usr/local/bin:/usr/bin'
@@ -300,6 +316,7 @@ def as_user(session, argv, timeout=CMD_TIMEOUT_S):
 
 
 GEOMETRY = re.compile(r'\d+x\d+\+\d+\+\d+$')
+SCREEN_SIZE = re.compile(r'^Screen \d+: .*\bcurrent (\d+) x (\d+)', re.M)
 
 
 def parse_xrandr(text):
@@ -318,10 +335,24 @@ def parse_xrandr(text):
     return None, None, ''
 
 
+def parse_sizes(text):
+    """(the screen's size, the first connected output's size) in xrandr --current's text; None where not there."""
+    m = SCREEN_SIZE.search(text)
+    screen = (int(m.group(1)), int(m.group(2))) if m else None
+    out = None
+    for tok in parse_xrandr(text)[2].split():
+        if GEOMETRY.match(tok):
+            w, h = tok.split('+')[0].split('x')
+            out = (int(w), int(h))
+            break
+    return screen, out
+
+
 class Rotator:
-    def __init__(self, bus, log, test, notify, method='xrandr'):
-        self.bus, self.log, self.test, self.notify, self.method = bus, log, test, notify, method
-        self.xrandr_fails = 0
+    def __init__(self, bus, log, test, notify, method='xrandr', anim='on'):
+        self.bus, self.log, self.test, self.notify, self.method, self.anim = bus, log, test, notify, method, anim
+        self.xrandr_fails = self.anim_fails = 0
+        self.size_ok, self.sizes = True, (None, None)
         self.save_check = None
         self.cand, self.cand_n, self.orient = None, 0, None
         self.session, self.session_t, self.next_session = None, 0.0, 0.0
@@ -346,16 +377,20 @@ class Rotator:
             self.log('xrandr rc=%d: %s' % (r.returncode, (r.stderr or r.stdout).strip()[:200]))
             return False
         out, rot, line = parse_xrandr(r.stdout)
+        sizes = parse_sizes(r.stdout)
+        size_ok = None in sizes or sizes[0] == sizes[1]
         if (out, rot) != (self.out, self.rot) and why != 'after a turn':
             self.log('screen (%s): %s' % (why, line or 'no connected output'))
         elif self.test and why == 'after a turn':
             self.log('  xrandr: %s' % line)
-        self.out, self.rot = out, rot
+        if not size_ok and (size_ok, sizes) != (self.size_ok, self.sizes):
+            self.log('the screen is %dx%d, the output %dx%d' % (sizes[0] + sizes[1]))
+        self.out, self.rot, self.size_ok, self.sizes = out, rot, size_ok, sizes
         return True
 
     def readback(self, want):
         for i in range(READBACK_TRIES):
-            if self.screen('after a turn') and self.rot == want:
+            if self.screen('after a turn') and self.rot == want and self.size_ok:
                 return True
             if i + 1 < READBACK_TRIES:
                 sleep(READBACK_GAP_S)
@@ -371,10 +406,44 @@ class Rotator:
             rc, msg = -1, str(e)
         return rc, msg, clock() - t0
 
+    def run_anim(self, want):
+        """lumia-rotate-anim as the session's user; (exit code, its output lines, seconds)."""
+        argv = [ANIM_BIN] + (['--no-anim'] if self.anim == 'switch' else []) + (['--verbose'] if self.test else []) + \
+            [self.out, XRANDR_NAME[want]]
+        self.notify.ping()
+        t0 = clock()
+        try:
+            r = as_user(self.session, argv)
+            rc, lines = r.returncode, [l.rstrip() for l in (r.stdout + r.stderr).splitlines() if l.strip()]
+        except Exception as e:
+            rc, lines = -1, [str(e)]
+        return rc, lines, clock() - t0
+
     def turn(self, want):
         since = time.time()
         how = None
-        if self.method == 'xrandr':
+        if self.method == 'xrandr' and self.anim != 'off' and os.access(ANIM_BIN, os.X_OK):
+            rc, lines, took = self.run_anim(want)
+            for line in lines[:40]:
+                self.log('  anim: %s' % line)
+            if rc in (1, 2):                   # it changed nothing (1), or put the screen back (2): one look
+                took_ok = self.screen('after a turn') and False
+            else:                              # 0, or it may have changed something: the rotation and size decide
+                took_ok = self.readback(want)
+            if took_ok:
+                how = 'lumia-rotate-anim%s %.2f s' % (' --no-anim' if self.anim == 'switch' else '', took)
+                if rc:
+                    how += ', exit code %s but the screen reads back right' % rc
+                self.anim_fails = 0
+            else:
+                self.anim_fails += 1
+                self.log('lumia-rotate-anim turn to %s did not take: rc=%s; the screen is %s%s: trying xrandr'
+                         % (want, rc, self.rot, '' if self.size_ok else ' (%dx%d, the output %dx%d)'
+                            % (self.sizes[0] + self.sizes[1])))
+                if self.anim_fails >= FAILS_BEFORE_WAIT:
+                    self.anim = 'off'
+                    self.log('%d lumia-rotate-anim turns in a row did not take: xrandr from now on' % FAILS_BEFORE_WAIT)
+        if how is None and self.method == 'xrandr':
             rc, msg, took = self.run_as_user(['xrandr', '--output', self.out, '--rotate', XRANDR_NAME[want]])
             if self.readback(want):
                 how = 'xrandr %.2f s' % took
@@ -496,6 +565,7 @@ def main(argv):
     test = '--test' in argv
     path = argv[argv.index('--log') + 1] if '--log' in argv else None
     method = argv[argv.index('--method') + 1] if '--method' in argv else 'xrandr'
+    anim = argv[argv.index('--anim') + 1] if '--anim' in argv else 'on'
     if path:
         os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
     log = Log(path)
@@ -563,9 +633,21 @@ def main(argv):
         if method not in ('xrandr', 'kscreen'):
             log('unknown --method %s: using xrandr' % method)
             method = 'xrandr'
-        log('accelerometer on: reading it every %.1f s; turning the screen with %s' %
-            (SAMPLE_S, 'xrandr (kscreen-doctor when a turn does not take)' if method == 'xrandr' else 'kscreen-doctor'))
-        rotator = Rotator(bus, log, test, notify, method)
+        if anim not in ANIM_MODES:
+            log('unknown --anim %s: using on' % anim)
+            anim = 'on'
+        if method == 'xrandr' and anim != 'off' and not os.access(ANIM_BIN, os.X_OK):
+            log('%s is not there: turning with xrandr' % ANIM_BIN)
+            anim = 'off'
+        if method == 'kscreen':
+            how = 'kscreen-doctor'
+        elif anim == 'off':
+            how = 'xrandr (kscreen-doctor when a turn does not take)'
+        else:
+            how = 'lumia-rotate-anim%s (xrandr, then kscreen-doctor, when a turn does not take)' % (
+                ' --no-anim' if anim == 'switch' else ', animated')
+        log('accelerometer on: reading it every %.1f s; turning the screen with %s' % (SAMPLE_S, how))
+        rotator = Rotator(bus, log, test, notify, method, anim)
         rotator.run()
         return 0
     except Exception:

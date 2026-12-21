@@ -3939,3 +3939,512 @@ edit('adreno/adreno_gpu.c',
      '\t\t\t\tlumia_smmu_faults == 20 ? "; later faults only counted" : "");\n\t\t}\n',
      '\t\t\t\tlumia_smmu_faults == 20 ? "; later faults only counted" : "");\n'
      '\t\t\tlumia_smmu_explain(cb, far[cb]);\t/* Lumia #52 */\n\t\t}\n')
+
+# 53. Rotation test (build 3 of the turn animation, 2026-12-20; user: "still a bit glitchy when turning ... a slight
+#     black flash", then "Add the kernel fix too"). Every screen switch shows NEW framebuffers: Xorg's resize makes a
+#     new front buffer and clears it, a rotation makes a new zeroed shadow, and the SetCrtc commit that shows one
+#     sends the panel that black frame (command mode: a frame per commit). The picture drawn into it afterwards (the
+#     turn helper's drawing, Xorg's shadow fill) reaches the panel only with Xorg's next dirtyfb (front) or, for a
+#     shadow, when #30's look-again finds it 200 ms after the attach: turns to landscape showed black for most of the
+#     200-340 ms switch (kmsg: "fb76 2560x2560 is shown but never gets a dirtyfb", 90 ms later "fb75 1440x2560").
+#     Now an attach of a DIFFERENT screen-sized framebuffer that has had no dirtyfb records it for 500 ms: a GPU
+#     submit that draws into it kicks the refresh at once (#37's path; it waits for the GPU's fence), so the black
+#     lasts about a frame. Within those 500 ms the worker first waits 5 ms, so that the GPU job that usually follows
+#     at once (Xorg redraws a cleared screen, then the helper's picture onto it) lands in the same frame. Logs: the
+#     attach, the first refresh and the first dirtyfb, each with its ms after the attach. Only when the MDP fetches
+#     physically (#24, the one path #30 runs on); no register access; the commits are #30's dirtyfb commits.
+edit('msm_gem.h',
+     'extern struct drm_gem_object *lumia_refresh_obj;\t/* Lumia #37: BO of the refreshed shadow fb */\n',
+     'extern struct drm_gem_object *lumia_refresh_obj;\t/* Lumia #37: BO of the refreshed shadow fb */\n'
+     'extern struct drm_gem_object *lumia_attach_obj;\t/* Lumia #53: BO of a new fb attached lately */\n'
+     'extern u64 lumia_attach_ns;\t/* Lumia #53: when */\n')
+edit('msm_fb.c',
+     '#include <drm/drm_probe_helper.h>\n',
+     '#include <drm/drm_probe_helper.h>\n#include <linux/delay.h>\t/* Lumia #53: usleep_range */\n')
+edit('msm_fb.c',
+     'static atomic_t lumia_refresh_kicked;\t/* a GPU submit came in since this run started */\n',
+     'static atomic_t lumia_refresh_kicked;\t/* a GPU submit came in since this run started */\n'
+     '\n'
+     '/* Lumia #53: the last screen-sized fb attached to a command-mode plane (compared, never dereferenced); when it\n'
+     ' * was attached with no dirtyfb yet, its BO and the time (msm_gem_submit.c kicks the refresh for 500 ms) */\n'
+     'static struct drm_framebuffer *lumia_attach_last;\n'
+     'struct drm_gem_object *lumia_attach_obj;\n'
+     'u64 lumia_attach_ns;\n'
+     'static bool lumia_first;\t/* the worker took up the attached fb: log its first refresh */\n')
+edit('msm_fb.c',
+     '\tatomic_set(&msm_fb->lumia_dirtied, 1);\t/* Lumia #30 */\n',
+     '\tif (!atomic_xchg(&msm_fb->lumia_dirtied, 1) && fb == READ_ONCE(lumia_attach_last))\t/* Lumia #30, #53 */\n'
+     '\t\tpr_info("lumia: fb%u %ux%u: first dirtyfb %llu ms after it was attached\\n", fb->base.id, fb->width,\n'
+     '\t\t\tfb->height, div_u64(ktime_get_ns() - READ_ONCE(lumia_attach_ns), NSEC_PER_MSEC));\n')
+edit('msm_fb.c',
+     '\tatomic_set(&lumia_refresh_kicked, 0);\n',
+     '\t/* Lumia #53: within 500 ms of an attach (a screen switch) Xorg may redraw a cleared screen and then the picture\n'
+     '\t * onto it in two GPU jobs a few ms apart: wait 5 ms so that this frame takes both */\n'
+     '\tif (ktime_get_ns() - READ_ONCE(lumia_attach_ns) < 500 * NSEC_PER_MSEC)\n'
+     '\t\tusleep_range(5000, 6000);\n'
+     '\tatomic_set(&lumia_refresh_kicked, 0);\n')
+edit('msm_fb.c',
+     '\t\tlumia_refresh_fb_id = fb->base.id;\n'
+     '\t\tlumia_stat_start_ns = 0;\n'
+     '\t\tWRITE_ONCE(lumia_refresh_gpu_seen, false);\n'
+     '\t}\n',
+     '\t\tlumia_refresh_fb_id = fb->base.id;\n'
+     '\t\tlumia_stat_start_ns = 0;\n'
+     '\t\tWRITE_ONCE(lumia_refresh_gpu_seen, false);\n'
+     '\t\tlumia_first = fb == READ_ONCE(lumia_attach_last);\t/* Lumia #53 */\n'
+     '\t}\n')
+edit('msm_fb.c',
+     '\t\tdrm_atomic_helper_dirtyfb(fb, NULL, 0, 0, NULL, 0);\n'
+     '\t\tlumia_refresh_stats(fb->base.id, ktime_get_ns() - t0);\n',
+     '\t\tdrm_atomic_helper_dirtyfb(fb, NULL, 0, 0, NULL, 0);\n'
+     '\t\tlumia_refresh_stats(fb->base.id, ktime_get_ns() - t0);\n'
+     '\t\tif (lumia_first) {\t/* Lumia #53 */\n'
+     '\t\t\tlumia_first = false;\n'
+     '\t\t\tpr_info("lumia: fb%u: first refresh sent %llu ms after it was attached\\n", fb->base.id,\n'
+     '\t\t\t\tdiv_u64(ktime_get_ns() - READ_ONCE(lumia_attach_ns), NSEC_PER_MSEC));\n'
+     '\t\t}\n')
+edit('msm_fb.c',
+     'static void lumia_refresh_kick(struct drm_framebuffer *fb)\n'
+     '{\n'
+     '\tlumia_refresh_dev = fb->dev;\n',
+     'static void lumia_refresh_kick(struct drm_framebuffer *fb)\n'
+     '{\n'
+     '\tlumia_refresh_dev = fb->dev;\n'
+     '\t/* Lumia #53: a different screen-sized fb with no dirtyfb yet (Xorg\'s new screen or rotation shadow): for\n'
+     '\t * 500 ms a GPU job that draws into it refreshes the panel at once */\n'
+     '\tif (fb->width * fb->height >= 720 * 720 && fb != READ_ONCE(lumia_attach_last)) {\n'
+     '\t\tWRITE_ONCE(lumia_attach_last, fb);\n'
+     '\t\tif (!atomic_read(&to_msm_framebuffer(fb)->lumia_dirtied)) {\n'
+     '\t\t\tWRITE_ONCE(lumia_attach_ns, ktime_get_ns());\n'
+     '\t\t\tWRITE_ONCE(lumia_attach_obj, msm_framebuffer_bo(fb, 0));\n'
+     '\t\t\tpr_info("lumia: fb%u %ux%u attached with no dirtyfb yet: GPU drawing into it refreshes the panel at once\\n",\n'
+     '\t\t\t\tfb->base.id, fb->width, fb->height);\n'
+     '\t\t}\n'
+     '\t}\n')
+edit('msm_gem_submit.c',
+     '\tif (READ_ONCE(lumia_refresh_obj)) {\n'
+     '\t\tfor (unsigned int i = 0; i < submit->nr_bos; i++) {\n'
+     '\t\t\tif (submit->bos[i].obj == READ_ONCE(lumia_refresh_obj)) {\n'
+     '\t\t\t\tlumia_refresh_gpu_kick();\n'
+     '\t\t\t\tbreak;\n'
+     '\t\t\t}\n'
+     '\t\t}\n'
+     '\t}\n',
+     '\t{\n'
+     '\t\tstruct drm_gem_object *lr = READ_ONCE(lumia_refresh_obj), *la = READ_ONCE(lumia_attach_obj);\n'
+     '\n'
+     '\t\t/* Lumia #53: also the new fb attached in the last 500 ms (a screen switch) */\n'
+     '\t\tif (la && ktime_get_ns() - READ_ONCE(lumia_attach_ns) >= 500 * NSEC_PER_MSEC)\n'
+     '\t\t\tla = NULL;\n'
+     '\t\tif (lr || la) {\n'
+     '\t\t\tfor (unsigned int i = 0; i < submit->nr_bos; i++) {\n'
+     '\t\t\t\tif (submit->bos[i].obj == lr || submit->bos[i].obj == la) {\n'
+     '\t\t\t\t\tlumia_refresh_gpu_kick();\n'
+     '\t\t\t\t\tbreak;\n'
+     '\t\t\t\t}\n'
+     '\t\t\t}\n'
+     '\t\t}\n'
+     '\t}\n')
+
+# 54. Rotation build 5 (2026-12-21; build 4's test, then user: "Build it"). #53 cut the black after a new framebuffer
+#     appears to 19-49 ms, except the rotation shadow on 2 of 4 turns to landscape: 150 and 156 ms, because no GPU job
+#     into it kicked the refresh and the worker found it only through #30's look-again, ~100 ms later. Now the attach of
+#     such a framebuffer also brings the look-again forward to 20 ms (it was 200 ms; then #30's 33 ms cadence until
+#     GPU jobs drive it), and the first GPU job into it is logged with its ms after the attach and the submitting task,
+#     to find why the kick was missing. And a destroyed framebuffer is no longer "the last attached" (#53 compares
+#     pointers; build 4's log showed a new fb at a freed one's address taken for the old one).
+edit('msm_gem.h',
+     'extern u64 lumia_attach_ns;\t/* Lumia #53: when */\n',
+     'extern u64 lumia_attach_ns;\t/* Lumia #53: when */\n'
+     'extern u32 lumia_attach_id;\t/* Lumia #54: its fb id */\n'
+     'extern atomic_t lumia_attach_gpu_seen;\t/* Lumia #54: its first GPU job was logged */\n')
+edit('msm_fb.c',
+     'static bool lumia_first;\t/* the worker took up the attached fb: log its first refresh */\n',
+     'static bool lumia_first;\t/* the worker took up the attached fb: log its first refresh */\n'
+     'u32 lumia_attach_id;\t/* Lumia #54 */\n'
+     'atomic_t lumia_attach_gpu_seen;\t/* Lumia #54 */\n')
+edit('msm_fb.c',
+     '\t\t\t\tfb->base.id, fb->width, fb->height);\n'
+     '\t\t}\n'
+     '\t}\n',
+     '\t\t\t\tfb->base.id, fb->width, fb->height);\n'
+     '\t\t\tWRITE_ONCE(lumia_attach_id, fb->base.id);\t/* Lumia #54 */\n'
+     '\t\t\tatomic_set(&lumia_attach_gpu_seen, 0);\n'
+     '\t\t\t/* Lumia #54: look at it in 20 ms as well (it was 200 ms), in case no GPU job into it kicks the refresh */\n'
+     '\t\t\tif (!delayed_work_pending(&lumia_refresh_work) ||\n'
+     '\t\t\t    time_after(lumia_refresh_work.timer.expires, jiffies + msecs_to_jiffies(20)))\n'
+     '\t\t\t\tmod_delayed_work(system_dfl_wq, &lumia_refresh_work, msecs_to_jiffies(20));\n'
+     '\t\t}\n'
+     '\t}\n')
+edit('msm_fb.c',
+     'static const struct drm_framebuffer_funcs msm_framebuffer_funcs = {\n',
+     '/* Lumia #54: a destroyed fb is no longer the last attached one (#53 compares pointers: a new fb may get its address) */\n'
+     'static void lumia_fb_destroy(struct drm_framebuffer *fb)\n'
+     '{\n'
+     '\t(void)cmpxchg(&lumia_attach_last, fb, NULL);\n'
+     '\t(void)cmpxchg(&lumia_attach_obj, fb->obj[0], NULL);\n'
+     '\tdrm_gem_fb_destroy(fb);\n'
+     '}\n'
+     '\n'
+     'static const struct drm_framebuffer_funcs msm_framebuffer_funcs = {\n')
+edit('msm_fb.c',
+     '\t.destroy = drm_gem_fb_destroy,\n',
+     '\t.destroy = lumia_fb_destroy,\t/* Lumia #54 */\n')
+edit('msm_gem_submit.c',
+     '\t\t\t\tif (submit->bos[i].obj == lr || submit->bos[i].obj == la) {\n'
+     '\t\t\t\t\tlumia_refresh_gpu_kick();\n',
+     '\t\t\t\tif (submit->bos[i].obj == lr || submit->bos[i].obj == la) {\n'
+     '\t\t\t\t\tif (submit->bos[i].obj == la && !atomic_xchg(&lumia_attach_gpu_seen, 1))\t/* Lumia #54 */\n'
+     '\t\t\t\t\t\tpr_info("lumia: fb%u: first GPU job into it %llu ms after it was attached (%s)\\n",\n'
+     '\t\t\t\t\t\t\tREAD_ONCE(lumia_attach_id),\n'
+     '\t\t\t\t\t\t\tdiv_u64(ktime_get_ns() - READ_ONCE(lumia_attach_ns), NSEC_PER_MSEC),\n'
+     '\t\t\t\t\t\t\tcurrent->comm);\n'
+     '\t\t\t\t\tlumia_refresh_gpu_kick();\n')
+
+# 55. Rotation build 6 (2026-12-21; build 5's test, then user: "Build it"). The blink at a turn: every new buffer a
+#     screen switch attaches is empty (a cleared front, a zeroed rotation shadow) and the commit that attaches it sends
+#     it, so the panel shows black until Xorg has drawn into it: two gaps per turn that has upright on one side (to
+#     landscape ~40 + ~85 ms, to portrait ~25 + ~50 ms; #54's earlier look-again only sent the empty shadow sooner).
+#     Now such a buffer (fresh, never dirtied, screen-sized, attached by a commit with no userspace event, i.e. not a
+#     page flip) is "held": while it is, its commits program the plane with a kept earlier buffer, the picture the
+#     panel shows (its own address and stride; same format and source rectangle), until the first GPU job into the
+#     new buffer, its first dirtyfb, or 300 ms. The refresh worker does not send a held buffer. Kept buffers are
+#     referenced here and pinned by each plane state that sends one; one that a GPU job uses after it was kept is not
+#     sent again (the turn to landscape pre-draws the new picture into the square front: the older kept one is then
+#     used). Dropped 400 ms after the last hold. Same registers as any commit: only the buffer address/stride differ.
+edit('msm_drv.h',
+     'void msm_framebuffer_cleanup(struct drm_framebuffer *fb, bool needed_dirtyfb);\n',
+     'void msm_framebuffer_cleanup(struct drm_framebuffer *fb, bool needed_dirtyfb);\n'
+     'struct drm_rect;\t/* Lumia #55: keep the panel\'s picture while a fresh, undrawn screen buffer is attached */\n'
+     'struct drm_framebuffer *lumia_hold_prepare(struct drm_framebuffer *fb, struct drm_framebuffer *old_fb,\n'
+     '\t\t\t\t\t   const struct drm_rect *src, bool user_event);\n'
+     'void lumia_hold_shown(struct drm_framebuffer *fb, const struct drm_rect *src);\n')
+edit('msm_gem.h',
+     'void lumia_refresh_gpu_kick(void);\t/* Lumia #37: the GPU drew into lumia_refresh_obj */\n',
+     'void lumia_refresh_gpu_kick(void);\t/* Lumia #37: the GPU drew into lumia_refresh_obj */\n'
+     'void lumia_hold_gpu_use(struct drm_gem_object *obj);\t/* Lumia #55: a GPU job uses obj */\n')
+edit('msm_fb.c',
+     '#include <linux/delay.h>\t/* Lumia #53: usleep_range */\n',
+     '#include <linux/delay.h>\t/* Lumia #53: usleep_range */\n'
+     '#include <drm/drm_rect.h>\t/* Lumia #55 */\n')
+edit('msm_fb.c',
+     'atomic_t lumia_attach_gpu_seen;\t/* Lumia #54 */\n',
+     'atomic_t lumia_attach_gpu_seen;\t/* Lumia #54 */\n' + '''
+/* Lumia #55: while a fresh, undrawn screen buffer is "held", its commits send a kept earlier buffer instead (the
+ * picture the panel shows), until a GPU job uses the new one, it gets a dirtyfb, or 300 ms pass. */
+#define LUMIA_KEEP 2
+static DEFINE_SPINLOCK(lumia_hold_lock);
+static struct drm_framebuffer *lumia_hold_new;\t/* attached with no dirtyfb yet: lumia_hold_prepare decides */
+static struct drm_framebuffer *lumia_hold_fb;\t/* held (no reference: compared only, cleared on destroy) */
+static struct drm_gem_object *lumia_hold_obj;
+static u32 lumia_hold_id;
+static u64 lumia_hold_ns;
+static unsigned int lumia_hold_sent, lumia_hold_sent_old;
+static struct drm_framebuffer *lumia_keep[LUMIA_KEEP];\t/* referenced; [0] is the newest */
+static struct drm_rect lumia_keep_src[LUMIA_KEEP];
+static bool lumia_keep_bad[LUMIA_KEEP];\t/* a GPU job used it since it was kept */
+static struct drm_framebuffer *lumia_shown;\t/* what the last commit sent (compared only, cleared on destroy) */
+static struct drm_gem_object *lumia_shown_obj;
+static struct drm_rect lumia_shown_src;
+static bool lumia_shown_dirty;\t/* a GPU job used it since */
+static bool lumia_hold_watch;\t/* a hold or kept buffers: GPU jobs are looked at */
+static void lumia_hold_gc_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(lumia_hold_gc_work, lumia_hold_gc_fn);
+
+static void lumia_hold_end_locked(const char *why)
+{
+\tif (!lumia_hold_fb)
+\t\treturn;
+\tpr_info("lumia: fb%u %s (%llu ms after it was attached; %u commits sent a kept picture%s)\\n", lumia_hold_id, why,
+\t\tdiv_u64(ktime_get_ns() - lumia_hold_ns, NSEC_PER_MSEC), lumia_hold_sent,
+\t\tlumia_hold_sent_old ? ", some the older one" : "");
+\tWRITE_ONCE(lumia_hold_fb, NULL);
+\tWRITE_ONCE(lumia_hold_obj, NULL);
+\tmod_delayed_work(system_dfl_wq, &lumia_hold_gc_work, msecs_to_jiffies(400));
+}
+
+static void lumia_hold_gc_fn(struct work_struct *work)
+{
+\tstruct drm_framebuffer *put[LUMIA_KEEP];
+\tint i;
+
+\tspin_lock(&lumia_hold_lock);
+\tif (lumia_hold_fb) {\t/* the end of that hold queues this again */
+\t\tspin_unlock(&lumia_hold_lock);
+\t\treturn;
+\t}
+\tfor (i = 0; i < LUMIA_KEEP; i++) {
+\t\tput[i] = lumia_keep[i];
+\t\tlumia_keep[i] = NULL;
+\t}
+\tWRITE_ONCE(lumia_hold_watch, false);
+\tspin_unlock(&lumia_hold_lock);
+\tfor (i = 0; i < LUMIA_KEEP; i++)
+\t\tif (put[i])
+\t\t\tdrm_framebuffer_put(put[i]);
+}
+
+/* lock held: the newest kept buffer that can be sent in fb's place */
+static struct drm_framebuffer *lumia_keep_pick(struct drm_framebuffer *fb, const struct drm_rect *src, int *idx)
+{
+\tint i;
+
+\tfor (i = 0; i < LUMIA_KEEP; i++) {
+\t\tstruct drm_framebuffer *k = lumia_keep[i];
+
+\t\tif (k && k != fb && !lumia_keep_bad[i] && drm_rect_equals(&lumia_keep_src[i], src) &&
+\t\t    k->format == fb->format && k->modifier == fb->modifier &&
+\t\t    k->width >= (src->x2 >> 16) && k->height >= (src->y2 >> 16)) {
+\t\t\t*idx = i;
+\t\t\treturn k;
+\t\t}
+\t}
+\treturn NULL;
+}
+
+/* dpu prepare_fb of a plane that needs dirtyfb, after msm_framebuffer_prepare: may start a hold for fb; for a held fb
+ * returns the kept buffer to send instead (referenced: the plane state drops it), else NULL */
+struct drm_framebuffer *lumia_hold_prepare(struct drm_framebuffer *fb, struct drm_framebuffer *old_fb,
+\t\t\t\t\t   const struct drm_rect *src, bool user_event)
+{
+\tstruct drm_framebuffer *put = NULL, *sub = NULL;
+\tint i, idx = 0;
+
+\tif (fb->width * fb->height < 720 * 720 || fb->format->num_planes != 1)
+\t\treturn NULL;
+\tspin_lock(&lumia_hold_lock);
+\tif (fb == lumia_hold_new) {
+\t\tlumia_hold_new = NULL;
+\t\tif (lumia_hold_fb && lumia_hold_fb != fb)
+\t\t\tlumia_hold_end_locked("was replaced before anything drew into it");
+\t\tif (!user_event) {\t/* a page flip's client drew it before asking */
+\t\t\t/* keep the picture the panel shows, unless a GPU job has used that buffer since it was sent */
+\t\t\tif (lumia_shown && lumia_shown == old_fb && old_fb != fb && !lumia_shown_dirty &&
+\t\t\t    lumia_shown != lumia_keep[0] && lumia_shown != lumia_keep[1]) {
+\t\t\t\tput = lumia_keep[LUMIA_KEEP - 1];
+\t\t\t\tfor (i = LUMIA_KEEP - 1; i > 0; i--) {
+\t\t\t\t\tlumia_keep[i] = lumia_keep[i - 1];
+\t\t\t\t\tlumia_keep_src[i] = lumia_keep_src[i - 1];
+\t\t\t\t\tlumia_keep_bad[i] = lumia_keep_bad[i - 1];
+\t\t\t\t}
+\t\t\t\tdrm_framebuffer_get(old_fb);
+\t\t\t\tlumia_keep[0] = old_fb;
+\t\t\t\tlumia_keep_src[0] = lumia_shown_src;
+\t\t\t\tlumia_keep_bad[0] = false;
+\t\t\t\tWRITE_ONCE(lumia_hold_watch, true);
+\t\t\t}
+\t\t\tsub = lumia_keep_pick(fb, src, &idx);
+\t\t\tif (sub) {
+\t\t\t\tWRITE_ONCE(lumia_hold_fb, fb);
+\t\t\t\tWRITE_ONCE(lumia_hold_obj, fb->obj[0]);
+\t\t\t\tlumia_hold_id = fb->base.id;
+\t\t\t\tlumia_hold_ns = ktime_get_ns();
+\t\t\t\tlumia_hold_sent = lumia_hold_sent_old = 0;
+\t\t\t\tWRITE_ONCE(lumia_hold_watch, true);
+\t\t\t\tpr_info("lumia: fb%u %ux%u attached before anything drew into it: the panel keeps fb%u's picture until something does\\n",
+\t\t\t\t\tfb->base.id, fb->width, fb->height, sub->base.id);
+\t\t\t} else {
+\t\t\t\tpr_info("lumia: fb%u %ux%u attached before anything drew into it; no unchanged picture to keep (the one sent was %s)\\n",
+\t\t\t\t\tfb->base.id, fb->width, fb->height, !lumia_shown ? "unknown" :
+\t\t\t\t\tlumia_shown_dirty ? "used by the GPU since" : "not usable");
+\t\t\t}
+\t\t\tsub = NULL;
+\t\t}
+\t}
+\tif (fb == lumia_hold_fb) {
+\t\tif (ktime_get_ns() - lumia_hold_ns >= 300 * NSEC_PER_MSEC)
+\t\t\tlumia_hold_end_locked("was not drawn into within 300 ms: sent as it is");
+\t\telse if (!(sub = lumia_keep_pick(fb, src, &idx)))
+\t\t\tlumia_hold_end_locked("has no usable kept picture any more: sent as it is");
+\t\telse {
+\t\t\tdrm_framebuffer_get(sub);
+\t\t\tlumia_hold_sent++;
+\t\t\tif (idx)
+\t\t\t\tlumia_hold_sent_old++;
+\t\t}
+\t}
+\tspin_unlock(&lumia_hold_lock);
+\tif (put)
+\t\tdrm_framebuffer_put(put);
+\treturn sub;
+}
+
+/* dpu atomic_update of a screen-sized plane: fb (or a kept buffer in its place) is what the panel gets next */
+void lumia_hold_shown(struct drm_framebuffer *fb, const struct drm_rect *src)
+{
+\tspin_lock(&lumia_hold_lock);
+\tlumia_shown = fb;
+\tWRITE_ONCE(lumia_shown_obj, fb->obj[0]);
+\tlumia_shown_src = *src;
+\tlumia_shown_dirty = false;
+\tspin_unlock(&lumia_hold_lock);
+}
+
+/* msm_gem_submit, after the job's fences were attached: each buffer a GPU job uses */
+void lumia_hold_gpu_use(struct drm_gem_object *obj)
+{
+\tbool kick = false;
+\tint i;
+
+\tif (obj != READ_ONCE(lumia_shown_obj) && !READ_ONCE(lumia_hold_watch))
+\t\treturn;
+\tspin_lock(&lumia_hold_lock);
+\tif (obj == lumia_shown_obj)
+\t\tlumia_shown_dirty = true;
+\tfor (i = 0; i < LUMIA_KEEP; i++)
+\t\tif (lumia_keep[i] && lumia_keep[i]->obj[0] == obj && !lumia_keep_bad[i]) {
+\t\t\tlumia_keep_bad[i] = true;
+\t\t\tpr_info("lumia: kept fb%u was used by the GPU (%s): its picture is not sent any more\\n",
+\t\t\t\tlumia_keep[i]->base.id, current->comm);
+\t\t}
+\tif (lumia_hold_fb && obj == lumia_hold_obj) {
+\t\tchar why[64];
+
+\t\tsnprintf(why, sizeof(why), "was drawn into by the GPU (%s): sent from now on", current->comm);
+\t\tlumia_hold_end_locked(why);
+\t\tkick = true;
+\t}
+\tspin_unlock(&lumia_hold_lock);
+\tif (kick)
+\t\tmod_delayed_work(system_dfl_wq, &lumia_refresh_work, 0);
+}
+
+static void lumia_hold_dirtyfb(struct drm_framebuffer *fb)
+{
+\tif (READ_ONCE(lumia_hold_fb) != fb)
+\t\treturn;
+\tspin_lock(&lumia_hold_lock);
+\tif (lumia_hold_fb == fb)
+\t\tlumia_hold_end_locked("got a dirtyfb: sent from now on");
+\tspin_unlock(&lumia_hold_lock);
+}
+
+static void lumia_hold_forget(struct drm_framebuffer *fb)
+{
+\tspin_lock(&lumia_hold_lock);
+\tif (lumia_hold_new == fb)
+\t\tlumia_hold_new = NULL;
+\tif (lumia_hold_fb == fb)
+\t\tlumia_hold_end_locked("was destroyed before anything drew into it");
+\tif (lumia_shown == fb) {
+\t\tlumia_shown = NULL;
+\t\tWRITE_ONCE(lumia_shown_obj, NULL);
+\t}
+\tspin_unlock(&lumia_hold_lock);
+}
+
+/* the refresh worker: true while fb is held (not sent); ends a hold nothing drew into within 300 ms */
+static bool lumia_hold_check(struct drm_framebuffer *fb)
+{
+\tbool held;
+
+\tspin_lock(&lumia_hold_lock);
+\theld = fb == lumia_hold_fb;
+\tif (held && ktime_get_ns() - lumia_hold_ns >= 300 * NSEC_PER_MSEC) {
+\t\tlumia_hold_end_locked("was not drawn into within 300 ms: sent as it is");
+\t\theld = false;
+\t}
+\tspin_unlock(&lumia_hold_lock);
+\treturn held;
+}
+''')
+edit('msm_fb.c',
+     '\t\t\tatomic_set(&lumia_attach_gpu_seen, 0);\n',
+     '\t\t\tatomic_set(&lumia_attach_gpu_seen, 0);\n'
+     '\t\t\tspin_lock(&lumia_hold_lock);\t/* Lumia #55: lumia_hold_prepare looks at it next */\n'
+     '\t\t\tlumia_hold_new = fb;\n'
+     '\t\t\tspin_unlock(&lumia_hold_lock);\n')
+edit('msm_fb.c',
+     '\tif (fb->base.id != lumia_refresh_fb_id) {\n',
+     '\t/* Lumia #55: a held fb is not sent (the panel keeps the kept picture): look again in 20 ms */\n'
+     '\tif (lumia_hold_check(fb)) {\n'
+     '\t\tdrm_framebuffer_put(fb);\n'
+     '\t\tmod_delayed_work(system_dfl_wq, &lumia_refresh_work, msecs_to_jiffies(20));\n'
+     '\t\treturn;\n'
+     '\t}\n'
+     '\tif (fb->base.id != lumia_refresh_fb_id) {\n')
+edit('msm_fb.c',
+     '\tif (!atomic_xchg(&msm_fb->lumia_dirtied, 1) && fb == READ_ONCE(lumia_attach_last))\t/* Lumia #30, #53 */\n',
+     '\tlumia_hold_dirtyfb(fb);\t/* Lumia #55 */\n'
+     '\tif (!atomic_xchg(&msm_fb->lumia_dirtied, 1) && fb == READ_ONCE(lumia_attach_last))\t/* Lumia #30, #53 */\n')
+edit('msm_fb.c',
+     '\t(void)cmpxchg(&lumia_attach_obj, fb->obj[0], NULL);\n',
+     '\t(void)cmpxchg(&lumia_attach_obj, fb->obj[0], NULL);\n'
+     '\tlumia_hold_forget(fb);\t/* Lumia #55 */\n')
+edit('msm_gem_submit.c',
+     '\tsubmit_attach_object_fences(submit);\n\n\t/* Lumia #37:',
+     '\tsubmit_attach_object_fences(submit);\n\n'
+     '\t/* Lumia #55: a GPU job into a held fb ends its hold; one using a kept fb spoils its picture */\n'
+     '\tfor (unsigned int i = 0; i < submit->nr_bos; i++)\n'
+     '\t\tlumia_hold_gpu_use(submit->bos[i].obj);\n\n'
+     '\t/* Lumia #37:')
+edit('disp/dpu1/dpu_plane.h',
+     '\tstruct dpu_hw_fmt_layout layout;\n};',
+     '\tstruct dpu_hw_fmt_layout layout;\n\n'
+     '\tstruct drm_framebuffer *lumia_subst;\t/* Lumia #55: send this kept buffer instead (referenced, pinned) */\n};')
+edit('disp/dpu1/dpu_plane.c',
+     '#include <drm/drm_gem_atomic_helper.h>\n',
+     '#include <drm/drm_gem_atomic_helper.h>\n'
+     '#include <drm/drm_vblank.h>\t/* Lumia #55: drm_pending_vblank_event */\n')
+edit('disp/dpu1/dpu_plane.c',
+     '\tret = msm_framebuffer_prepare(new_state->fb, pstate->needs_dirtyfb);\n'
+     '\tif (ret) {\n'
+     '\t\tDPU_ERROR("failed to prepare framebuffer\\n");\n'
+     '\t\treturn ret;\n'
+     '\t}\n'
+     '\n'
+     '\treturn 0;\n'
+     '}\n',
+     '\tret = msm_framebuffer_prepare(new_state->fb, pstate->needs_dirtyfb);\n'
+     '\tif (ret) {\n'
+     '\t\tDPU_ERROR("failed to prepare framebuffer\\n");\n'
+     '\t\treturn ret;\n'
+     '\t}\n'
+     '\n'
+     '\t/* Lumia #55: a fresh, undrawn screen buffer: send a kept earlier buffer instead until something draws into it */\n'
+     '\tpstate->lumia_subst = NULL;\n'
+     '\tif (pstate->needs_dirtyfb) {\n'
+     '\t\tstruct drm_plane_state *old = drm_atomic_get_old_plane_state(new_state->state, plane);\n'
+     '\t\tstruct drm_crtc_state *cs = new_state->crtc ?\n'
+     '\t\t\tdrm_atomic_get_new_crtc_state(new_state->state, new_state->crtc) : NULL;\n'
+     '\t\tstruct drm_framebuffer *sub;\n'
+     '\n'
+     '\t\t/* a userspace event: a page flip (setcrtc commits get a kernel-made one with no file) */\n'
+     '\t\tsub = lumia_hold_prepare(fb, old ? old->fb : NULL, &new_state->src,\n'
+     '\t\t\t\t\t cs && cs->event && cs->event->base.file_priv);\n'
+     '\t\tif (sub && msm_framebuffer_prepare(sub, false)) {\n'
+     '\t\t\tdrm_framebuffer_put(sub);\n'
+     '\t\t\tsub = NULL;\n'
+     '\t\t}\n'
+     '\t\tpstate->lumia_subst = sub;\n'
+     '\t}\n'
+     '\n'
+     '\treturn 0;\n'
+     '}\n')
+edit('disp/dpu1/dpu_plane.c',
+     '\tmsm_framebuffer_cleanup(old_state->fb, old_pstate->needs_dirtyfb);\n}\n',
+     '\tmsm_framebuffer_cleanup(old_state->fb, old_pstate->needs_dirtyfb);\n'
+     '\tif (old_pstate->lumia_subst) {\t/* Lumia #55 */\n'
+     '\t\tmsm_framebuffer_cleanup(old_pstate->lumia_subst, false);\n'
+     '\t\tdrm_framebuffer_put(old_pstate->lumia_subst);\n'
+     '\t\told_pstate->lumia_subst = NULL;\n'
+     '\t}\n'
+     '}\n')
+edit('disp/dpu1/dpu_plane.c',
+     '\tpstate->pending = false;\n\n\t__drm_atomic_helper_plane_duplicate_state(plane, &pstate->base);\n',
+     '\tpstate->pending = false;\n'
+     '\tpstate->lumia_subst = NULL;\t/* Lumia #55: each commit picks its own */\n\n'
+     '\t__drm_atomic_helper_plane_duplicate_state(plane, &pstate->base);\n')
+edit('disp/dpu1/dpu_plane.c',
+     '\tdpu_format_populate_addrs(new_state->fb, &pstate->layout);\n',
+     '\t{\t/* Lumia #55: a held fb\'s commit sends the kept buffer (its own addresses and stride) */\n'
+     '\t\tstruct drm_framebuffer *sent = fb;\n'
+     '\n'
+     '\t\tif (pstate->lumia_subst && !dpu_format_populate_plane_sizes(pstate->lumia_subst, &pstate->layout))\n'
+     '\t\t\tsent = pstate->lumia_subst;\n'
+     '\t\telse if (pstate->lumia_subst)\n'
+     '\t\t\tdpu_format_populate_plane_sizes(fb, &pstate->layout);\t/* it failed: fb\'s own layout again */\n'
+     '\t\tdpu_format_populate_addrs(sent, &pstate->layout);\n'
+     '\t\tif (fb->width * fb->height >= 720 * 720)\n'
+     '\t\t\tlumia_hold_shown(sent, &state->src);\n'
+     '\t}\n')
