@@ -485,6 +485,50 @@ for h in /home/*; do
     if [ -f "$f" ]; then echo "KDE power settings of $(basename $h) (override $P): $(grep -v '^$' "$f" | tr '\n' ' ' | cut -c1-700)"
     else echo "KDE power settings of $(basename $h): none of their own ($P applies)"; fi
 done
+# plasmashell crashes ~1 s after loading on many boots since 2026-12-20 (SIGSEGV in Qt's QML garbage collector), with
+# our overlay or the one from before the power button work, so not caused by these scripts; systemd restarts it, and
+# the restarted one has never crashed. By default (user: "Yes, make it default", 2026-12-21) plasmashell's systemd
+# user unit gets a drop-in, /etc/systemd/user/plasma-plasmashell.service.d/lumia.conf, that makes the crash cheap:
+# KDE_DEBUG=1 (KCrash's handler stays and the crash is still dumped and logged, but it no longer starts DrKonqi
+# first, which held the crashed plasmashell ~6 s) and LimitCORE=0 (systemd-coredump keeps no core, ~20 s saved).
+# Measured: crash to loaded desktop ~29 s with neither, 16.4 s with LimitCORE=0, 11.5 s with both (the crashed one
+# gone 0.9 s after the crash; the rest is plasmashell's own start). D:\linux\plasmadebug.flag (stays until the user
+# deletes it) adds test words, first line, any of: "trace" = QT_LOGGING_RULES kf.plasma.quick.debug (when each panel
+# widget's popup is preloaded); "nojit" = QV4_FORCE_INTERPRETER=1 (QML without its JIT: no crash in 3 of 3 boots,
+# but slower); "jitcalls=N" = QV4_JIT_CALL_THRESHOLD=N (QML compiles a function only after N calls; Qt's default
+# is 3; 1000: no crash in 1 boot, but slower); "nopreload" = PLASMA_PRELOAD_POLICY=none (no popups preloaded in the
+# background); "fullcrash" = without the two defaults (a core to debug, DrKonqi). "nocore" and "nodrkonqi" (the
+# defaults now) are still accepted. The unit's environment and limits only: plasmashell's own files and the user's
+# settings are left alone.
+PDD=/etc/systemd/user/plasma-plasmashell.service.d
+rm -f $PDD/lumia.conf $PDD/lumia-debug.conf	# lumia-debug.conf: the flag-only drop-in of overlays 20261221-155700 to -212040
+PDW=
+[ -f $B/plasmadebug.flag ] && PDW=$(head -c 200 $B/plasmadebug.flag | tr -d '\r' | head -n 1)
+PDE=
+PDS=
+PDFULL=0
+for w in $PDW; do
+    case "$w" in
+        trace) PDE="$PDE QT_LOGGING_RULES=kf.plasma.quick.debug=true";;
+        nojit) PDE="$PDE QV4_FORCE_INTERPRETER=1";;
+        jitcalls=[0-9]|jitcalls=[0-9][0-9]|jitcalls=[0-9][0-9][0-9]|jitcalls=[0-9][0-9][0-9][0-9]|jitcalls=[0-9][0-9][0-9][0-9][0-9])
+            PDE="$PDE QV4_JIT_CALL_THRESHOLD=${w#jitcalls=}";;
+        nopreload) PDE="$PDE PLASMA_PRELOAD_POLICY=none";;
+        fullcrash) PDFULL=1;;
+        nocore|nodrkonqi) ;;
+        *) echo "plasmadebug.flag: unknown word '$w' (ignored)";;
+    esac
+done
+[ $PDFULL = 0 ] && { PDE=" KDE_DEBUG=1$PDE"; PDS=" LimitCORE=0"; }
+if [ -n "$PDE$PDS" ]; then
+    mkdir -p $PDD && { echo '[Service]'; for e in $PDE; do echo "Environment=$e"; done
+        for e in $PDS; do echo "$e"; done; } > $PDD/lumia.conf
+    rc=$?
+    echo "plasmashell unit (${PDW:-defaults only}): environment$PDE; service$PDS (rc=$rc)"
+else
+    echo "plasmashell unit ($PDW): as the image runs it, no drop-in"
+fi
+rmdir $PDD 2>/dev/null
 [ $SMMUON = 1 ] && MSMOPT="$MSMOPT lumia_gpu_smmu=$SMMUMODE"	# test 8's 2 MiB alignment option is gone (msm #47 now counts only)
 # GPU test: the GPU becomes its own DRM device, so a GPU failure cannot take the display down. The GPU desktop
 # test keeps one device (display and GPU), as X with glamor and Mesa 22 need.
