@@ -4448,3 +4448,117 @@ edit('disp/dpu1/dpu_plane.c',
      '\t\tif (fb->width * fb->height >= 720 * 720)\n'
      '\t\t\tlumia_hold_shown(sent, &state->src);\n'
      '\t}\n')
+
+# 56. Portrait is slower than landscape (user, 2026-12-21; measured the same day with glxgears running: ~24 panel
+#     refreshes/s upright against ~45 turned, though glxgears drew 60 in both). Upright, the panel shows Xorg's
+#     screen buffer itself, and Xorg sends a dirtyfb after every update. That ended in drm_atomic_helper_dirtyfb,
+#     a blocking commit: the caller waits for the GPU's fence and the whole ~13.6 ms transfer, and Xorg is one
+#     thread, so the whole X server (KWin's and the clients' requests too) stopped for every frame. Turned, the
+#     panel shows the rotation shadow, which #37's worker refreshes, so Xorg never waited. Now a dirtyfb on a
+#     command-mode plane only queues the buffer (one slot: a newer call replaces an older one) and a worker sends it,
+#     after its GPU writes are done, at most 60 frames/s together with #37's worker. A dirtyfb that comes in during
+#     a transfer queues the next one, so the last picture is always sent. DPU sends whole frames (it ignores damage
+#     clips), so dropping the clips changes nothing. msm parameter lumia_async_dirty (default 1; 0 = the old blocking
+#     call, also at runtime). While it sends, a line every 10 s gives the calls, the frames sent and the commit times.
+edit('msm_fb.c',
+     'static int msm_framebuffer_dirtyfb(struct drm_framebuffer *fb,\n',
+     '''/* Lumia #56: dirtyfb on a command-mode plane is sent from a worker, so the caller (Xorg) does not wait for the
+ * GPU and the panel transfer on every update */
+static bool lumia_async_dirty = true;
+module_param(lumia_async_dirty, bool, 0644);
+MODULE_PARM_DESC(lumia_async_dirty, "Lumia: 1 = dirtyfb only queues the refresh, a worker sends it (0 = the caller waits)");
+
+static DEFINE_SPINLOCK(lumia_dirty_lock);
+static struct drm_framebuffer *lumia_dirty_fb;	/* the next buffer to send, referenced */
+static void lumia_dirty_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(lumia_dirty_work, lumia_dirty_fn);
+static atomic_t lumia_dirty_calls;
+static bool lumia_dirty_said;
+static u64 lumia_dstat_start_ns, lumia_dstat_commit_ns, lumia_dstat_commit_max_ns;
+static unsigned int lumia_dstat_frames, lumia_dstat_waits;
+
+/* what is left of 1/60 s since the last frame sent by this worker or #37's */
+static unsigned long lumia_dirty_delay(void)
+{
+	u64 since = ktime_get_ns() - READ_ONCE(lumia_last_commit_ns);
+
+	return since < 16666667 ? (nsecs_to_jiffies(16666667 - since) ?: 1) : 0;
+}
+
+static void lumia_dirty_queue(struct drm_framebuffer *fb)
+{
+	struct drm_framebuffer *old;
+
+	drm_framebuffer_get(fb);
+	spin_lock(&lumia_dirty_lock);
+	old = lumia_dirty_fb;
+	lumia_dirty_fb = fb;
+	spin_unlock(&lumia_dirty_lock);
+	if (old)
+		drm_framebuffer_put(old);
+	atomic_inc(&lumia_dirty_calls);
+	queue_delayed_work(system_dfl_wq, &lumia_dirty_work, lumia_dirty_delay());	/* no-op if already queued */
+}
+
+static void lumia_dirty_fn(struct work_struct *work)
+{
+	struct drm_framebuffer *fb;
+	struct drm_gem_object *obj;
+	unsigned long delay = lumia_dirty_delay();
+	u64 t0, now, c;
+
+	if (delay) {	/* #37's worker sent a frame meanwhile: keep the 60 frames/s cap */
+		queue_delayed_work(system_dfl_wq, &lumia_dirty_work, delay);
+		return;
+	}
+	spin_lock(&lumia_dirty_lock);
+	fb = lumia_dirty_fb;
+	lumia_dirty_fb = NULL;
+	spin_unlock(&lumia_dirty_lock);
+	if (!fb)
+		return;
+	if (!lumia_dirty_said) {
+		lumia_dirty_said = true;
+		pr_info("lumia: fb%u %ux%u: dirtyfb refreshes are sent from a worker (#56)\\n", fb->base.id, fb->width,
+			fb->height);
+	}
+	obj = msm_framebuffer_bo(fb, 0);
+	if (obj && !dma_resv_test_signaled(obj->resv, DMA_RESV_USAGE_WRITE)) {
+		lumia_dstat_waits++;
+		dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_WRITE, false, msecs_to_jiffies(100));
+	}
+	t0 = ktime_get_ns();
+	WRITE_ONCE(lumia_last_commit_ns, t0);
+	drm_atomic_helper_dirtyfb(fb, NULL, 0, 0, NULL, 0);
+	now = ktime_get_ns();
+	c = now - t0;
+	if (!lumia_dstat_start_ns)
+		lumia_dstat_start_ns = t0;
+	lumia_dstat_frames++;
+	lumia_dstat_commit_ns += c;
+	lumia_dstat_commit_max_ns = max(lumia_dstat_commit_max_ns, c);
+	if (now - lumia_dstat_start_ns >= 10 * NSEC_PER_SEC) {
+		pr_info("lumia: fb%u dirtyfb: %u calls, %u frames sent in %llu ms (%u fence waits), commit avg %llu.%llu max %llu.%llu ms\\n",
+			fb->base.id, atomic_xchg(&lumia_dirty_calls, 0), lumia_dstat_frames,
+			div_u64(now - lumia_dstat_start_ns, NSEC_PER_MSEC), lumia_dstat_waits,
+			div64_u64(lumia_dstat_commit_ns, lumia_dstat_frames * 1000000ULL),
+			div64_u64(lumia_dstat_commit_ns, lumia_dstat_frames * 100000ULL) % 10,
+			div_u64(lumia_dstat_commit_max_ns, 1000000), div_u64(lumia_dstat_commit_max_ns, 100000) % 10);
+		lumia_dstat_start_ns = 0;
+		lumia_dstat_frames = lumia_dstat_waits = 0;
+		lumia_dstat_commit_ns = lumia_dstat_commit_max_ns = 0;
+	}
+	drm_framebuffer_put(fb);
+}
+
+static int msm_framebuffer_dirtyfb(struct drm_framebuffer *fb,
+''')
+edit('msm_fb.c',
+     '\tif (refcount_read(&msm_fb->dirtyfb) == 1)\n\t\treturn 0;\n\n'
+     '\treturn drm_atomic_helper_dirtyfb(fb, file_priv, flags, color,\n',
+     '\tif (refcount_read(&msm_fb->dirtyfb) == 1)\n\t\treturn 0;\n\n'
+     '\tif (lumia_phys_dev && READ_ONCE(lumia_async_dirty)) {\t/* Lumia #56 */\n'
+     '\t\tlumia_dirty_queue(fb);\n'
+     '\t\treturn 0;\n'
+     '\t}\n'
+     '\treturn drm_atomic_helper_dirtyfb(fb, file_priv, flags, color,\n')
