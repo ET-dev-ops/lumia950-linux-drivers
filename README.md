@@ -13,18 +13,19 @@ every test.
 | Hardware | Driver | Status |
 |---|---|---|
 | CPU, 4× Cortex-A53 + 2× Cortex-A57 | PSCI (stock kernel) | Works: 6/6 cores online |
-| CPU frequency scaling | | Not working |
+| CPU frequency scaling | `clk-cpu-msm8992` (out of tree) under `cpufreq-dt` | Works, on by default: the Cortex-A53s at 384 to 787.2 MHz and the Cortex-A57s at 384 to 960 MHz, with the A57 rail's voltage set per level and a heat limit |
 | Display: dual-DSI command-mode AMOLED | `msm` DRM driver with the Lumia patches, `panel-lumia-talkman` | Works: continuous splash from the bootloader, brightness, screen off, panel sleep, DPMS, up to 60 frames/s. The power button switches the screen off and on (`lumia-powerkey`; `D:\linux\nopowerkey.flag` turns it off), and KDE switches it off when idle: after 5 min plugged in, 2 min on battery |
 | Multimedia clocks | `mmcc-msm8994` (upstream, patched) | Works (display bus clocks and power domain kept on) |
-| GPU: Adreno 418 | `msm` (A418 added to the a4xx support), Mesa freedreno | Works: the desktop renders on the GPU, in its tile memory (next row) with a depth buffer, and KWin composites windows with OpenGL (on by default from 2026-12-16; `D:\linux\nokwin.flag` turns it off). Frequency scaling works: 180 to 600 MHz with load, the RPM setting the voltage (700 to 945 mV), and the lowest level while the GPU is idle; `D:\linux\gpumax.flag` keeps the GPU at 600 MHz |
+| GPU: Adreno 418 | `msm` (A418 added to the a4xx support), Mesa freedreno | Works: the desktop renders on the GPU, in its tile memory (next row) with a depth buffer, and KWin composites windows with OpenGL (on by default from 2026-12-16; `D:\linux\nokwin.flag` turns it off). Frequency scaling works: 180 to 600 MHz with load, the RPM setting the voltage (700 to 945 mV), and the lowest level while the GPU is idle; `D:\linux\gpumax.flag` keeps the GPU at 600 MHz. The GPU runs through its own IOMMU (default since 2026-12-19): its buffers use ordinary memory, and only buffers shown on screen come from the contiguous reservation. It powers down whenever it is idle. Buffers shared between programs keep their GPU mapping until the last handle is closed, which fixed GPU hangs after theme changes |
 | GPU tile memory (GMEM in OCMEM) | `ocmem` (upstream, patched), `msm` | Works, on by default since 2026-12-16: 512 KiB of OCMEM locked for the GPU, Mesa renders in GMEM with a working depth test, and the desktop runs on it (5 min with Firefox, Okular and Kate, no GPU hang). A boot whose GMEM checks fail falls back to system memory; `D:\linux\nogmem.flag` turns it off |
+| Video decode and encode: Venus | `venus` (upstream, patched) | Works, loaded at every boot (`D:\linux\novenus.flag` turns it off): hardware decode of H.264, HEVC, VP8 and MPEG-2, which mpv uses (1080p H.264 plays full screen), and H.264 encode. MPEG-4 Part 2 crashes the video firmware |
 | Touchscreen: Synaptics S3708AR | `rmi_i2c` (built for the stock kernel) | Works |
 | Auto-rotation; accelerometer/gyro at I2C 2-0068 | `lumia-rotate` (from userspace over I2C) | Works: the accelerometer (an InvenSense ICM-20x48-family chip) turns the screen with an animated turn; turns wait while the screen is off; `D:\linux\norotate.flag` turns it off. Gyro unused |
 | Compass, pressure, light/proximity | | Detected |
 | Hall sensor (flip cover) | | Detected; it reads "closed" without a cover, so lid actions are off |
 | Bluetooth: QCA6174 over UART | | Firmware loads, setup completes |
 | Wi-Fi: QCA6174 over PCIe | | Not working |
-| USB | | Not working yet |
+| USB | `lumia-usb-hsphy` | Works: USB 2 networking to a PC on every boot (the phone is 169.254.42.1; ssh, about 40 MB/s); `D:\linux\nousbphy.flag` turns it off. Not yet: USB 3, host mode / OTG, the USB-C mux |
 | NFC (PN544), FM radio (Si470x) | | Detected |
 | Audio: WCD9330 codec, TAS2552 amplifier | | Not working |
 | Battery level and charging | `lumia-pmi8994-battery.ko` | Charge level, charging status, voltage, current and temperature work; charges at about 1.1 A from a wall charger (1500 mA input); charges on a PC port too (900 mA input, about 0.35 A into the battery with the desktop on); no Quick Charge or USB PD yet |
@@ -46,6 +47,11 @@ every test.
 | `scripts/build-mmcc.sh`, `patch-mmcc.py` | Builds `mmcc-msm8994.ko` |
 | `scripts/build-ocmem.sh`, `patch-ocmem.py`, `fetch-ocmem-src.sh` | Builds a patched `ocmem.ko`: matches MSM8992, writes the region power registers as aligned 32-bit words, and makes the TrustZone lock call with the SiP owner (the 7.3.8 `qcom_scm_ocmem_lock` leaves it out); a test parameter, `lumia_rpm_khz`, sends the RPM its OCMEM clock vote (Linux leaves it at the startup maximum on MSM8992) (the RPM runs the GPU and OCMEM clocks as one clock at the higher vote) |
 | `scripts/build-ubwc.sh` | Builds `ubwc_config.ko` with MSM8992/MSM8994 entries |
+| `scripts/patch-venus.py`, `build-venus.sh`, `display/talkman-venus.dtso` | Builds the patched `venus` video driver and its device-tree overlay |
+| `cpufreq/` (`scripts/build-cpufreq.sh`, `build-cpuprobe.sh`) | CPU cluster clock driver for `cpufreq-dt` (`clk-cpu-msm8992.c`), its device-tree overlay with the operating points, and the read-only probe of the CPU clock and voltage hardware (`lumia-cpuprobe.c`) |
+| `interconnect/` (`scripts/build-qnoc.sh`) | MSM8992 interconnect providers: the GPU and the display ask for memory bandwidth, so the memory clock scales |
+| `battery/` (`scripts/build-battery.sh`) | Battery and charger driver for the PMI8994's charger and fuel gauge |
+| `usb/` (`scripts/build-usb-hsphy.sh`) | Driver for the USB port's high-speed PHY, and its device-tree overlays (the PHY, and host mode for one boot) |
 | `scripts/build-rmi-i2c.sh`, `fetch-rmi-src.sh` | Builds `rmi_i2c.ko` for the touchscreen |
 | `scripts/build-display-dtb.sh`, `build-gpu-dtb.sh`, `patch-dtb-i2c-pio.py` | Applies the overlays to the device tree |
 | `scripts/fetch-*.sh`, `prep-headers.sh` | Fetch the matching kernel headers and source, and the Adreno microcode from linux-firmware |
