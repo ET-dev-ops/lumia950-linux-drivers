@@ -4,7 +4,7 @@
  *
  * Built 2026-12-21 (user: "i want the turns smooth its like the desktop reorganizes itself / i need that animation
  * that pulls in the desktop and switches it"). lumia-rotate runs it as the desktop's user for each turn:
- *   lumia-rotate-anim [--no-anim] [--verbose] OUTPUT normal|left|right|inverted
+ *   lumia-rotate-anim [--no-anim | --still] [--verbose] OUTPUT normal|left|right|inverted
  *
  * The dark panel: between portrait (1440x2560) and landscape (2560x1440), xrandr --rotate switches the output off,
  * because the old picture does not fit in the new screen size. The panel driver then puts the panel to sleep and
@@ -36,6 +36,15 @@
  * processes use ~100% of a core even when settled), ~3.3 s a turn; the user: "the animation is too extreme i just
  * wanted it like windows devices tablets where only the edges Detouch and pull in on rotation".
  * --no-anim does step 4 only (the turn without the dark panel).
+ * --still (2026-12-22; user: "lets remove the animation as well", then "Saw black areas" with --no-anim: the part of
+ * the new screen the desktop had not drawn yet): steps 1, 2, 4 and 5 with the copy at its full size (no pull-in),
+ * then the window goes at once (made transparent for one KWin frame, so no close effect shows): the picture stays as
+ * it was until the new layout is drawn, then the new desktop appears in one cut. No motion, no fade.
+ * Its first test ("Still see black"): the cut came 0.6-0.7 s after the turn, as soon as the new part showed any
+ * colour. Plasma 5.26's image wallpaper keeps each picture at the size it had when it was made, so after a turn the
+ * new part is its black background until a picture for the new size is decoded and faded in over it (~1 s). So with
+ * --still the hold (step 5) between portrait and landscape also waits until that part stops changing: the 9 spots'
+ * brightness added up moves by at most 2% (or 4) for 2 samples (0.2 s) in a row; at most 3.5 s.
  *
  * Build 3 (same day) added the wait for the desktop's new part (step 5); the lumia overlay also gives the default
  * wallpaper (North, one 5120x2880 PNG) 2560x1440 and 1440x2560 JPEG copies, which Plasma picks for the screen's
@@ -79,6 +88,10 @@ enum { ROT_0 = 1, ROT_90 = 2, ROT_180 = 4, ROT_270 = 8, ROT_MASK = 15 };
 #define HOLD_MIN_MS 450.0   /* the hold, counted from the end of the screen's turn */
 #define HOLD_MAX_MS 1200.0
 #define HOLD_SIDE_MAX_MS 3000.0 /* when it waits for the desktop's new part to be painted */
+#define HOLD_STILL_MAX_MS 3500.0 /* --still: when it also waits for that part to stop changing */
+#define STEADY_SAMPLES 2    /* --still: the new part's spots unchanged for this many 0.1 s samples in a row */
+#define STEADY_MIN 4        /* unchanged: the spots' summed brightness moved by at most this, or by 1/STEADY_DIV */
+#define STEADY_DIV 50       /* of it (2%; Plasma fades a new wallpaper in by ~10% each 0.1 s) */
 #define SPOTS 9             /* spots checked in the desktop's new part: 3 x 3 */
 #define SPOT_PX 4           /* each SPOT_PX x SPOT_PX pixels */
 #define SPOT_DARK 8         /* a spot is dark when none of its pixels has a colour channel above this: the part
@@ -206,17 +219,18 @@ static void spin_pose(const Geo *g, double t, double *theta, double *sigma, doub
 
 /* Whether the hold is over: for QUIET_SAMPLES samples in a row, no top-level window changed for CONF_QUIET_MS and
  * - desk >= 0 (a turn between portrait and landscape, with a desktop window): desk is 1 (its new part painted);
- *   at HOLD_SIDE_MAX_MS at the latest;
+ *   at side_max_ms at the latest (HOLD_SIDE_MAX_MS; --still: HOLD_STILL_MAX_MS);
  * - desk < 0: the desktop's processes within BUSY_MARGIN of their level before the turn (base; busy or base < 0:
  *   not measured, then the windows alone decide); at HOLD_MAX_MS at the latest;
  * not before HOLD_MIN_MS. */
-static int settle_done(double elapsed_ms, double busy, double base, double since_conf_ms, int desk, int *quiet)
+static int settle_done(double elapsed_ms, double busy, double base, double since_conf_ms, int desk, int *quiet,
+                       double side_max_ms)
 {
     int calm = since_conf_ms >= CONF_QUIET_MS &&
                (desk >= 0 ? desk == 1 : busy < 0 || base < 0 || busy <= base + BUSY_MARGIN);
 
     *quiet = calm ? *quiet + 1 : 0;
-    if (elapsed_ms >= (desk >= 0 ? HOLD_SIDE_MAX_MS : HOLD_MAX_MS))
+    if (elapsed_ms >= (desk >= 0 ? side_max_ms : HOLD_MAX_MS))
         return 1;
     return elapsed_ms >= HOLD_MIN_MS && *quiet >= QUIET_SAMPLES;
 }
@@ -316,6 +330,8 @@ static Atom a_opacity;
 static Geo g;
 static double t_start;
 static int verbose;
+static int still;                   /* --still: no pull-in, no spin or fade; the copy held at full size, then cut */
+static double hold_scale = PULL_SCALE; /* the copy's size while the screen turns and during the hold */
 static int x_errors;
 static char x_error[200];
 static int have_damage, damage_event;
@@ -633,8 +649,9 @@ static int find_desktops(void)
     return ndesks;
 }
 
-/* Spot (sx, sy) of the screen in window w, whose (0, 0) is the screen's (-ox, -oy): 1 lit, 0 dark, -1 not read. */
-static int spot_lit(Window w, int ox, int oy, double sx, double sy)
+/* Spot (sx, sy) of the screen in window w, whose (0, 0) is the screen's (-ox, -oy): 1 lit, 0 dark, -1 not read.
+ * *val (if not NULL): its brightest channel, 0-255. */
+static int spot_lit(Window w, int ox, int oy, double sx, double sy, unsigned *val)
 {
     unsigned m = 0;
     XImage *im = XGetImage(dpy, w, (int)sx + ox - SPOT_PX / 2, (int)sy + oy - SPOT_PX / 2, SPOT_PX, SPOT_PX,
@@ -651,18 +668,22 @@ static int spot_lit(Window w, int ox, int oy, double sx, double sy)
                 m = v;
         }
     XDestroyImage(im);
+    if (val)
+        *val = m;
     return m > SPOT_DARK;
 }
 
 /* Whether the desktop window covers the new screen and its new part is painted: -1 cannot tell (gone, not shown),
- * 0 not yet, 1 painted. *covers: it covers the new screen; *lit: spots not dark. Reads only. */
-static int desk_painted(Window w, int *covers, int *lit, char row[ROW_SPOTS + 1])
+ * 0 not yet, 1 painted. *covers: it covers the new screen; *lit: spots not dark; *sum: the spots' brightness added
+ * up (to see when the picture there stops changing). Reads only. */
+static int desk_painted(Window w, int *covers, int *lit, unsigned *sum, char row[ROW_SPOTS + 1])
 {
     XWindowAttributes wa;
     Window child;
     int ox, oy, i;
 
     *covers = *lit = 0;
+    *sum = 0;
     memset(row, '-', ROW_SPOTS);
     row[ROW_SPOTS] = 0;
     if (!XGetWindowAttributes(dpy, w, &wa) || wa.map_state != IsViewable ||
@@ -675,7 +696,7 @@ static int desk_painted(Window w, int *covers, int *lit, char row[ROW_SPOTS + 1]
             row_spot(&g, i, &sx, &sy);
             if (sx + ox >= SPOT_PX && sy + oy >= SPOT_PX && sx + ox + SPOT_PX <= wa.width &&
                 sy + oy + SPOT_PX <= wa.height) {
-                int v = spot_lit(w, ox, oy, sx, sy);
+                int v = spot_lit(w, ox, oy, sx, sy, NULL);
 
                 row[i] = v > 0 ? '#' : v == 0 ? '.' : '?';
             }
@@ -686,11 +707,13 @@ static int desk_painted(Window w, int *covers, int *lit, char row[ROW_SPOTS + 1]
     *covers = 1;
     for (i = 0; i < SPOTS; i++) {
         double sx, sy;
+        unsigned v = 0;
 
         if (!spot_at(&g, i, &sx, &sy))
             return -1;
-        if (spot_lit(w, ox, oy, sx, sy) > 0)
+        if (spot_lit(w, ox, oy, sx, sy, &v) > 0)
             ++*lit;
+        *sum += v;
     }
     return painted_enough(*lit);
 }
@@ -879,7 +902,7 @@ static int do_switch(XRRScreenResources *res, RRCrtc crtc, XRRCrtcInfo *ci, int 
                      int anim, double *grab_ms)
 {
     int w0 = (int)g.w0, h0 = (int)g.h0, w1 = (int)g.w1, h1 = (int)g.h1, errs = x_errors, ok;
-    Aff before = frame_xform(&g, 0, PULL_SCALE, 0), after = frame_xform(&g, 0, PULL_SCALE, 1);
+    Aff before = frame_xform(&g, 0, hold_scale, 0), after = frame_xform(&g, 0, hold_scale, 1);
     double t0 = now_ms(), t_sq = -1, t_rot, t_end;
     Status st;
 
@@ -955,10 +978,13 @@ static int read_state(RRCrtc crtc, int *rot, int *w, int *h)
  * screen's turn ended. */
 static void anim_end(double t_turned)
 {
-    char busy_list[200] = "", desk_note[256] = "", list[300] = "", files[700] = "", row[ROW_SPOTS + 1] = "";
-    double first, el, busy, worst, t_cover = -1, t_paint = -1, t_limit = t_start + DEADLINE_S * 1000.0 - 1300;
+    char busy_list[200] = "", desk_note[360] = "", list[300] = "", files[700] = "", row[ROW_SPOTS + 1] = "";
+    double first, el, busy, worst, t_cover = -1, t_paint = -1, t_steady = -1;
+    double t_limit = t_start + DEADLINE_S * 1000.0 - 1300;
     int quiet = 0, frames = 0, drawn, shown, len = 0, state = -1, covers = 0, lit = 0, errs = x_errors, i;
-    Window desk = 0;
+    int steady = 0, have_prev = 0, settle_state;
+    unsigned sum = 0, prev_sum = 0;
+    Window desk = 0, prev_desk = 0;
 
     last_conf = t_turned;
     conf_events = 0;
@@ -998,14 +1024,16 @@ static void anim_end(double t_turned)
 
             for (i = 0; i < ndesks; i++) {
                 int c, l, s;
+                unsigned u;
                 char r[ROW_SPOTS + 1];
 
-                s = desk_painted(desks[i], &c, &l, r);
+                s = desk_painted(desks[i], &c, &l, &u, r);
                 if (s * 100 + c * 10 + l > best * 100 + covers * 10 + lit || best == -2) {
                     best = s;
                     state = s;
                     covers = c;
                     lit = l;
+                    sum = u;
                     desk = desks[i];
                     memcpy(row, r, sizeof row);
                 }
@@ -1014,17 +1042,31 @@ static void anim_end(double t_turned)
                 t_cover = now_ms() - t_turned;
             if (state == 1 && t_paint < 0)
                 t_paint = now_ms() - t_turned;
+            /* --still: the new part stopped changing (Plasma fades a wallpaper loaded for the new size in over
+             * ~1 s, from black; a cut before that shows the part dark) */
+            if (state == 1 && have_prev && desk == prev_desk &&
+                (sum > prev_sum ? sum - prev_sum : prev_sum - sum) <= (prev_sum / STEADY_DIV > STEADY_MIN ?
+                                                                       prev_sum / STEADY_DIV : STEADY_MIN))
+                steady++;
+            else
+                steady = 0;
+            have_prev = state == 1;
+            prev_sum = sum;
+            prev_desk = desk;
+            if (steady >= STEADY_SAMPLES && t_steady < 0)
+                t_steady = now_ms() - t_turned;
             if (verbose)
-                say("+%.0f ms: %.0f%% of a core; desktop window 0x%lx %s, new part %d of %d spots lit, row %s",
-                    el, busy, desk, state < 0 ? "not readable" : covers ? "covers" : "does not cover", lit, SPOTS,
-                    row);
+                say("+%.0f ms: %.0f%% of a core; desktop window 0x%lx %s, new part %d of %d spots lit (brightness "
+                    "%u, steady %d), row %s", el, busy, desk, state < 0 ? "not readable" : covers ? "covers" :
+                    "does not cover", lit, SPOTS, sum, steady, row);
         }
-        if (settle_done(el, busy, baseline, now_ms() - last_conf, ndesks ? state : -1, &quiet) ||
-            now_ms() >= t_limit)
+        settle_state = !ndesks ? -1 : still && state == 1 ? steady >= STEADY_SAMPLES : state;
+        if (settle_done(el, busy, baseline, now_ms() - last_conf, settle_state, &quiet,
+                        still ? HOLD_STILL_MAX_MS : HOLD_SIDE_MAX_MS) || now_ms() >= t_limit)
             break;
     }
     if (ndesks) {
-        char cov[80], paint[80];
+        char cov[80], paint[80], stop[80] = "";
 
         if (t_cover >= 0)
             snprintf(cov, sizeof cov, "covered the new screen %.0f ms after the turn", t_cover);
@@ -1034,8 +1076,13 @@ static void anim_end(double t_turned)
             snprintf(paint, sizeof paint, "its new part was painted %.0f ms after the turn", t_paint);
         else
             snprintf(paint, sizeof paint, "its new part was NOT painted in %.0f ms", el);
-        snprintf(desk_note, sizeof desk_note, "; the desktop window 0x%lx %s, %s (%d of %d spots lit%s)", desk, cov,
-                 paint, lit, SPOTS, x_errors != errs ? "; X errors while reading it" : "");
+        if (still && t_steady >= 0)
+            snprintf(stop, sizeof stop, ", it stopped changing %.0f ms after the turn", t_steady);
+        else if (still)
+            snprintf(stop, sizeof stop, ", it did NOT stop changing in %.0f ms", el);
+        snprintf(desk_note, sizeof desk_note, "; the desktop window 0x%lx %s, %s%s (%d of %d spots lit, brightness "
+                 "%u%s)", desk, cov, paint, stop, lit, SPOTS, sum, x_errors != errs ? "; X errors while reading it" :
+                 "");
         for (i = 0; i < nfiles; i++) {
             size_t l = strlen(files);
 
@@ -1049,6 +1096,15 @@ static void anim_end(double t_turned)
     say("held %.0f ms after the turn while the desktop settled: %d window changes, the last %.0f ms after the turn;"
         " %% of a core per 0.1 s:%s (%.0f before the turn; %d of plasmashell/kwin_x11/Xorg found)%s; %d KWin frames",
         now_ms() - t_turned, conf_events, last_conf - t_turned, busy_list, baseline, nprocs, desk_note, frames);
+    if (still) {                        /* the cut: transparent for one KWin frame, then gone (no close effect) */
+        shown = 0;
+        set_opacity(0);
+        XSync(dpy, False);
+        pause_until(now_ms() + CLOSE_WAIT_MS, &shown);
+        close_window();
+        say("cut to the new desktop: the held copy removed at once (%d KWin frames)", shown);
+        return;
+    }
     animate(SPIN_MS, frame_spin, &drawn, &shown, &worst);
     pause_until(now_ms() + CLOSE_WAIT_MS, &shown);
     close_window();
@@ -1073,6 +1129,10 @@ int main(int argc, char **argv)
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--no-anim"))
             anim = 0;
+        else if (!strcmp(argv[i], "--still")) {
+            still = 1;
+            hold_scale = 1;
+        }
         else if (!strcmp(argv[i], "--verbose"))
             verbose = 1;
         else if (!out_name)
@@ -1083,7 +1143,8 @@ int main(int argc, char **argv)
             target = -1;
     }
     if (!out_name || target <= 0) {
-        fprintf(stderr, "usage: lumia-rotate-anim [--no-anim] [--verbose] OUTPUT normal|left|right|inverted\n");
+        fprintf(stderr,
+                "usage: lumia-rotate-anim [--no-anim | --still] [--verbose] OUTPUT normal|left|right|inverted\n");
         return 1;
     }
     t_start = now_ms();
@@ -1169,15 +1230,18 @@ int main(int argc, char **argv)
     snprintf(square, sizeof square, "%dx%d -> ", side, side);
     say("turning %s %s -> %s: screen %ux%u -> %s%dx%d, %s", out_name, rot_name(r0), rot_name(target), cw, ch,
         side ? square : "", w1, h1,
-        anim ? (have_damage ? "animated" : "animated (no DAMAGE: KWin's frames not counted)") : "no animation");
+        !anim ? "no animation" : still ? (have_damage ? "held still, then cut" :
+        "held still, then cut (no DAMAGE: KWin's frames not counted)") :
+        have_damage ? "animated" : "animated (no DAMAGE: KWin's frames not counted)");
     if (verbose)
-        say("mode %ux%u, %.1f dpi (%dx%d mm); the copy pulls in to %.2f of its size and turns %.0f degrees",
-            mi->width, mi->height, dpi, DisplayWidthMM(dpy, scr), DisplayHeightMM(dpy, scr), PULL_SCALE,
+        say("mode %ux%u, %.1f dpi (%dx%d mm); the copy %s %.2f of its size%s %.0f degrees",
+            mi->width, mi->height, dpi, DisplayWidthMM(dpy, scr), DisplayHeightMM(dpy, scr),
+            still ? "is held at" : "pulls in to", hold_scale, still ? "; the screen turns" : " and turns",
             g.theta1 * 180 / M_PI);
 
     if (anim)
         anim = anim_begin((int)fmax(mi->width, mi->height));
-    if (anim) {
+    if (anim && !still) {
         animate(PULL_MS, frame_pull, &drawn, &shown, &worst);
         say("pulled the copy in to %.0f%%: %d frames drawn (slowest %.0f ms), %d KWin frames", PULL_SCALE * 100,
             drawn, worst, shown);

@@ -22,18 +22,28 @@ How it works:
   the screen at least 27 degrees from flat and the reading between 0.7 and 1.4 g (not shaken). A way up seen in 4
   readings in a row (0.8 s) becomes the phone's orientation; flat or in between changes nothing.
 - Once the desktop runs (plasmashell with DISPLAY and a session bus), and 8 s after that, it turns the screen to the
-  phone's orientation with lumia-rotate-anim (2026-12-21, user: "i want the turns smooth ... i need that animation
-  that pulls in the desktop and switches it"), run as the desktop's user (setpriv, no login session). It turns the
-  screen without the panel going dark (xrandr --rotate between portrait and landscape switches the output off, and
-  the panel driver puts the panel to sleep for 0.5-0.67 s): under one X server grab the screen grows to a square
-  that holds both shapes, the output turns, the screen shrinks to its new size. Around that, it covers the screen
-  with a still copy of it that pulls in a little from the screen's edges (as Windows tablets do), holds it while
-  Plasma lays the desktop out again (between portrait and landscape: until the wallpaper is redrawn for the new
-  size, at most 3 s), then turns the copy upright while it dissolves into the new desktop (builds 2-4,
-  2026-12-21: build 1's copy shrank to fit and took ~3.3 s a turn, "too extreme"). A turn it does not make (exit
-  code not 0, or the rotation or screen size does not read back) is made with xrandr (xrandr --output NAME --rotate normal|right|left|inverted, build 2's way, where the
-  panel goes dark); after 3 of those in a row, xrandr from then on. --anim switch: the turn without the animation;
-  --anim off: xrandr only. The KScreen daemon (kded) sees the change like any other and, as it did for
+  phone's orientation, run as the desktop's user (setpriv, no login session). The default, --anim off, is xrandr
+  (xrandr --output NAME --rotate normal|right|left|inverted), the way auto-rotation first worked (2026-12-20/21,
+  before the animation) and again the default since 2026-12-22 (user: "just leave it default the way it was working
+  with the dark fade ... make it the way it was when the rotation was complete before the animation"): between
+  portrait and landscape it switches the output off, the panel driver puts the panel to sleep for 0.5-0.67 s, and
+  Plasma's wallpaper fades in again on the turned desktop.
+  The other --anim modes turn with lumia-rotate-anim (2026-12-21, user: "i want the turns smooth ... i need that
+  animation that pulls in the desktop and switches it"), which turns the screen without the panel going dark: under
+  one X server grab the screen grows to a square that holds both shapes, the output turns, the screen shrinks to its
+  new size. --anim on is its animation of 2026-12-21: it covers the screen with a still copy of it that pulls in a
+  little from the screen's edges (as Windows tablets do), holds it while Plasma lays the desktop out again (between
+  portrait and landscape: until the wallpaper is redrawn for the new size, at most 3 s), then turns the copy upright
+  while it dissolves into the new desktop (builds 2-4, 2026-12-21: build 1's copy shrank to fit and took ~3.3 s a
+  turn, "too extreme"). --anim still (lumia-rotate-anim --still; the default on 2026-12-22 for builds 14-18, user:
+  "lets remove the animation as well") covers the screen with a still copy of it, turns the screen under it, holds
+  the copy unchanged until the desktop's new part is painted and has stopped changing (at most 3.5 s) and then
+  removes it in one cut; Plasma 5.26's image wallpaper kept its old size after a turn, so the uncovered part stayed
+  black until the picture for the new size faded in (the user did not want the wallpaper patch that fixed it).
+  --anim switch (lumia-rotate-anim --no-anim) is the plain turn, which showed the desktop's not yet drawn part black
+  for ~0.3 s (user: "Saw black areas"). A lumia-rotate-anim turn it does not make (exit code not 0, or the rotation
+  or screen size does not read back) is made with xrandr; after 3 of those in a row, xrandr from then on.
+  The KScreen daemon (kded) sees the change like any other and, as it did for
   kscreen-doctor's turns on the rotation test boot, maps the touchscreen to the turned screen (the libinput
   Calibration Matrix; only kded's kscreen module sets it) and saves the layout; lumia-touch copies the mapping to its
   virtual touchscreen at the next touch. kscreen-doctor (output.NAME.rotation.none|right|left|inverted) took
@@ -50,15 +60,17 @@ How it works:
 Orientation -> KScreen rotation (accel test 2: the landscape layout KScreen restores, Rotate_270 = right, is viewed
 with the phone's top to the left): upright -> none, top left -> right, top right -> left, upside down -> inverted.
 
-Usage: lumia-rotate [--test] [--method xrandr|kscreen] [--anim on|switch|off] [--log FILE]
+Usage: lumia-rotate [--test] [--method xrandr|kscreen] [--anim off|on|still|switch] [--log FILE]
   --test    also log a reading every second with what it decided, the screen's xrandr line after each turn, and
             whether KScreen saved the layout 2 s after each turn (the newest file in ~/.local/share/kscreen); and
             runs lumia-rotate-anim with --verbose.
-  --method  how to turn the screen: xrandr (the default: lumia-rotate-anim, then xrandr, then kscreen-doctor when a
-            turn does not take) or kscreen (kscreen-doctor only; lumia-display passes it when
-            D:\\linux\\rotatekscreen.flag is there).
-  --anim    on (the default): lumia-rotate-anim with its animation; switch: lumia-rotate-anim --no-anim (lumia-display
-            passes it when D:\\linux\\norotateanim.flag is there); off: xrandr only.
+  --method  how to turn the screen: xrandr (the default: xrandr, or with an --anim other than off lumia-rotate-anim
+            and then xrandr; kscreen-doctor when a turn does not take) or kscreen (kscreen-doctor only; lumia-display
+            passes it when D:\\linux\\rotatekscreen.flag is there).
+  --anim    off (the default): xrandr only, the panel dark for a moment; on: lumia-rotate-anim with its animation
+            (lumia-display passes it when D:\\linux\\rotateanim.flag is there); still: lumia-rotate-anim --still, the
+            old picture held still until the desktop is drawn, then a cut; switch: lumia-rotate-anim --no-anim, the
+            plain turn.
 Exit codes: 0 stopped, 3 refused (no sensor bus or power setting, no answer, not the expected chip or state),
   1 any other error (logged with its traceback).
 """
@@ -117,7 +129,8 @@ READBACK_TRIES, READBACK_GAP_S = 3, 0.5
 READ_FAIL_LIMIT = 25    # 5 s of failed readings: stop (systemd restarts it)
 CMD_TIMEOUT_S = 12      # under the 30 s watchdog
 ANIM_BIN = '/usr/local/bin/lumia-rotate-anim'      # gives up by itself after 6 s
-ANIM_MODES = ('on', 'switch', 'off')
+ANIM_MODES = ('still', 'on', 'switch', 'off')
+ANIM_FLAG = {'still': ' --still', 'switch': ' --no-anim', 'on': ''}
 SESSION_VARS = ('DISPLAY', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'XDG_SESSION_TYPE',
                 'XDG_CURRENT_DESKTOP', 'KDE_FULL_SESSION', 'KDE_SESSION_VERSION', 'LANG')
 USER_PATH = '/usr/local/bin:/usr/bin'
@@ -352,7 +365,7 @@ def parse_sizes(text):
 
 
 class Rotator:
-    def __init__(self, bus, log, test, notify, method='xrandr', anim='on'):
+    def __init__(self, bus, log, test, notify, method='xrandr', anim='off'):
         self.bus, self.log, self.test, self.notify, self.method, self.anim = bus, log, test, notify, method, anim
         self.xrandr_fails = self.anim_fails = 0
         self.size_ok, self.sizes = True, (None, None)
@@ -412,7 +425,7 @@ class Rotator:
 
     def run_anim(self, want):
         """lumia-rotate-anim as the session's user; (exit code, its output lines, seconds)."""
-        argv = [ANIM_BIN] + (['--no-anim'] if self.anim == 'switch' else []) + (['--verbose'] if self.test else []) + \
+        argv = [ANIM_BIN] + ANIM_FLAG[self.anim].split() + (['--verbose'] if self.test else []) + \
             [self.out, XRANDR_NAME[want]]
         self.notify.ping()
         t0 = clock()
@@ -435,7 +448,7 @@ class Rotator:
             else:                              # 0, or it may have changed something: the rotation and size decide
                 took_ok = self.readback(want)
             if took_ok:
-                how = 'lumia-rotate-anim%s %.2f s' % (' --no-anim' if self.anim == 'switch' else '', took)
+                how = 'lumia-rotate-anim%s %.2f s' % (ANIM_FLAG[self.anim], took)
                 if rc:
                     how += ', exit code %s but the screen reads back right' % rc
                 self.anim_fails = 0
@@ -591,7 +604,7 @@ def main(argv):
     test = '--test' in argv
     path = argv[argv.index('--log') + 1] if '--log' in argv else None
     method = argv[argv.index('--method') + 1] if '--method' in argv else 'xrandr'
-    anim = argv[argv.index('--anim') + 1] if '--anim' in argv else 'on'
+    anim = argv[argv.index('--anim') + 1] if '--anim' in argv else 'off'
     if path:
         os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
     log = Log(path)
@@ -660,8 +673,8 @@ def main(argv):
             log('unknown --method %s: using xrandr' % method)
             method = 'xrandr'
         if anim not in ANIM_MODES:
-            log('unknown --anim %s: using on' % anim)
-            anim = 'on'
+            log('unknown --anim %s: using off' % anim)
+            anim = 'off'
         if method == 'xrandr' and anim != 'off' and not os.access(ANIM_BIN, os.X_OK):
             log('%s is not there: turning with xrandr' % ANIM_BIN)
             anim = 'off'
@@ -671,7 +684,7 @@ def main(argv):
             how = 'xrandr (kscreen-doctor when a turn does not take)'
         else:
             how = 'lumia-rotate-anim%s (xrandr, then kscreen-doctor, when a turn does not take)' % (
-                ' --no-anim' if anim == 'switch' else ', animated')
+                ANIM_FLAG[anim] if anim != 'on' else ', animated')
         log('accelerometer on: reading it every %.1f s; turning the screen with %s' % (SAMPLE_S, how))
         rotator = Rotator(bus, log, test, notify, method, anim)
         rotator.run()

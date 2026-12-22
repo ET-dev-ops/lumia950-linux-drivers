@@ -4562,3 +4562,105 @@ edit('msm_fb.c',
      '\t\treturn 0;\n'
      '\t}\n'
      '\treturn drm_atomic_helper_dirtyfb(fb, file_priv, flags, color,\n')
+
+# 57. The black frame on turns back to upright (2026-12-22; build 16's test, user: "its like it glitches before it
+#     turns / still see the black sometimes might be the driver itself", then "Yes, build it"). Xorg (modesetting)
+#     leaves a rotation with xf86CrtcRotate -> drmmode_shadow_destroy -> drmModeRmFB of the rotation shadow WHILE the
+#     panel shows it, and only then sets the new screen buffer. drm_mode_rmfb unlinks the fb from its file
+#     (filp_head) and drm_framebuffer_remove commits the primary plane off with the CRTC still on (kernel-made event
+#     only): a command-mode frame with no plane, black, ~16-20 ms before the new buffer's commit; and the shadow is
+#     then destroyed, so #55 no longer knows the picture the panel shows ("no unchanged picture to keep (the one sent
+#     was unknown)") and sends the new buffer as it is. Now, for such a commit on the Lumia screen plane, dpu sends no
+#     frame (the panel keeps its picture in its own RAM; the waits after it return at once, the commit's event is
+#     still sent by complete_commit, as on upstream's skipped writeback kickoff), and the removed buffer, if it is the
+#     one the panel shows, goes into #55's kept list (referenced), so the next fresh screen buffer is held with its
+#     picture until the GPU draws into it. Parameter lumia_rmfb_keep (default 1; 0 = as before).
+edit('msm_drv.h',
+     'void lumia_hold_shown(struct drm_framebuffer *fb, const struct drm_rect *src);\n',
+     'void lumia_hold_shown(struct drm_framebuffer *fb, const struct drm_rect *src);\n'
+     '/* Lumia #57: the shown screen buffer was removed (plane off, CRTC on): no frame for that commit, keep its picture */\n'
+     'void lumia_hold_removed(struct drm_framebuffer *fb, const struct drm_rect *src, unsigned int crtc_index);\n'
+     'extern unsigned long lumia_skip_kickoff;\t/* Lumia #57: CRTC index bits, consumed by dpu_kms_flush_commit */\n')
+edit('msm_fb.c',
+     '/* the refresh worker: true while fb is held (not sent); ends a hold nothing drew into within 300 ms */\n',
+     '''/* Lumia #57: the screen plane was turned off with its CRTC on because its buffer was removed (drmModeRmFB of
+ * Xorg's rotation shadow before it sets the new screen buffer): dpu sends no frame for that commit, and the removed
+ * buffer, if it is what the panel shows, is kept so that the next fresh screen buffer is held with its picture. */
+static bool lumia_rmfb_keep = true;
+module_param(lumia_rmfb_keep, bool, 0644);
+MODULE_PARM_DESC(lumia_rmfb_keep, "MSM8992: no black frame when the screen buffer the panel shows is removed "
+		 "(0 = send the plane-off frame as before)");
+unsigned long lumia_skip_kickoff;
+
+void lumia_hold_removed(struct drm_framebuffer *fb, const struct drm_rect *src, unsigned int crtc_index)
+{
+\tstruct drm_framebuffer *put = NULL;
+\tconst char *what;
+\tbool dirty;
+\tint i;
+
+\tif (!READ_ONCE(lumia_rmfb_keep) || fb->width * fb->height < 720 * 720 || fb->format->num_planes != 1)
+\t\treturn;
+\tset_bit(crtc_index, &lumia_skip_kickoff);
+\tspin_lock(&lumia_hold_lock);
+\tdirty = lumia_shown_dirty;
+\tif (lumia_shown != fb) {
+\t\twhat = "the panel shows a kept picture: that stays";
+\t} else if (fb == lumia_keep[0] || fb == lumia_keep[1]) {
+\t\twhat = "it was kept already";
+\t} else {
+\t\tput = lumia_keep[LUMIA_KEEP - 1];
+\t\tfor (i = LUMIA_KEEP - 1; i > 0; i--) {
+\t\t\tlumia_keep[i] = lumia_keep[i - 1];
+\t\t\tlumia_keep_src[i] = lumia_keep_src[i - 1];
+\t\t\tlumia_keep_bad[i] = lumia_keep_bad[i - 1];
+\t\t}
+\t\tdrm_framebuffer_get(fb);
+\t\tlumia_keep[0] = fb;
+\t\tlumia_keep_src[0] = *src;
+\t\tlumia_keep_bad[0] = false;
+\t\tWRITE_ONCE(lumia_hold_watch, true);
+\t\twhat = "kept: the next new screen buffer shows its picture until something draws into it";
+\t}
+\tspin_unlock(&lumia_hold_lock);
+\tif (put)
+\t\tdrm_framebuffer_put(put);
+\tmod_delayed_work(system_dfl_wq, &lumia_hold_gc_work, msecs_to_jiffies(400));
+\tpr_info("lumia: fb%u %ux%u was removed while on the screen: no frame sent for that commit (the panel keeps its picture); %s%s (#57)\\n",
+\t\tfb->base.id, fb->width, fb->height, what, dirty ? " (the GPU had drawn into it since it was sent)" : "");
+}
+
+/* the refresh worker: true while fb is held (not sent); ends a hold nothing drew into within 300 ms */
+''')
+edit('disp/dpu1/dpu_plane.c',
+     '\tif (!new_state->visible) {\n'
+     '\t\t_dpu_plane_atomic_disable(plane);\n'
+     '\t} else {\n',
+     '\tif (!new_state->visible) {\n'
+     '\t\t/* Lumia #57: the screen plane goes off with its CRTC still on because its buffer was removed (no longer\n'
+     '\t\t * owned by a file: drmModeRmFB) and no userspace event: send no frame for this commit */\n'
+     '\t\tstruct drm_plane_state *old_state = drm_atomic_get_old_plane_state(state, plane);\n'
+     '\t\tstruct drm_crtc_state *cs = old_state && old_state->crtc ?\n'
+     '\t\t\tdrm_atomic_get_new_crtc_state(state, old_state->crtc) : NULL;\n'
+     '\n'
+     '\t\tif (cs && old_state->fb && !new_state->fb && plane == old_state->crtc->primary &&\n'
+     '\t\t    _dpu_plane_get_kms(plane)->catalog == &dpu_msm8992_cfg && cs->active &&\n'
+     '\t\t    !drm_atomic_crtc_needs_modeset(cs) && !(cs->event && cs->event->base.file_priv) &&\n'
+     '\t\t    list_empty(&old_state->fb->filp_head))\n'
+     '\t\t\tlumia_hold_removed(old_state->fb, &old_state->src, drm_crtc_index(old_state->crtc));\n'
+     '\t\t_dpu_plane_atomic_disable(plane);\n'
+     '\t} else {\n')
+edit('disp/dpu1/dpu_kms.c',
+     '\tfor_each_crtc_mask(dpu_kms->dev, crtc, crtc_mask) {\n'
+     '\t\tif (!crtc->state->active)\n'
+     '\t\t\tcontinue;\n'
+     '\n'
+     '\t\ttrace_dpu_kms_commit(DRMID(crtc));\n',
+     '\tfor_each_crtc_mask(dpu_kms->dev, crtc, crtc_mask) {\n'
+     '\t\t/* Lumia #57: the screen plane went off because its buffer was removed: send no (black) frame */\n'
+     '\t\tbool lumia_skip = test_and_clear_bit(drm_crtc_index(crtc), &lumia_skip_kickoff);\n'
+     '\n'
+     '\t\tif (!crtc->state->active || lumia_skip)\n'
+     '\t\t\tcontinue;\n'
+     '\n'
+     '\t\ttrace_dpu_kms_commit(DRMID(crtc));\n')

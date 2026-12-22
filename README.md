@@ -20,7 +20,7 @@ every test.
 | GPU tile memory (GMEM in OCMEM) | `ocmem` (upstream, patched), `msm` | Works, on by default since 2026-12-16: 512 KiB of OCMEM locked for the GPU, Mesa renders in GMEM with a working depth test, and the desktop runs on it (5 min with Firefox, Okular and Kate, no GPU hang). A boot whose GMEM checks fail falls back to system memory; `D:\linux\nogmem.flag` turns it off |
 | Video decode and encode: Venus | `venus` (upstream, patched) | Works, loaded at every boot (`D:\linux\novenus.flag` turns it off): hardware decode of H.264, HEVC, VP8 and MPEG-2, which mpv uses (1080p H.264 plays full screen), and H.264 encode. MPEG-4 Part 2 crashes the video firmware |
 | Touchscreen: Synaptics S3708AR | `rmi_i2c` (built for the stock kernel) | Works. A long press right-clicks (`lumia-touch`); touches on a dark screen are dropped, so only the power button wakes it |
-| Auto-rotation; accelerometer/gyro at I2C 2-0068 | `lumia-rotate` (from userspace over I2C) | Works: the accelerometer (an InvenSense ICM-20x48-family chip) turns the screen with an animated turn; turns wait while the screen is off; `D:\linux\norotate.flag` turns it off. Gyro unused |
+| Auto-rotation; accelerometer/gyro at I2C 2-0068 | `lumia-rotate` (from userspace over I2C) | Works: the accelerometer (an InvenSense ICM-20x48-family chip) turns the screen with `xrandr`, the panel dark for a moment (`D:\linux\rotateanim.flag` uses an animated turn with no dark panel instead); turns wait while the screen is off; `D:\linux\norotate.flag` turns it off. Gyro unused |
 | Compass, pressure, light/proximity | | Detected |
 | Hall sensor (flip cover) | | Detected; it reads "closed" without a cover, so lid actions are off |
 | Bluetooth: QCA6174 over UART | | Firmware loads, setup completes |

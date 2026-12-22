@@ -150,6 +150,30 @@ B=/mnt/lumiaboot/linux
 # copies earlier overlays left on the root file system.
 rm -f /usr/local/sbin/lumia-black-bisect /usr/local/sbin/lumia-onset-bisect /usr/local/sbin/lumia-fetch-bisect \
       /usr/local/sbin/lumia-mdp-bisect
+# Clean-up 2026-12-21 (user: "The wallpaper copies"): overlays 20261221-030107 to -213105 added screen-sized JPEG
+# copies of the North wallpaper next to its PNGs (faster turns with North: Plasma decoded them instead of the 16.6 MB
+# PNG; the user did not want them). The overlay no longer has them; remove the six files (the image's North has PNGs
+# only). Turns with a 5120x2880 PNG wallpaper hold ~3 s again while Plasma decodes it; wallpapers that ship
+# screen-sized images (the image's "Next") or 1920x1080 ones do not.
+NW=
+for f in /usr/share/wallpapers/North/contents/images/{1440x2560,2560x1440,5120x2880}.jpg \
+         /usr/share/wallpapers/North/contents/images_dark/{1440x2560,2560x1440,5120x2880}.jpg; do
+    [ -f "$f" ] && rm -f "$f" && NW="$NW ${f#/usr/share/wallpapers/North/contents/}"
+done
+[ -n "$NW" ] && echo "North wallpaper copies removed:$NW"
+# Clean-up 2026-12-22 (user: "i don't like this fix"): overlay 20261222-010015 (build 18) added a copy of Plasma's
+# image wallpaper patched for screen turns in /usr/local/share/lumia/kde/org.kde.image and linked it from
+# /usr/local/share/plasma/wallpapers/org.kde.image, which plasmashell searches before /usr/share. The overlay no longer
+# has it; remove the link and the copy so Plasma's own image wallpaper (/usr/share/plasma/wallpapers) is used again.
+WPL=/usr/local/share/plasma/wallpapers/org.kde.image
+WPK=/usr/local/share/lumia/kde/org.kde.image
+if [ -L $WPL ]; then
+    rm -f $WPL && echo "patched image wallpaper link removed: Plasma's own again"
+fi
+if [ -d $WPK ] && [ ! -L $WPK ]; then
+    rm -rf $WPK && echo "patched image wallpaper copy removed ($WPK)"
+fi
+rmdir ${WPL%/*} ${WPL%/*/*} 2>/dev/null
 GPUTEST=0
 GPUDESK=0
 grep -qE '(^| )lumia\.gputest( |$)' /proc/cmdline && GPUTEST=1     # GRUB entry "GPU test" (one-shot flag)
@@ -411,11 +435,13 @@ fi
 # boot (short log rotateboot-*.txt) unless D:\linux\norotate.flag is there (the off switch: not deleted here, so it
 # stays until the user deletes it); not on an accel.flag boot (the test uses the chip; rotate.flag then waits for the
 # next boot). D:\linux\rotate.flag (one boot) runs it with --test: a reading every second, every decision and whether
-# KScreen saved each turn (rotate-*.txt), plus the desktop log. Since 2026-12-21 (user: "i want the turns smooth")
-# lumia-rotate-anim makes each turn: no dark panel (the screen goes through a 2560x2560 square under an X server
-# grab instead of switching the output off) and an animation: the old picture pulls in a little from the edges,
-# held while Plasma lays out, then turns upright while it dissolves into the new desktop; xrandr when it fails. D:\linux\norotateanim.flag (stays until the user deletes it):
-# the same turn without the animation.
+# KScreen saved each turn (rotate-*.txt), plus the desktop log. Turns are xrandr's by default again since 2026-12-22
+# (user: "make it the way it was when the rotation was complete before the animation"): the panel goes dark for a
+# moment and Plasma's wallpaper fades in. D:\linux\rotateanim.flag (stays until the user deletes it) turns with
+# lumia-rotate-anim's animation instead (2026-12-21, no dark panel: the screen goes through a 2560x2560 square under an
+# X server grab; the old picture pulls in a little from the edges, held while Plasma lays out, then turns upright
+# while it dissolves into the new desktop). lumia-rotate --anim still (the held picture and a cut, the default for
+# builds 14-18) is not used by any flag. The old norotateanim.flag does nothing.
 ROTATETEST=0
 ROTATEBOOT=0
 if [ $ACCELTEST = 1 ]; then
@@ -675,7 +701,7 @@ if [ $ROTATETEST = 1 ] || [ $ROTATEBOOT = 1 ]; then
     if [ $ROTATETEST = 1 ]; then RA="--test --log $RL/rotate-$(date +%Y%m%d-%H%M%S).txt"
     else RA="--log $RL/rotateboot-$(date +%Y%m%d-%H%M%S).txt"; fi
     if [ -f $B/rotatekscreen.flag ]; then RA="--method kscreen $RA"; echo "auto-rotation turns with kscreen-doctor: rotatekscreen.flag"; fi
-    if [ -f $B/norotateanim.flag ]; then RA="--anim switch $RA"; echo "auto-rotation turns without the animation: norotateanim.flag"; fi
+    if [ -f $B/rotateanim.flag ]; then RA="--anim on $RA"; echo "auto-rotation turns with the animation: rotateanim.flag"; fi
     printf 'LUMIA_ROTATE_ARGS=%s\n' "$RA" > /run/lumia-rotate.env
     systemctl start --no-block lumia-rotate.service
     echo "auto-rotation started (rc=$?): lumia-rotate $RA"
