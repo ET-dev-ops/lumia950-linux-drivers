@@ -9,12 +9,14 @@
 # the load (sysfs reads only, the same values lumia-battery logs) to show what keeping Venus on costs; on the cable the
 # current includes charging, so it is not sampled. mpv uses Venus through /etc/mpv/mpv.conf (H.264, HEVC, VP8, MPEG-2).
 # Logs: venusboot-*.txt (this script) and venus-*.txt (the check and load, with every kernel line during the load).
-# With "zerocopy" (a D:\linux\videozc.flag boot, video test 11) it then runs "lumia-venus-test zerocopy": mpv on the
-# screen with the copy path and with zero-copy (its own venus-*.txt).
-# Usage: lumia-venus-boot LOGDIR [zerocopy]
+# Test stages after LOGDIR run after a good load, in order, each with its own venus-*.txt: "zerocopy" (a
+# D:\linux\videozc.flag boot, video test 11: mpv on the screen with the copy path and with zero-copy) and "fsexit"
+# (D:\linux\videofs.flag, video test 12: full-screen mpv with and without compositor bypass, and the desktop after).
+# Usage: lumia-venus-boot LOGDIR [zerocopy] [fsexit]
 set -u
 DIR=$1
-ZC=${2:-}
+shift
+STAGES="$*"
 OUT=$DIR/venusboot-$(date +%Y%m%d-%H%M%S).txt
 exec >> "$OUT" 2>&1
 BATT=/sys/class/power_supply/battery
@@ -73,15 +75,16 @@ if [ $SAMPLE = 1 ]; then
         say "USB came online during the load: the after-load current is not sampled"
     fi
 fi
-if [ "$ZC" = zerocopy ]; then
+for st in $STAGES; do
+    case $st in zerocopy|fsexit) ;; *) say "unknown test stage '$st': skipped"; continue;; esac
     if [ $rc = 0 ]; then
-        say "starting lumia-venus-test zerocopy (video test 11)"
-        res=$(set -o pipefail; /usr/local/sbin/lumia-venus-test zerocopy 2>&1 | tail -n 1)
+        say "starting lumia-venus-test $st"
+        res=$(set -o pipefail; /usr/local/sbin/lumia-venus-test $st 2>&1 | tail -n 1)
         zrc=$?
-        say "lumia-venus-test zerocopy: rc=$zrc (0 = every check passed): $res"
+        say "lumia-venus-test $st: rc=$zrc (0 = every check passed): $res"
     else
-        say "zero-copy test not run: the video driver did not load"
+        say "test stage $st not run: the video driver did not load"
     fi
-fi
+done
 say "lumia-venus-boot: done"
 exit $rc

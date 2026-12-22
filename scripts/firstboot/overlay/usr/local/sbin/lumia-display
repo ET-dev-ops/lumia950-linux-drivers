@@ -399,7 +399,9 @@ fi
 # /usr/local/lib/lumia/ffmpeg (decoded frames go to the GPU as dma-bufs, hwdec v4l2m2m). D:\linux\videocopy.flag is
 # the off switch, kept until the user deletes it: /run/lumia-mpv-copy makes the wrapper run mpv as shipped (copy
 # path). D:\linux\videozc.flag (one boot, video test 11): lumia-venus-boot runs "lumia-venus-test zerocopy" after
-# the load, with the desktop log.
+# the load, with the desktop log. D:\linux\videofs.flag (one boot, video test 12): the same with "fsexit" (full-screen
+# mpv with and without compositor bypass, and the desktop after it), without the desktop log: its sampling and its X
+# screenshot at ~150 s would load the desktop it measures.
 if [ -f $B/videocopy.flag ]; then
     echo videocopy.flag > /run/lumia-mpv-copy
     echo "mpv: copy path (videocopy.flag)"
@@ -407,15 +409,19 @@ else
     rm -f /run/lumia-mpv-copy
 fi
 VENUSZC=0
-if [ -f $B/videozc.flag ]; then
-    rm -f $B/videozc.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+VENUSZCLOG=0
+VSTAGES=
+for vf in videozc:zerocopy videofs:fsexit; do
+    [ -f $B/${vf%%:*}.flag ] || continue
+    rm -f $B/${vf%%:*}.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
     if [ $VENUSBOOT = 1 ]; then
-        VENUSZC=1
-        echo "zero-copy video test armed (lumia-venus-test zerocopy after the video driver load)"
+        VENUSZC=1; VSTAGES="$VSTAGES ${vf#*:}"
+        [ ${vf#*:} = zerocopy ] && VENUSZCLOG=1
+        echo "video test armed: lumia-venus-test ${vf#*:} after the video driver load (${vf%%:*}.flag)"
     else
-        echo "zero-copy video test not armed: the video driver is not loaded by lumia-venus-boot this boot"
+        echo "video test ${vf#*:} not armed: the video driver is not loaded by lumia-venus-boot this boot"
     fi
-fi
+done
 # Accelerometer test (D:\linux\accel.flag, one boot; user 2026-12-20 "Build accel test 1", then "Build accel test
 # 2"): lumia-accel-test keeps the pressure sensor powered (runtime PM), which keeps LVS2 on; checks that 0x68 answers
 # 0xAB (the InvenSense ICM-20x48-family chip) and is in its power-on state (register reads only); then wakes its
@@ -712,8 +718,8 @@ if [ $VENUSTEST = 1 ] && [ -d $B/logs ]; then
 fi
 if [ $VENUSBOOT = 1 ]; then
     VL=$B/logs; [ -d $VL ] || { VL=/var/log/lumia; mkdir -p $VL; }
-    systemd-run --unit=lumia-venus-boot --no-block /usr/local/sbin/lumia-venus-boot $VL $([ $VENUSZC = 1 ] && echo zerocopy)
-    echo "video driver load started (rc=$?): after the desktop (venusboot-*.txt, venus-*.txt in $VL)$([ $VENUSZC = 1 ] && echo ', then the zero-copy test')"
+    systemd-run --unit=lumia-venus-boot --no-block /usr/local/sbin/lumia-venus-boot $VL $VSTAGES
+    echo "video driver load started (rc=$?): after the desktop (venusboot-*.txt, venus-*.txt in $VL)$([ $VENUSZC = 1 ] && echo ", then:$VSTAGES")"
 fi
 if [ $ACCELTEST = 1 ] && [ -d $B/logs ]; then
     systemd-run --unit=lumia-accel-test --no-block /usr/local/sbin/lumia-accel-test $B/logs
@@ -787,7 +793,7 @@ if [ -f $B/desklog.flag ]; then
     DESKLOG=1
     rm -f $B/desklog.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
 fi
-if [ $ok = 1 ] && [ -d $B/logs ] && { [ $DESKLOG = 1 ] || [ $GPUSMMU = 1 ] || [ $SCANOUTTEST = 1 ] || [ $VENUSTEST = 1 ] || [ $VENUSZC = 1 ] || [ $TOUCHTEST = 1 ] || [ $ACCELTEST = 1 ] || [ $ROTATETEST = 1 ] || [ $POWERKEYTEST = 1 ] || [ $GPUTEST = 1 ] || [ $PANELTEST = 1 ]; }; then
+if [ $ok = 1 ] && [ -d $B/logs ] && { [ $DESKLOG = 1 ] || [ $GPUSMMU = 1 ] || [ $SCANOUTTEST = 1 ] || [ $VENUSTEST = 1 ] || [ $VENUSZCLOG = 1 ] || [ $TOUCHTEST = 1 ] || [ $ACCELTEST = 1 ] || [ $ROTATETEST = 1 ] || [ $POWERKEYTEST = 1 ] || [ $GPUTEST = 1 ] || [ $PANELTEST = 1 ]; }; then
     systemd-run --unit=lumia-desktop-log --no-block /usr/local/sbin/lumia-desktop-log $B/logs 480
     echo "live desktop log started (rc=$?)"
 fi

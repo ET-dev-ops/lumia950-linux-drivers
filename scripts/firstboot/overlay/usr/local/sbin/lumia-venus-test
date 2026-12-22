@@ -15,8 +15,10 @@
 #   lumia-venus-test boot approved                 check, then load; only the driver's error lines (lumia-venus-boot)
 #   lumia-venus-test zerocopy                      mpv on the screen: the copy path against zero-copy (DRM PRIME
 #                                                  frames from the patched libavcodec; see zerocopy)
+#   lumia-venus-test fsexit                        full-screen mpv with and without compositor bypass, and the
+#                                                  desktop in the 40 s after each (see fsexit)
 # "load", "all" and "boot" do nothing without the word "approved" (they print what they would do). "load" needs a passed
-# "check" this boot, "decode", "encode", "mpeg4" and "zerocopy" a passed "load". Core options go to lumia-venus-core.ko
+# "check" this boot; "decode", "encode", "mpeg4", "zerocopy" and "fsexit" a passed "load". Core options go to lumia-venus-core.ko
 # (lumia_fast=1, lumia_hold=0, lumia_recover=1; defaults are the step 1 settings).
 # Log: /mnt/lumiaboot/linux/logs/venus-<date>.txt (or /var/log/lumia/ if the boot partition is not mounted), also
 # shown on the terminal, synced after every step; during "load" every new kernel line is appended and synced at once.
@@ -49,7 +51,7 @@ DYNDBG='dyndbg="format VenusFW +p;format VenusHigh +p"'
 # session errors, flush errors); the firmware's own messages (about 60 per playback, mostly harmless ERR lines) stay off.
 [ "$STAGE" = boot ] && DYNDBG='dyndbg="format VenusHigh +p"'
 
-case $STAGE in check|load|decode|encode|mpeg4|zerocopy|all|boot) ;; *) sed -n '2,28p' "$0"; exit 2;; esac
+case $STAGE in check|load|decode|encode|mpeg4|zerocopy|fsexit|all|boot) ;; *) sed -n '2,30p' "$0"; exit 2;; esac
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 2; }
 
 if mountpoint -q /mnt/lumiaboot && [ -d /mnt/lumiaboot/linux/logs ]; then
@@ -551,7 +553,7 @@ zcrun() {	# name clip LD_LIBRARY_PATH|- mpv-binary [mpv options]: one run; sets 
     [ "$ld" = - ] && ld= || ld="LD_LIBRARY_PATH=$ld"
     rm -f $WORK/zc/$n.png
     out=$( { TIMEFORMAT='TIME %R s wall, %U s user, %S s system CPU'; time runuser -u $U -- env DISPLAY=:0 XAUTHORITY=$XA \
-        LUMIA_SHOT=$WORK/zc/$n.png $ld timeout 60 $bin --fs --no-audio --keep-open=yes --script=$WORK/zc/lumiazc.lua \
+        LUMIA_SHOT=$([ "${ZCSHOT:-1}" = 1 ] && echo $WORK/zc/$n.png) $ld timeout 60 $bin --fs --no-audio --keep-open=yes --script=$WORK/zc/lumiazc.lua \
         --msg-level=all=warn,lumiazc=info,vd=v,ffmpeg/video=v "$@" $clip 2>&1; } 2>&1 )
     ZRC=$?
     echo "$out" > $SAVE/zc-$n.txt
@@ -565,22 +567,8 @@ zcrun() {	# name clip LD_LIBRARY_PATH|- mpv-binary [mpv options]: one run; sets 
 zcfield() { echo "$1" | sed -n "s/.* $2=\([^ ]*\).*/\1/p"; }	# stats line, name -> value
 zccpu() { echo "$1" | awk '{ print $5 + $8 }'; }	# "TIME w s wall, u s user, s s system CPU" -> u + s
 zcpsnr() { ffmpeg -hide_banner -nostdin -i $1 -i $2 -lavfi psnr -f null - 2>&1 | sed -n 's/.*average:\([0-9a-z.]*\).*/\1/p' | tail -n 1; }
-zerocopy() {
-    local XA U clip f0 f1 n p hw st0 tm0 st1 tm1 st2 tm2 c0 c2
-    FAILS=0
-    step "zero-copy video: mpv with DRM PRIME frames"
-    need_load || return 1
-    XA=$(ls /home/*/.Xauthority 2>/dev/null | head -n 1)
-    { [ -n "$XA" ] && pgrep -x Xorg > /dev/null; } || { bad "no X desktop"; return 1; }
-    U=$(stat -c %U "$XA")
-    [ -f $ZCLIB/libavcodec.so.59 ] || { bad "the patched libavcodec is missing: $ZCLIB/libavcodec.so.59"; return 1; }
-    [ -x /usr/local/bin/mpv ] || { bad "/usr/local/bin/mpv is missing"; return 1; }
-    [ -e /run/lumia-mpv-copy ] && note "D:\\linux\\videocopy.flag is set: /usr/local/bin/mpv takes the copy path"
-    echo "patched libavcodec: $(sha256sum $ZCLIB/libavcodec.so.59 | cut -c1-16), $(strings $ZCLIB/libavcodec.so.59 | grep -c 'DRM PRIME (dma-buf, no copy)') patch string"
-    prep_dec || return 1
-    k0=$(kcount)
-    cool_enough "mpv zero-copy on the screen" || return 0
-    clip=$(mkclip H264 1920 1080 10) || { bad "making the 1920x1080 test clip failed"; return 1; }
+zcsetup() {	# $WORK/zc for the desktop user $U, and the mpv script: stats at unload; at the end of the file
+	# (--keep-open) a screenshot of the video to $LUMIA_SHOT if set, then quit
     mkdir -p $WORK/zc && chown $U $WORK/zc
     cat > $WORK/zc/lumiazc.lua <<'LUA'
 local shot = os.getenv("LUMIA_SHOT")
@@ -604,6 +592,24 @@ mp.observe_property("eof-reached", "bool", function(_, v)
 end)
 LUA
     chmod 644 $WORK/zc/lumiazc.lua
+}
+zerocopy() {
+    local XA U clip f0 f1 n p hw st0 tm0 st1 tm1 st2 tm2 c0 c2
+    FAILS=0
+    step "zero-copy video: mpv with DRM PRIME frames"
+    need_load || return 1
+    XA=$(ls /home/*/.Xauthority 2>/dev/null | head -n 1)
+    { [ -n "$XA" ] && pgrep -x Xorg > /dev/null; } || { bad "no X desktop"; return 1; }
+    U=$(stat -c %U "$XA")
+    [ -f $ZCLIB/libavcodec.so.59 ] || { bad "the patched libavcodec is missing: $ZCLIB/libavcodec.so.59"; return 1; }
+    [ -x /usr/local/bin/mpv ] || { bad "/usr/local/bin/mpv is missing"; return 1; }
+    [ -e /run/lumia-mpv-copy ] && note "D:\\linux\\videocopy.flag is set: /usr/local/bin/mpv takes the copy path"
+    echo "patched libavcodec: $(sha256sum $ZCLIB/libavcodec.so.59 | cut -c1-16), $(strings $ZCLIB/libavcodec.so.59 | grep -c 'DRM PRIME (dma-buf, no copy)') patch string"
+    prep_dec || return 1
+    k0=$(kcount)
+    cool_enough "mpv zero-copy on the screen" || return 0
+    clip=$(mkclip H264 1920 1080 10) || { bad "making the 1920x1080 test clip failed"; return 1; }
+    zcsetup
     echo "-- mpv full screen as $U: H.264 1920x1080, 300 frames, decoder buffers $(case "$(cat $DECPAR 2>/dev/null)" in 1|Y) echo cached;; 0|N) echo uncached;; *) echo unknown;; esac) ($(up) s)"
     zcrun stock $clip - /usr/bin/mpv; st0=$ZST; tm0=$ZTM
     hw=$(zcfield "$st0" hwdec)
@@ -651,6 +657,98 @@ LUA
     klines $k0 > $SAVE/kernel-zerocopy.txt
     sync $SAVE/* 2>/dev/null
     echo "zerocopy: $FAILS failure(s)"
+    logsync
+    [ $FAILS = 0 ]
+}
+
+# Video test 12 (2026-12-22): the desktop after a full-screen video. mpv asks KWin to turn compositing off while it is
+# full screen (x11-bypass-compositor, default fs-only; KWin's WindowsBlockCompositing, default true, lets it) and KWin
+# turns it back on when mpv closes: in video test 11 its "OpenGL vendor string" block came at every mpv exit, and the
+# following runs had plasmashell at 90-95 % CPU and screen updates stalling for up to 2.7 s. Two runs, each on a
+# settled desktop, as a user plays a clip (/usr/local/bin/mpv full screen, quitting at the end), each followed by
+# $FSAFTER s of the idle desktop: "bypass" (--x11-bypass-compositor=fs-only, mpv's built-in default) and "nobypass"
+# (--x11-bypass-compositor=no: KWin keeps compositing). First run (2026-12-22): bypass 1 KWin restart, plasmashell 12.7 s
+# in the 40 s after, a 2.9 s screen stall; nobypass 0, 0.0 s, none; drops 4 and 6 of 300. Since then mpv.conf has
+# x11-bypass-compositor=no, so both runs name their setting. For each: mpv's hwdec, frames dropped and CPU; plasmashell, kwin_x11 and Xorg CPU
+# during playback and in the $FSAFTER s after; KWin compositing restarts; msm's dirtyfb lines (frames sent per ~10 s,
+# longest commit). lumia-venus-boot runs it after the load on a D:\linux\videofs.flag boot.
+FSAFTER=40
+pcpu() { local p; p=$(pgrep -x -o "$1") && awk '{ print $14 + $15 }' /proc/$p/stat 2>/dev/null; }	# name -> CPU ticks
+cpus() { echo "$(pcpu plasmashell) $(pcpu kwin_x11) $(pcpu Xorg)"; }
+cpud() {	# "p k x" ticks before, after -> "plasmashell a s, kwin_x11 b s, Xorg c s"
+    awk -v a="$1" -v b="$2" -v hz="$(getconf CLK_TCK)" 'BEGIN { split(a, x, " "); split(b, y, " ");
+        split("plasmashell kwin_x11 Xorg", n, " ");
+        for (i = 1; i <= 3; i++) printf "%s%s %.1f s", (i > 1 ? ", " : ""), n[i], (y[i] - x[i]) / hz }'
+}
+settle() {	# waits (at most 90 s) until plasmashell used less than 10 % CPU over 5 s, twice in a row
+    local a b n=0 t=0 hz
+    hz=$(getconf CLK_TCK)
+    while [ $t -lt 90 ]; do
+        a=$(pcpu plasmashell); sleep 5; b=$(pcpu plasmashell); t=$((t + 5))
+        if [ -n "$a" ] && [ -n "$b" ] && [ $((b - a)) -lt $((hz / 2)) ]; then
+            n=$((n + 1)); [ $n -ge 2 ] && break
+        else
+            n=0
+        fi
+    done
+    echo "    desktop settled after $t s$([ $n -ge 2 ] || echo ' (NOT reached: plasmashell still busy; went on)')"
+}
+fsrun() {	# name clip [mpv options]: settle, one full-screen run, then $FSAFTER s; sets FSV_HW FSV_RC FSV_D FSV_P FSV_K
+    local n=$1 clip=$2 c0 c1 c2 kt s0 hz
+    shift 2
+    hz=$(getconf CLK_TCK)
+    settle
+    c0=$(cpus); kt=$(kcount); s0=$(date +%s)
+    ZCSHOT=0 zcrun $n $clip - /usr/local/bin/mpv "$@"
+    FSV_RC=$ZRC; FSV_HW=$(zcfield "$ZST" hwdec); FSV_D=$(zcfield "$ZST" vo_drops)
+    c1=$(cpus)
+    echo "      mpv closed at $(up) s; playback: $(cpud "$c0" "$c1")"
+    sleep $FSAFTER
+    c2=$(cpus)
+    FSV_P=$(awk -v a="${c1%% *}" -v b="${c2%% *}" -v hz="$hz" 'BEGIN { printf "%.1f", (b - a) / hz }')
+    FSV_K=$(journalctl -b --no-pager -o cat --since "@$s0" _COMM=kwin_x11 2>/dev/null | grep -c 'OpenGL vendor string')
+    echo "      the $FSAFTER s after: $(cpud "$c1" "$c2"); KWin compositing restarts since the run started: $FSV_K"
+    klines $kt | grep 'dirtyfb:' | sed 's/^/      k: /'
+    logsync
+}
+fsexit() {
+    local XA U clip b_rc b_hw b_d b_p b_k n_rc n_hw n_d n_p n_k
+    FAILS=0
+    step "full-screen video and the desktop after it (video test 12)"
+    need_load || return 1
+    XA=$(ls /home/*/.Xauthority 2>/dev/null | head -n 1)
+    { [ -n "$XA" ] && pgrep -x Xorg > /dev/null; } || { bad "no X desktop"; return 1; }
+    U=$(stat -c %U "$XA")
+    [ -x /usr/local/bin/mpv ] || { bad "/usr/local/bin/mpv is missing"; return 1; }
+    [ -e /run/lumia-mpv-copy ] && note "D:\\linux\\videocopy.flag is set: mpv takes the copy path"
+    echo "KWin: WindowsBlockCompositing=$(runuser -u $U -- env HOME="$(getent passwd $U | cut -d: -f6)" kreadconfig5 --file kwinrc --group Compositing --key WindowsBlockCompositing --default true 2>/dev/null)"
+    prep_dec || return 1
+    k0=$(kcount)
+    cool_enough "full-screen video runs" || return 0
+    clip=$(mkclip H264 1920 1080 10) || { bad "making the 1920x1080 test clip failed"; return 1; }
+    zcsetup
+    echo "-- mpv full screen as $U (H.264 1920x1080, 300 frames), then $FSAFTER s of the idle desktop ($(up) s)"
+    fsrun fs-bypass $clip --x11-bypass-compositor=fs-only
+    b_rc=$FSV_RC b_hw=$FSV_HW b_d=$FSV_D b_p=$FSV_P b_k=$FSV_K
+    fsrun fs-nobypass $clip --x11-bypass-compositor=no
+    n_rc=$FSV_RC n_hw=$FSV_HW n_d=$FSV_D n_p=$FSV_P n_k=$FSV_K
+    for r in "bypass $b_rc $b_hw" "nobypass $n_rc $n_hw"; do
+        set -- $r
+        case "$2:$3" in 0:v4l2m2m|0:v4l2m2m-copy) ok "$1: mpv rc 0, hwdec $3";; *) bad "$1: mpv rc $2, hwdec ${3:-?}";; esac
+    done
+    [ "${b_k:-0}" -ge 1 ] && ok "bypass (fs-only): KWin restarted compositing $b_k time(s) (as in video test 11)" ||
+        note "bypass: no KWin compositing restart seen"
+    [ "${n_k:-1}" = 0 ] && ok "nobypass: KWin kept compositing (no restart)" || bad "nobypass: KWin restarted compositing ${n_k:-?} time(s)"
+    echo "    plasmashell CPU in the $FSAFTER s after mpv closed: bypass $b_p s, nobypass $n_p s"
+    awk -v a="$n_p" -v b="$b_p" 'BEGIN { exit !(a + 0.5 < b) }' && ok "plasmashell after closing: $n_p s with nobypass against $b_p s with bypass" ||
+        note "plasmashell after closing: $n_p s with nobypass against $b_p s with bypass (no clear gain)"
+    echo "    frames dropped of 300: bypass ${b_d:-?}, nobypass ${n_d:-?}"
+    [ "${n_d:-300}" -le 15 ] && ok "nobypass: ${n_d} of 300 frames dropped (composited full screen)" ||
+        note "nobypass: ${n_d:-?} of 300 frames dropped (composited full screen; bypass ${b_d:-?})"
+    kerrors $k0
+    klines $k0 > $SAVE/kernel-fsexit.txt
+    sync $SAVE/* 2>/dev/null
+    echo "fsexit: $FAILS failure(s)"
     logsync
     [ $FAILS = 0 ]
 }
@@ -945,6 +1043,7 @@ case $STAGE in
     encode) encode; rc=$?;;
     mpeg4) mpeg4; rc=$?;;
     zerocopy) zerocopy; rc=$?;;
+    fsexit) fsexit; rc=$?;;
     all)
         if [ "$APPROVED" != approved ]; then actions; echo "not started: 'lumia-venus-test all approved'"; rc=2
         elif check && load; then
