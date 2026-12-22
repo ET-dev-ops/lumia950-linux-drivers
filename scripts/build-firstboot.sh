@@ -143,6 +143,19 @@ cp $M/usr/lib/libQt5Qml.so.5.15.8 $QD/
 python3 $SRC/scripts/qt/patch-libqt5qml.py $QD/libQt5Qml.so.5.15.8
 chmod 755 $QD/libQt5Qml.so.5.15.8
 ln -sfn libQt5Qml.so.5.15.8 $QD/libQt5Qml.so.5
+# Zero-copy video for mpv (2026-12-22, user "Zero-copy video"): FFmpeg 5.1.2's libavcodec with
+# scripts/ffmpeg/v4l2m2m-drm-prime.patch (the V4L2 decoders hand out their buffers as DRM PRIME frames), built by
+# scripts/ffmpeg/build-libavcodec.sh against this image (same exports and libraries as its ffmpeg 2:5.1.2-1).
+# /usr/local/bin/mpv (overlay) loads it for mpv only, with --hwdec=v4l2m2m; D:\linux\videocopy.flag turns that off.
+# Optional: without out/ffmpeg/SHA256SUMS the library is left out and the wrapper runs mpv as shipped.
+chmod 755 usr/local/bin/mpv
+sh -n usr/local/bin/mpv
+if [ -f $OUT/ffmpeg/SHA256SUMS ]; then
+    (cd $OUT/ffmpeg && sha256sum --quiet -c SHA256SUMS) || { echo "out/ffmpeg differs from its SHA256SUMS" >&2; exit 1; }
+    mkdir -p usr/local/lib/lumia/ffmpeg
+    install -m 755 $OUT/ffmpeg/libavcodec.so.59 usr/local/lib/lumia/ffmpeg/libavcodec.so.59
+    install -m 644 $OUT/ffmpeg/v4l2m2m-drm-prime.patch usr/local/lib/lumia/ffmpeg/v4l2m2m-drm-prime.patch
+fi
 # CPU and memory numbers for the CPU memory test (lumia-gpuclock-test mode cpubw)
 aarch64-linux-gnu-gcc --sysroot=$M -O2 -s -Wall -Wextra -Werror -pthread -o usr/local/bin/lumia-membench \
     $SRC/scripts/cputest/lumia-membench.c

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Lumia 950 (lumia overlay, 2026-12-22): mpv with zero-copy hardware video. The decoder's frame buffers go to the GPU
+# as dma-bufs (hwdec v4l2m2m, DRM PRIME) instead of being copied through the CPU (v4l2m2m-copy, /etc/mpv/mpv.conf).
+# That needs the patched libavcodec in /usr/local/lib/lumia/ffmpeg (FFmpeg 5.1.2 with
+# scripts/ffmpeg/v4l2m2m-drm-prime.patch, built against this image), loaded for mpv only: every other program keeps
+# /usr/lib's. Options given to mpv come after --hwdec, so "mpv --hwdec=no ..." still works.
+# Off switch: D:\linux\videocopy.flag (lumia-display then writes /run/lumia-mpv-copy): mpv as shipped, copy path.
+L=/usr/local/lib/lumia/ffmpeg
+if [ -f $L/libavcodec.so.59 ] && [ ! -e /run/lumia-mpv-copy ]; then
+    LD_LIBRARY_PATH=$L${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+    export LD_LIBRARY_PATH
+    exec /usr/bin/mpv --hwdec=v4l2m2m "$@"
+fi
+exec /usr/bin/mpv "$@"

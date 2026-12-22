@@ -13,8 +13,10 @@
 #                                                  4 (Venus is then stopped until reboot); not part of "all"
 #   lumia-venus-test all approved [core options]   check, load (stops there on a failure), then decode, encode
 #   lumia-venus-test boot approved                 check, then load; only the driver's error lines (lumia-venus-boot)
+#   lumia-venus-test zerocopy                      mpv on the screen: the copy path against zero-copy (DRM PRIME
+#                                                  frames from the patched libavcodec; see zerocopy)
 # "load", "all" and "boot" do nothing without the word "approved" (they print what they would do). "load" needs a passed
-# "check" this boot, "decode", "encode" and "mpeg4" a passed "load". Core options go to lumia-venus-core.ko
+# "check" this boot, "decode", "encode", "mpeg4" and "zerocopy" a passed "load". Core options go to lumia-venus-core.ko
 # (lumia_fast=1, lumia_hold=0, lumia_recover=1; defaults are the step 1 settings).
 # Log: /mnt/lumiaboot/linux/logs/venus-<date>.txt (or /var/log/lumia/ if the boot partition is not mounted), also
 # shown on the terminal, synced after every step; during "load" every new kernel line is appended and synced at once.
@@ -47,7 +49,7 @@ DYNDBG='dyndbg="format VenusFW +p;format VenusHigh +p"'
 # session errors, flush errors); the firmware's own messages (about 60 per playback, mostly harmless ERR lines) stay off.
 [ "$STAGE" = boot ] && DYNDBG='dyndbg="format VenusHigh +p"'
 
-case $STAGE in check|load|decode|encode|mpeg4|all|boot) ;; *) sed -n '2,26p' "$0"; exit 2;; esac
+case $STAGE in check|load|decode|encode|mpeg4|zerocopy|all|boot) ;; *) sed -n '2,28p' "$0"; exit 2;; esac
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 2; }
 
 if mountpoint -q /mnt/lumiaboot && [ -d /mnt/lumiaboot/linux/logs ]; then
@@ -527,6 +529,132 @@ LUA
     setcached 1
 }
 
+# Video test 11 (2026-12-22): zero-copy video. mpv's copy path (hwdec v4l2m2m-copy) reads every decoded frame out of
+# the decoder's buffers (test 10: 1080p30 full screen, 7 of 300 frames dropped, about 0.7 of a core). The patched
+# libavcodec in $ZCLIB (scripts/ffmpeg/v4l2m2m-drm-prime.patch) hands those buffers to mpv as dma-bufs (DRM PRIME)
+# for the GPU to read directly (hwdec v4l2m2m); /usr/local/bin/mpv runs mpv with it. Three full-screen runs of one
+# 10 s 1080p clip as the desktop user, each ending paused on the last frame with a screenshot of the video as the GPU
+# renders it: stock (/usr/bin/mpv, the image's libavcodec, /etc/mpv/mpv.conf: v4l2m2m-copy), libcopy (the patched
+# library on the copy path: must behave as stock) and zerocopy (/usr/local/bin/mpv). Checks: the hwdec each run
+# used, frames dropped, CPU time, the screenshots against stock's (PSNR), and GPU faults (msm's lumia_smmu_faults and
+# the kernel log) during the zero-copy run. lumia-venus-boot runs it after the load on a D:\linux\videozc.flag boot.
+# First run on the phone (2026-12-22): PASS; pictures identical (PSNR inf), no faults. Runs 2 and 3 started while KWin
+# was turning compositing back on after the previous full-screen mpv (2.4-2.7 s screen stalls), so the runs now wait
+# ZCPAUSE seconds in between; lumia_dec_cached reads Y/N.
+ZCLIB=/usr/local/lib/lumia/ffmpeg
+ZCFAULTS=/sys/module/msm/parameters/lumia_smmu_faults
+ZCPAUSE=15
+zcpause() { echo "    ($ZCPAUSE s pause: KWin turns compositing back on after a full-screen mpv)"; sleep $ZCPAUSE; }
+zcrun() {	# name clip LD_LIBRARY_PATH|- mpv-binary [mpv options]: one run; sets ZST (stats line), ZTM (times), ZRC
+    local n=$1 clip=$2 ld=$3 bin=$4 out
+    shift 4
+    [ "$ld" = - ] && ld= || ld="LD_LIBRARY_PATH=$ld"
+    rm -f $WORK/zc/$n.png
+    out=$( { TIMEFORMAT='TIME %R s wall, %U s user, %S s system CPU'; time runuser -u $U -- env DISPLAY=:0 XAUTHORITY=$XA \
+        LUMIA_SHOT=$WORK/zc/$n.png $ld timeout 60 $bin --fs --no-audio --keep-open=yes --script=$WORK/zc/lumiazc.lua \
+        --msg-level=all=warn,lumiazc=info,vd=v,ffmpeg/video=v "$@" $clip 2>&1; } 2>&1 )
+    ZRC=$?
+    echo "$out" > $SAVE/zc-$n.txt
+    ZST=$(echo "$out" | grep -o 'LUMIASTATS.*' | tail -n 1); ZTM=$(echo "$out" | grep -o 'TIME .*' | tail -n 1)
+    echo "    $n: mpv rc=$ZRC, ${ZST#LUMIASTATS }, ${ZTM#TIME }"
+    echo "$out" | grep -i -E 'Using hardware decoding|capture frames|DRM PRIME|EXPBUF|interop|dmabuf|EGL|LUMIASHOT' |
+        head -n 8 | sed 's/^/      /'
+    [ -s $WORK/zc/$n.png ] && cp $WORK/zc/$n.png $SAVE/zc-$n.png
+    [ $ZRC = 0 ] || echo "$out" | grep -v -E 'LUMIASTATS|^TIME' | tail -n 5 | sed 's/^/      mpv: /'
+}
+zcfield() { echo "$1" | sed -n "s/.* $2=\([^ ]*\).*/\1/p"; }	# stats line, name -> value
+zccpu() { echo "$1" | awk '{ print $5 + $8 }'; }	# "TIME w s wall, u s user, s s system CPU" -> u + s
+zcpsnr() { ffmpeg -hide_banner -nostdin -i $1 -i $2 -lavfi psnr -f null - 2>&1 | sed -n 's/.*average:\([0-9a-z.]*\).*/\1/p' | tail -n 1; }
+zerocopy() {
+    local XA U clip f0 f1 n p hw st0 tm0 st1 tm1 st2 tm2 c0 c2
+    FAILS=0
+    step "zero-copy video: mpv with DRM PRIME frames"
+    need_load || return 1
+    XA=$(ls /home/*/.Xauthority 2>/dev/null | head -n 1)
+    { [ -n "$XA" ] && pgrep -x Xorg > /dev/null; } || { bad "no X desktop"; return 1; }
+    U=$(stat -c %U "$XA")
+    [ -f $ZCLIB/libavcodec.so.59 ] || { bad "the patched libavcodec is missing: $ZCLIB/libavcodec.so.59"; return 1; }
+    [ -x /usr/local/bin/mpv ] || { bad "/usr/local/bin/mpv is missing"; return 1; }
+    [ -e /run/lumia-mpv-copy ] && note "D:\\linux\\videocopy.flag is set: /usr/local/bin/mpv takes the copy path"
+    echo "patched libavcodec: $(sha256sum $ZCLIB/libavcodec.so.59 | cut -c1-16), $(strings $ZCLIB/libavcodec.so.59 | grep -c 'DRM PRIME (dma-buf, no copy)') patch string"
+    prep_dec || return 1
+    k0=$(kcount)
+    cool_enough "mpv zero-copy on the screen" || return 0
+    clip=$(mkclip H264 1920 1080 10) || { bad "making the 1920x1080 test clip failed"; return 1; }
+    mkdir -p $WORK/zc && chown $U $WORK/zc
+    cat > $WORK/zc/lumiazc.lua <<'LUA'
+local shot = os.getenv("LUMIA_SHOT")
+mp.add_hook("on_unload", 50, function()
+  local p = function(n) return tostring(mp.get_property(n)) end
+  print("LUMIASTATS hwdec=" .. p("hwdec-current") .. " vo_drops=" .. p("frame-drop-count") .. " dec_drops=" ..
+        p("decoder-frame-drop-count") .. " delayed=" .. p("vo-delayed-frame-count") .. " pix=" ..
+        p("video-params/pixelformat") .. " hwpix=" .. p("video-params/hw-pixelformat"))
+end)
+local done = false
+mp.observe_property("eof-reached", "bool", function(_, v)
+  if v and not done then
+    done = true
+    mp.add_timeout(0.5, function()
+      if shot and shot ~= "" then
+        print("LUMIASHOT " .. tostring(mp.commandv("screenshot-to-file", shot, "video")))
+      end
+      mp.command("quit")
+    end)
+  end
+end)
+LUA
+    chmod 644 $WORK/zc/lumiazc.lua
+    echo "-- mpv full screen as $U: H.264 1920x1080, 300 frames, decoder buffers $(case "$(cat $DECPAR 2>/dev/null)" in 1|Y) echo cached;; 0|N) echo uncached;; *) echo unknown;; esac) ($(up) s)"
+    zcrun stock $clip - /usr/bin/mpv; st0=$ZST; tm0=$ZTM
+    hw=$(zcfield "$st0" hwdec)
+    [ $ZRC = 0 ] && [ "$hw" = v4l2m2m-copy ] && ok "stock mpv: hwdec $hw, $(zcfield "$st0" vo_drops) of 300 frames dropped" ||
+        bad "stock mpv: rc $ZRC, hwdec ${hw:-?} (want v4l2m2m-copy)"
+    logsync
+    zcpause
+    zcrun libcopy $clip $ZCLIB /usr/bin/mpv; st1=$ZST; tm1=$ZTM
+    hw=$(zcfield "$st1" hwdec)
+    [ $ZRC = 0 ] && [ "$hw" = v4l2m2m-copy ] && ok "patched library, copy path: hwdec $hw, $(zcfield "$st1" vo_drops) of 300 frames dropped" ||
+        bad "patched library, copy path: rc $ZRC, hwdec ${hw:-?} (want v4l2m2m-copy, as stock)"
+    logsync
+    zcpause
+    f0=$(cat $ZCFAULTS 2>/dev/null); n=$(kcount)
+    zcrun zerocopy $clip - /usr/local/bin/mpv; st2=$ZST; tm2=$ZTM
+    f1=$(cat $ZCFAULTS 2>/dev/null)
+    hw=$(zcfield "$st2" hwdec)
+    [ $ZRC = 0 ] && [ "$hw" = v4l2m2m ] && ok "zero-copy: hwdec $hw ($(zcfield "$st2" hwpix)/$(zcfield "$st2" pix)), $(zcfield "$st2" vo_drops) of 300 frames dropped, decoder $(zcfield "$st2" dec_drops)" ||
+        bad "zero-copy: rc $ZRC, hwdec ${hw:-?} (want v4l2m2m)"
+    if [ -z "$f0" ]; then note "no $ZCFAULTS: GPU IOMMU faults not counted"
+    elif [ "$f0" = "$f1" ]; then ok "no GPU IOMMU faults during the zero-copy run (lumia_smmu_faults $f1)"
+    else bad "GPU IOMMU faults during the zero-copy run: lumia_smmu_faults $f0 -> $f1"; fi
+    p=$(klines $n | grep -i -E 'gpu fault|iova|hangcheck|gpu hang|recover|arm-smmu|msm_dpu.*(error|fail)|dma.buf' | head -n 12)
+    [ -z "$p" ] && ok "no GPU fault or hang lines in the kernel log during the zero-copy run" ||
+        { bad "kernel lines during the zero-copy run:"; echo "$p" | sed 's/^/  k: /'; }
+    logsync
+    for n in libcopy zerocopy; do
+        if [ -s $WORK/zc/stock.png ] && [ -s $WORK/zc/$n.png ]; then
+            p=$(zcpsnr $WORK/zc/stock.png $WORK/zc/$n.png)
+            case $p in inf) ok "$n picture: identical to stock's (PSNR inf)";;
+                [4-9][0-9]*|[1-9][0-9][0-9]*) ok "$n picture: PSNR $p dB against stock's (>= 40)";;
+                *) bad "$n picture: PSNR ${p:-?} dB against stock's (want >= 40; screenshots zc-*.png)";;
+            esac
+        else
+            bad "$n picture: screenshot missing (stock $([ -s $WORK/zc/stock.png ] && echo ok || echo missing))"
+        fi
+    done
+    c0=$(zccpu "$tm0"); c2=$(zccpu "$tm2")
+    if [ -n "$tm0" ] && [ -n "$tm2" ]; then
+        echo "    CPU time for 10 s of 1080p30 (user + system): copy $c0 s, zero-copy $c2 s"
+        awk -v a="$c2" -v b="$c0" 'BEGIN { exit !(a < b) }' && ok "zero-copy took less CPU: $c2 s against $c0 s" ||
+            note "zero-copy did not take less CPU: $c2 s against $c0 s"
+    fi
+    kerrors $k0
+    klines $k0 > $SAVE/kernel-zerocopy.txt
+    sync $SAVE/* 2>/dev/null
+    echo "zerocopy: $FAILS failure(s)"
+    logsync
+    [ $FAILS = 0 ]
+}
+
 need_load() { [ "$(cat $MARK_LOAD 2>/dev/null)" = "$BOOT_ID" ] && loaded || { echo "run 'lumia-venus-test load approved' first (this boot)"; return 1; }; }
 prep_dec() {	# SAVE (frame lists etc. next to the log), PASSTHRU, WORK (test clips)
     mkdir -p $WORK
@@ -816,6 +944,7 @@ case $STAGE in
     decode) decode; rc=$?;;
     encode) encode; rc=$?;;
     mpeg4) mpeg4; rc=$?;;
+    zerocopy) zerocopy; rc=$?;;
     all)
         if [ "$APPROVED" != approved ]; then actions; echo "not started: 'lumia-venus-test all approved'"; rc=2
         elif check && load; then

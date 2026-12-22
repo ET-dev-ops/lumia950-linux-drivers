@@ -18,7 +18,7 @@ every test.
 | Multimedia clocks | `mmcc-msm8994` (upstream, patched) | Works (display bus clocks and power domain kept on) |
 | GPU: Adreno 418 | `msm` (A418 added to the a4xx support), Mesa freedreno | Works: the desktop renders on the GPU, in its tile memory (next row) with a depth buffer, and KWin composites windows with OpenGL (on by default from 2026-12-16; `D:\linux\nokwin.flag` turns it off). Frequency scaling works: 180 to 600 MHz with load, the RPM setting the voltage (700 to 945 mV), and the lowest level while the GPU is idle; `D:\linux\gpumax.flag` keeps the GPU at 600 MHz. The GPU runs through its own IOMMU (default since 2026-12-19): its buffers use ordinary memory, and only buffers shown on screen come from the contiguous reservation. It powers down whenever it is idle. Buffers shared between programs keep their GPU mapping until the last handle is closed, which fixed GPU hangs after theme changes |
 | GPU tile memory (GMEM in OCMEM) | `ocmem` (upstream, patched), `msm` | Works, on by default since 2026-12-16: 512 KiB of OCMEM locked for the GPU, Mesa renders in GMEM with a working depth test, and the desktop runs on it (5 min with Firefox, Okular and Kate, no GPU hang). A boot whose GMEM checks fail falls back to system memory; `D:\linux\nogmem.flag` turns it off |
-| Video decode and encode: Venus | `venus` (upstream, patched) | Works, loaded at every boot (`D:\linux\novenus.flag` turns it off): hardware decode of H.264, HEVC, VP8 and MPEG-2, which mpv uses (1080p H.264 plays full screen), and H.264 encode. MPEG-4 Part 2 crashes the video firmware |
+| Video decode and encode: Venus | `venus` (upstream, patched) | Works, loaded at every boot (`D:\linux\novenus.flag` turns it off): hardware decode of H.264, HEVC, VP8 and MPEG-2, which mpv uses with zero-copy (the GPU reads the decoded frames directly; 1080p H.264 plays full screen), and H.264 encode. MPEG-4 Part 2 crashes the video firmware |
 | Touchscreen: Synaptics S3708AR | `rmi_i2c` (built for the stock kernel) | Works. A long press right-clicks (`lumia-touch`); touches on a dark screen are dropped, so only the power button wakes it |
 | Auto-rotation; accelerometer/gyro at I2C 2-0068 | `lumia-rotate` (from userspace over I2C) | Works: the accelerometer (an InvenSense ICM-20x48-family chip) turns the screen with `xrandr`, the panel dark for a moment (`D:\linux\rotateanim.flag` uses an animated turn with no dark panel instead); turns wait while the screen is off; `D:\linux\norotate.flag` turns it off. Gyro unused |
 | Compass, pressure, light/proximity | | Detected |
@@ -63,6 +63,7 @@ every test.
 | `scripts/survey-*.sh`, `inspect-*.sh`, `diff-*.ps1`, `*-dump*` | Investigation tools: source surveys (upstream vs vendor), register dumps and their diffs, image inspection |
 | `scripts/gltest/` | OpenGL ES and X test programs run on the phone |
 | `scripts/qt/patch-libqt5qml.py` | Patches a copy of Qt's QML library for plasmashell: the fix for the QML JIT crash at login (Qt QTBUG-111935) |
+| `scripts/ffmpeg/` | Zero-copy video for mpv: a patch to FFmpeg 5.1.2's V4L2 decoders (DRM PRIME frames), its cross-build against the image (`build-libavcodec.sh`) and a small `pkg-config` for that build |
 
 ## Building and loading
 

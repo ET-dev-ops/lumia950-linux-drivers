@@ -1,0 +1,363 @@
+Lumia 950: DRM PRIME output for FFmpeg 5.1.2's V4L2 mem2mem decoders (zero-copy video).
+
+The v4l2m2m decoders hand out software frames that point into the mmap'd capture buffers, so a player has to copy
+every decoded frame to show it. With this patch they also offer AV_PIX_FMT_DRM_PRIME (hw_configs: INTERNAL):
+when the caller's get_format picks it (mpv: --hwdec=v4l2m2m), each capture buffer is exported once as a dma-buf
+(VIDIOC_EXPBUF) and decoded frames are handed out as AVDRMFrameDescriptor (one linear NV12 layer, sw_format NV12,
+with a DRM hw_frames_ctx) for the GPU to import directly. Callers that do not ask (the default get_format picks
+the software format, e.g. the ffmpeg command) get exactly the frames they got before.
+
+Applies to the ffmpeg-5.1.2 release tarball with `patch -p1`. scripts/ffmpeg/build-libavcodec.sh builds it.
+LGPL-2.1-or-later, like the files it changes.
+
+diff -ruN a/libavcodec/v4l2_buffers.c b/libavcodec/v4l2_buffers.c
+--- a/libavcodec/v4l2_buffers.c	2026-12-22 11:26:53.924132800 +0200
++++ b/libavcodec/v4l2_buffers.c	2026-12-22 11:32:56.800643700 +0200
+@@ -33,6 +33,11 @@
+ #include "v4l2_buffers.h"
+ #include "v4l2_m2m.h"
+ 
++/* Lumia: FFmpeg builds with _XOPEN_SOURCE=600, which hides O_CLOEXEC (POSIX 2008); the value is Linux's */
++#ifndef O_CLOEXEC
++#define O_CLOEXEC 02000000
++#endif
++
+ #define USEC_PER_SEC 1000000
+ static AVRational v4l2_timebase = { 1, USEC_PER_SEC };
+ 
+@@ -337,6 +342,75 @@
+     return 0;
+ }
+ 
++/* Lumia: hand out a capture buffer as a DRM PRIME frame: the dma-buf(s) exported at
++ * initialization, described as one NV12 layer (linear; for a single-plane buffer the
++ * CbCr plane follows the luma plane at bytesperline * the format's height, the same
++ * layout v4l2_buffer_buf_to_swframe uses). The frame holds the buffer the same way a
++ * software frame does: it goes back to the driver when the last reference is gone. */
++static int v4l2_buffer_buf_to_drmframe(AVFrame *frame, V4L2Buffer *avbuf)
++{
++    V4L2Context *ctx = avbuf->context;
++    AVDRMFrameDescriptor *desc = &avbuf->drm_frame;
++    AVDRMLayerDescriptor *layer = &desc->layers[0];
++    int height = V4L2_TYPE_IS_MULTIPLANAR(ctx->type) ?
++                 ctx->format.fmt.pix_mp.height : ctx->format.fmt.pix.height;
++    int i, ret;
++
++    if (!ctx->drm_frames_ref)
++        return AVERROR(EINVAL);
++
++    memset(desc, 0, sizeof(*desc));
++    desc->nb_objects = avbuf->num_planes;
++    for (i = 0; i < avbuf->num_planes; i++) {
++        if (avbuf->dmabuf_fd[i] < 0)
++            return AVERROR(EINVAL);
++        desc->objects[i].fd = avbuf->dmabuf_fd[i];
++        desc->objects[i].size = avbuf->plane_info[i].length;
++        desc->objects[i].format_modifier = 0; /* DRM_FORMAT_MOD_LINEAR */
++    }
++
++    desc->nb_layers = 1;
++    layer->format = 0x3231564e; /* DRM_FORMAT_NV12, fourcc 'N','V','1','2' */
++    if (avbuf->num_planes == 1) {
++        ptrdiff_t offset = avbuf->planes[0].data_offset;
++        layer->nb_planes = 2;
++        layer->planes[0].object_index = 0;
++        layer->planes[0].offset = offset;
++        layer->planes[0].pitch = avbuf->plane_info[0].bytesperline;
++        layer->planes[1].object_index = 0;
++        layer->planes[1].offset = offset + (ptrdiff_t)avbuf->plane_info[0].bytesperline * height;
++        layer->planes[1].pitch = avbuf->plane_info[0].bytesperline;
++    } else {
++        if (avbuf->num_planes > AV_DRM_MAX_PLANES)
++            return AVERROR(EINVAL);
++        layer->nb_planes = avbuf->num_planes;
++        for (i = 0; i < avbuf->num_planes; i++) {
++            layer->planes[i].object_index = i;
++            layer->planes[i].offset = avbuf->planes[i].data_offset;
++            layer->planes[i].pitch = avbuf->plane_info[i].bytesperline;
++        }
++    }
++
++    frame->format = AV_PIX_FMT_DRM_PRIME;
++    frame->buf[0] = av_buffer_create((uint8_t *)desc, sizeof(*desc),
++                                     v4l2_free_buffer, avbuf, AV_BUFFER_FLAG_READONLY);
++    if (!frame->buf[0])
++        return AVERROR(ENOMEM);
++
++    ret = v4l2_buf_increase_ref(avbuf);
++    if (ret) {
++        av_buffer_unref(&frame->buf[0]);
++        return ret;
++    }
++
++    frame->data[0] = (uint8_t *)desc;
++    frame->hw_frames_ctx = av_buffer_ref(ctx->drm_frames_ref);
++    if (!frame->hw_frames_ctx)
++        return AVERROR(ENOMEM);
++
++    return 0;
++}
++
+ static int v4l2_buffer_swframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
+ {
+     int i, ret;
+@@ -422,7 +496,10 @@
+     av_frame_unref(frame);
+ 
+     /* 1. get references to the actual data */
+-    ret = v4l2_buffer_buf_to_swframe(frame, avbuf);
++    if (avbuf->context->drm_prime)
++        ret = v4l2_buffer_buf_to_drmframe(frame, avbuf);
++    else
++        ret = v4l2_buffer_buf_to_swframe(frame, avbuf);
+     if (ret)
+         return ret;
+ 
+@@ -495,6 +572,9 @@
+     V4L2Context *ctx = avbuf->context;
+     int ret, i;
+ 
++    for (i = 0; i < VIDEO_MAX_PLANES; i++)
++        avbuf->dmabuf_fd[i] = -1;
++
+     avbuf->buf.memory = V4L2_MEMORY_MMAP;
+     avbuf->buf.type = ctx->type;
+     avbuf->buf.index = index;
+@@ -538,6 +618,23 @@
+ 
+         if (avbuf->plane_info[i].mm_addr == MAP_FAILED)
+             return AVERROR(ENOMEM);
++
++        /* Lumia: export each capture plane once, for DRM PRIME frames */
++        if (!V4L2_TYPE_IS_OUTPUT(ctx->type) && ctx->drm_prime) {
++            struct v4l2_exportbuffer expbuf = {
++                .type  = ctx->type,
++                .index = index,
++                .plane = i,
++                .flags = O_RDWR | O_CLOEXEC,
++            };
++            if (ioctl(buf_to_m2mctx(avbuf)->fd, VIDIOC_EXPBUF, &expbuf) < 0) {
++                ret = AVERROR(errno);
++                av_log(logger(avbuf), AV_LOG_ERROR, "%s VIDIOC_EXPBUF buffer %d plane %d: %s\n",
++                       ctx->name, index, i, av_err2str(ret));
++                return ret;
++            }
++            avbuf->dmabuf_fd[i] = expbuf.fd;
++        }
+     }
+ 
+     avbuf->status = V4L2BUF_AVAILABLE;
+diff -ruN a/libavcodec/v4l2_buffers.h b/libavcodec/v4l2_buffers.h
+--- a/libavcodec/v4l2_buffers.h	2026-12-22 11:26:53.987965900 +0200
++++ b/libavcodec/v4l2_buffers.h	2026-12-22 11:26:59.186379300 +0200
+@@ -30,6 +30,7 @@
+ 
+ #include "libavutil/buffer.h"
+ #include "libavutil/frame.h"
++#include "libavutil/hwcontext_drm.h"
+ #include "packet.h"
+ 
+ enum V4L2Buffer_status {
+@@ -66,6 +67,11 @@
+     int flags;
+     enum V4L2Buffer_status status;
+ 
++    /* Lumia: capture buffers exported as dma-bufs (VIDIOC_EXPBUF) when the
++     * decoder hands out AV_PIX_FMT_DRM_PRIME frames; -1 = not exported. */
++    int dmabuf_fd[VIDEO_MAX_PLANES];
++    AVDRMFrameDescriptor drm_frame;
++
+ } V4L2Buffer;
+ 
+ /**
+diff -ruN a/libavcodec/v4l2_context.c b/libavcodec/v4l2_context.c
+--- a/libavcodec/v4l2_context.c	2026-12-22 11:26:54.067355800 +0200
++++ b/libavcodec/v4l2_context.c	2026-12-22 11:27:39.396343400 +0200
+@@ -454,6 +454,13 @@
+                 if (munmap(p->mm_addr, p->length) < 0)
+                     av_log(logger(ctx), AV_LOG_ERROR, "%s unmap plane (%s))\n", ctx->name, av_err2str(AVERROR(errno)));
+         }
++        /* Lumia: our dma-buf fds; a frame user that kept the buffer holds its own (dup'd) fd */
++        for (j = 0; j < VIDEO_MAX_PLANES; j++) {
++            if (buffer->dmabuf_fd[j] >= 0) {
++                close(buffer->dmabuf_fd[j]);
++                buffer->dmabuf_fd[j] = -1;
++            }
++        }
+     }
+ 
+     return ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_REQBUFS, &req);
+@@ -737,6 +744,11 @@
+         return AVERROR(ENOMEM);
+     }
+ 
++    /* Lumia: no dma-buf exported yet (0 would be a valid fd for v4l2_release_buffers) */
++    for (i = 0; i < req.count; i++)
++        for (int j = 0; j < VIDEO_MAX_PLANES; j++)
++            ctx->buffers[i].dmabuf_fd[j] = -1;
++
+     for (i = 0; i < req.count; i++) {
+         ctx->buffers[i].context = ctx;
+         ret = ff_v4l2_buffer_initialize(&ctx->buffers[i], i);
+diff -ruN a/libavcodec/v4l2_context.h b/libavcodec/v4l2_context.h
+--- a/libavcodec/v4l2_context.h	2026-12-22 11:26:54.130508900 +0200
++++ b/libavcodec/v4l2_context.h	2026-12-22 11:27:01.344859700 +0200
+@@ -93,6 +93,15 @@
+      */
+     int done;
+ 
++    /**
++     * Lumia: 1 when the caller's get_format chose AV_PIX_FMT_DRM_PRIME: the
++     * capture buffers are exported as dma-bufs and handed out as DRM PRIME
++     * frames (sw_format av_pix_fmt) instead of mapped software frames.
++     */
++    int drm_prime;
++    AVBufferRef *drm_device_ref;
++    AVBufferRef *drm_frames_ref;
++
+ } V4L2Context;
+ 
+ /**
+diff -ruN a/libavcodec/v4l2_m2m.c b/libavcodec/v4l2_m2m.c
+--- a/libavcodec/v4l2_m2m.c	2026-12-22 11:26:54.194640600 +0200
++++ b/libavcodec/v4l2_m2m.c	2026-12-22 11:27:46.455633900 +0200
+@@ -249,6 +249,8 @@
+     V4L2m2mContext *s = (V4L2m2mContext*)context;
+ 
+     ff_v4l2_context_release(&s->capture);
++    av_buffer_unref(&s->capture.drm_frames_ref);
++    av_buffer_unref(&s->capture.drm_device_ref);
+     sem_destroy(&s->refsync);
+ 
+     if (s->fd >= 0)
+diff -ruN a/libavcodec/v4l2_m2m_dec.c b/libavcodec/v4l2_m2m_dec.c
+--- a/libavcodec/v4l2_m2m_dec.c	2026-12-22 11:26:53.860422200 +0200
++++ b/libavcodec/v4l2_m2m_dec.c	2026-12-22 11:37:30.625643400 +0200
+@@ -26,14 +26,70 @@
+ #include "libavutil/pixfmt.h"
+ #include "libavutil/pixdesc.h"
+ #include "libavutil/opt.h"
++#include "libavutil/hwcontext.h"
++#include "libavutil/hwcontext_drm.h"
+ #include "libavcodec/avcodec.h"
+ #include "codec_internal.h"
+ #include "libavcodec/decode.h"
++#include "libavcodec/internal.h"
++#include "hwconfig.h"
+ 
+ #include "v4l2_context.h"
+ #include "v4l2_m2m.h"
+ #include "v4l2_fmt.h"
+ 
++/* Lumia: the DRM frames context that DRM PRIME frames carry, so the caller knows the
++ * layout inside (sw_format, size). Its device context has no DRM fd: nothing here
++ * talks to a DRM device; importers use the dma-buf fds in the frames. */
++static int v4l2_drm_frames_setup(AVCodecContext *avctx, V4L2Context *capture)
++{
++    AVBufferRef *device_ref, *frames_ref;
++    AVHWFramesContext *frames;
++    int ret;
++
++    av_buffer_unref(&capture->drm_frames_ref);
++    av_buffer_unref(&capture->drm_device_ref);
++
++    device_ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_DRM);
++    if (!device_ref)
++        return AVERROR(ENOMEM);
++    ((AVDRMDeviceContext *)((AVHWDeviceContext *)device_ref->data)->hwctx)->fd = -1;
++    ret = av_hwdevice_ctx_init(device_ref);
++    if (ret < 0)
++        goto fail;
++
++    frames_ref = av_hwframe_ctx_alloc(device_ref);
++    if (!frames_ref) {
++        ret = AVERROR(ENOMEM);
++        goto fail;
++    }
++    frames = (AVHWFramesContext *)frames_ref->data;
++    frames->format    = AV_PIX_FMT_DRM_PRIME;
++    frames->sw_format = capture->av_pix_fmt;
++    frames->width     = capture->width;
++    frames->height    = capture->height;
++    if (frames->width <= 0 || frames->height <= 0) {
++        /* no size from the container yet: the driver's capture format */
++        int mp = V4L2_TYPE_IS_MULTIPLANAR(capture->type);
++        frames->width  = mp ? capture->format.fmt.pix_mp.width  : capture->format.fmt.pix.width;
++        frames->height = mp ? capture->format.fmt.pix_mp.height : capture->format.fmt.pix.height;
++    }
++    ret = av_hwframe_ctx_init(frames_ref);
++    if (ret < 0) {
++        av_buffer_unref(&frames_ref);
++        goto fail;
++    }
++
++    capture->drm_device_ref = device_ref;
++    capture->drm_frames_ref = frames_ref;
++    return 0;
++
++fail:
++    av_log(avctx, AV_LOG_ERROR, "DRM PRIME frames context: %s\n", av_err2str(ret));
++    av_buffer_unref(&device_ref);
++    return ret;
++}
++
+ static int v4l2_try_start(AVCodecContext *avctx)
+ {
+     V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
+@@ -66,6 +122,22 @@
+     avctx->pix_fmt = ff_v4l2_format_v4l2_to_avfmt(capture->format.fmt.pix_mp.pixelformat, AV_CODEC_ID_RAWVIDEO);
+     capture->av_pix_fmt = avctx->pix_fmt;
+ 
++    /* 2.2 Lumia: for NV12, offer DRM PRIME frames (the capture buffers as dma-bufs, no
++     * copy) ahead of software frames; the caller's get_format decides. The default
++     * get_format picks the software format, so callers that do not ask are unchanged. */
++    capture->drm_prime = 0;
++    if (capture->av_pix_fmt == AV_PIX_FMT_NV12) {
++        enum AVPixelFormat fmts[] = { AV_PIX_FMT_DRM_PRIME, AV_PIX_FMT_NV12, AV_PIX_FMT_NONE };
++        if (ff_get_format(avctx, fmts) == AV_PIX_FMT_DRM_PRIME) {
++            capture->drm_prime = 1;
++            avctx->pix_fmt = AV_PIX_FMT_DRM_PRIME;
++        } else {
++            avctx->pix_fmt = capture->av_pix_fmt;
++        }
++        av_log(avctx, AV_LOG_VERBOSE, "capture frames: %s\n",
++               capture->drm_prime ? "DRM PRIME (dma-buf, no copy)" : "software (mapped buffers)");
++    }
++
+     /* 3. set the crop parameters */
+     selection.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+     selection.r.height = avctx->coded_height;
+@@ -85,6 +157,12 @@
+ 
+     /* 4. init the capture context now that we have the capture format */
+     if (!capture->buffers) {
++        if (capture->drm_prime && v4l2_drm_frames_setup(avctx, capture) < 0) {
++            /* software frames instead; callers that asked for DRM PRIME take those too */
++            av_log(avctx, AV_LOG_WARNING, "DRM PRIME not available: software frames\n");
++            capture->drm_prime = 0;
++            avctx->pix_fmt = capture->av_pix_fmt;
++        }
+         ret = ff_v4l2_context_init(capture);
+         if (ret) {
+             av_log(avctx, AV_LOG_ERROR, "can't request capture buffers\n");
+@@ -230,6 +308,12 @@
+     { NULL},
+ };
+ 
++/* Lumia: lets callers (e.g. mpv's hwdec "v4l2m2m") ask for DRM PRIME frames */
++static const AVCodecHWConfigInternal *const v4l2_m2m_hw_configs[] = {
++    HW_CONFIG_INTERNAL(DRM_PRIME),
++    NULL
++};
++
+ #define M2MDEC_CLASS(NAME) \
+     static const AVClass v4l2_m2m_ ## NAME ## _dec_class = { \
+         .class_name = #NAME "_v4l2m2m_decoder", \
+@@ -254,6 +338,7 @@
+         .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY | AV_CODEC_CAP_AVOID_PROBING, \
+         .caps_internal  = FF_CODEC_CAP_SETS_PKT_DTS | FF_CODEC_CAP_INIT_CLEANUP, \
+         .p.wrapper_name = "v4l2m2m", \
++        .hw_configs     = v4l2_m2m_hw_configs, \
+     }
+ 
+ M2MDEC(h264,  "H.264", AV_CODEC_ID_H264,       "h264_mp4toannexb");
