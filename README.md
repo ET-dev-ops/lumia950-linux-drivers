@@ -25,7 +25,7 @@ every test.
 | Hall sensor (flip cover) | | Detected; it reads "closed" without a cover, so lid actions are off |
 | Bluetooth: QCA6174 over UART | | Firmware loads, setup completes |
 | Wi-Fi: QCA6174 over PCIe | | Not working |
-| USB | `lumia-usb-hsphy` | Works: USB 2 networking to a PC on every boot (the phone is 169.254.42.1; ssh, about 40 MB/s); `D:\linux\nousbphy.flag` turns it off. Not yet: USB 3, host mode / OTG, the USB-C mux |
+| USB | `lumia-usb-hsphy` | Works: USB 2 networking to a PC on every boot (the phone is 169.254.42.1; ssh, about 40 MB/s) and a serial console beside it (a COM port with a login prompt; `scripts/usb-serial.ps1`); `D:\linux\nousbphy.flag` turns USB off, `D:\linux\nousbserial.flag` only the serial port. Not yet: USB 3, host mode / OTG, the USB-C mux |
 | NFC (PN544), FM radio (Si470x) | | Detected |
 | Audio: WCD9330 codec, TAS2552 amplifier | | Not working |
 | Battery level and charging | `lumia-pmi8994-battery.ko` | Charge level, charging status, voltage, current and temperature work; charges at about 1.1 A from a wall charger (1500 mA input); charges on a PC port too (900 mA input, about 0.35 A into the battery with the desktop on); no Quick Charge or USB PD yet |
@@ -56,6 +56,7 @@ every test.
 | `scripts/build-display-dtb.sh`, `build-gpu-dtb.sh`, `patch-dtb-i2c-pio.py` | Applies the overlays to the device tree |
 | `scripts/fetch-*.sh`, `prep-headers.sh` | Fetch the matching kernel headers and source, and the Adreno microcode from linux-firmware |
 | `scripts/build-firstboot.sh`, `firstboot/` | Builds the initramfs and the overlay that `firstboot/init` installs at every boot: module loading (`lumia-display`), Xorg configuration, systemd units, test tools and loggers (`lumia-bootlog`, `lumia-desktop-log`, `lumia-display-watchdog`, `lumia-panel-test`, `lumia-gpu-test`, `lumia-kwin-test`, `lumia-gpuclock-test`, `lumia-battery`, `lumia-battery-test`) |
+| `scripts/usb-serial.ps1` | Serial console to the phone over USB: a terminal for logging in, or `-Probe` to check for the login prompt |
 | `scripts/stage-payload.ps1` | Copies the built kernel, initramfs and overlay to the phone in mass-storage mode, after checking the disk and partition GUIDs |
 | `scripts/deploy-linux-boot*.ps1`, `set-bootmenu.ps1`, `fix-bcd.ps1` | Boot chain setup on the phone's EFI system partition (BootShim, GRUB, BCD entries) |
 | `boot/grub.cfg` | GRUB menu and kernel command lines (the EFI binaries are not included) |

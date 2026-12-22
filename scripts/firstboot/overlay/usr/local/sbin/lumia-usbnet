@@ -17,6 +17,12 @@
 # "host"; no D+ pull-up), then the dwc3 core's driver is rebound so it comes back as a host (xhci-hcd). No gadget, no
 # usb0, no ssh over USB this boot; lumia-usbhost-test logs to D:\linux\logs\usbhost-*.txt. Reboot to leave.
 # The phone puts out no VBUS. Test: boot with nothing plugged in, then plug in the dock (PD charger connected).
+# The USB serial port, every boot (not on a usbhost.flag boot): a CDC ACM function (acm.GS0) beside the network,
+# added after ncm.usb0 so the network keeps interfaces 0-1. Windows binds its built-in usbser driver (a COM port);
+# the phone runs a login prompt on it (serial-getty@ttyGS0: password login, pam_securetty refuses root there).
+# A way in when the network path stalls; on the PC: scripts\usb-serial.ps1. If the serial function cannot be added,
+# only that is logged: the network comes up as before.
+# D:\linux\nousbserial.flag (stays until removed): network only, no serial port (as before overlay 33).
 set -eu
 B=/mnt/lumiaboot/linux
 K=/usr/local/lib/lumia/lumia-usb-hsphy.ko
@@ -32,6 +38,11 @@ TEST=0
 if [ $HOST = 0 ] && [ -f $B/usbtest.flag ]; then
     TEST=1
     rm -f $B/usbtest.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B || true
+fi
+SERIAL=1
+if [ -f $B/nousbserial.flag ]; then
+    SERIAL=0
+    echo "USB serial off: $B/nousbserial.flag"
 fi
 load_phy() {
     local s
@@ -144,6 +155,15 @@ if [ ! -d $G ]; then
     echo MSFT100 > os_desc/qw_sign
     echo WINNCM > functions/ncm.usb0/os_desc/interface.ncm/compatible_id
     ln -s functions/ncm.usb0 configs/c.1/
+    if [ $SERIAL = 1 ]; then
+        if mkdir functions/acm.GS0 && ln -s functions/acm.GS0 configs/c.1/; then
+            SERIAL=2
+        else
+            echo "USB serial NOT added: functions/acm.GS0 failed (network only)"
+            rm -f configs/c.1/acm.GS0 2>/dev/null || true
+            rmdir functions/acm.GS0 2>/dev/null || true
+        fi
+    fi
     ln -s configs/c.1 os_desc/
 fi
 cd $G
@@ -152,8 +172,19 @@ ifn=$(cat functions/ncm.usb0/ifname)
 ip link set "$ifn" up
 ip addr replace 169.254.42.1/16 dev "$ifn"
 echo "USB network up: $ifn 169.254.42.1/16 (UDC $(cat UDC))"
+SMSG=
+if [ $SERIAL = 2 ]; then
+    n=$(cat functions/acm.GS0/port_num 2>/dev/null || echo x)
+    if [ -c /dev/ttyGS$n ] && systemctl --no-block start serial-getty@ttyGS$n.service; then
+        SMSG="USB serial up: /dev/ttyGS$n, login prompt serial-getty@ttyGS$n"
+    else
+        SMSG="USB serial added but no login prompt: /dev/ttyGS$n missing or serial-getty@ttyGS$n not started"
+    fi
+    echo "$SMSG"
+fi
 if [ $TEST = 1 ] && [ -n "$LOG" ]; then
     echo "USB network up: $ifn 169.254.42.1/16 (UDC $(cat UDC)), uptime $(cut -d' ' -f1 /proc/uptime) s" >> "$LOG"
+    [ -z "$SMSG" ] || echo "$SMSG" >> "$LOG"
     sync "$LOG" 2>/dev/null || true
     systemd-run --unit=lumia-usbnet-test /usr/local/sbin/lumia-usbnet-test "$LOG" >/dev/null 2>&1 || echo "systemd-run lumia-usbnet-test failed" >> "$LOG"
 fi
