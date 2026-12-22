@@ -1,0 +1,16 @@
+[Unit]
+Description=USB link stall logger (usbwatch.flag; passive: counters and dwc3 trace)
+# Runs only while D:\linux\usbwatch.flag exists. After the mount, so at shutdown it stops (and writes its last dump to
+# D:\linux\logs) before D: is unmounted; after lumia-usbnet, which sets up usb0.
+After=lumia-usbnet.service mnt-lumiaboot.mount sys-kernel-debug.mount sys-kernel-tracing.mount
+Wants=mnt-lumiaboot.mount
+ConditionPathExists=/mnt/lumiaboot/linux/usbwatch.flag
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/lumia-usbwatch
+TimeoutStopSec=60
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

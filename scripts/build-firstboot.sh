@@ -65,6 +65,7 @@ ln -sf /etc/systemd/system/lumia-firstboot.service etc/systemd/system/multi-user
 ln -sf /etc/systemd/system/lumia-growfs.service    etc/systemd/system/multi-user.target.wants/
 ln -sf /etc/systemd/system/lumia-keyring.service   etc/systemd/system/multi-user.target.wants/
 ln -sf /etc/systemd/system/lumia-usbnet.service    etc/systemd/system/multi-user.target.wants/
+ln -sf /etc/systemd/system/lumia-usbwatch.service  etc/systemd/system/multi-user.target.wants/
 ln -sf /etc/systemd/system/lumia-mdss-dump.service etc/systemd/system/multi-user.target.wants/
 ln -sf /etc/systemd/system/lumia-dsi-dump.service  etc/systemd/system/multi-user.target.wants/
 ln -sf /etc/systemd/system/lumia-kmstest.service   etc/systemd/system/multi-user.target.wants/

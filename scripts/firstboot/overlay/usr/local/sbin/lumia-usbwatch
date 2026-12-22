@@ -1,0 +1,280 @@
+#!/usr/bin/bash
+# USB link stall logger. D:\linux\usbwatch.flag (stays until removed) starts it (lumia-usbwatch.service).
+# Why: on some boots the USB network goes silent while the phone stays enumerated, and neither side logs anything
+# (HANDOFF: the USB session's dead boot, and the videozc boot of 2026-12-22). This records the phone's side.
+# All passive: it sends no packets and writes no USB, PHY or PMIC register.
+# - Every 10 s one line in RAM (/run/lumia-usbwatch): usb0 carrier and counters, the qdisc backlog, the UDC state,
+#   the USB link state (dwc3 debugfs link_state: GSTS/DSTS reads, only while the core is runtime-active; the UDC
+#   state stays "configured" while the PC holds the bus suspended, so this is the only way to see a suspend),
+#   the dwc3 core and glue runtime-PM status (sysfs, no register read), the interrupt counts of the dwc3 core and of
+#   the glue's wakeup interrupts (pwr_event, qusb2_phy, hs_phy_irq, ss_phy_irq), the PC's neighbour entry (once a
+#   minute) and the screen's DPMS state. Copied to D:\linux\logs\usbwatch-<start>.txt every 10 min and at the end.
+#   A process start costs about 0.1 s of CPU on this phone (overlay 34 test: 25 per sample used 38 % of a core), so a
+#   sample reads files with bash builtins and starts one process (tc); ip runs once a minute; the wait is a read
+#   with a time-out on a FIFO, not sleep.
+# - dwc3 trace events (the kernel's tracepoints: controller events, endpoint commands, request queue/giveback, TRBs;
+#   not the register read/write events) into a private tracefs instance (instances/lumia-usbwatch, 2 MB per CPU,
+#   in RAM, clock mono = uptime).
+# - A dump, D:\linux\logs\usbwatch-<start>-<n>-<why>.txt: at start; when usb0 has received nothing for 300 s while
+#   connected and configured (rxflat; normal idle gaps reached 120 s); when the qdisc has held packets for 30 s
+#   (backlog: the send path stuck); when either clears (recovered); when the PC has held the bus suspended for 60 s
+#   (suspend; overlay 34 saw one 47 s before a shutdown) and one sample after it resumes (resumed: the trace then
+#   shows whether data flows again); and at shutdown (the stalls so far ended with a shutdown). Link state changes
+#   are noted in the samples. A dump holds the last 120 samples, ip/tc/neighbour state, the dwc3 debugfs files that
+#   only read (link_state; regdump; per endpoint transfer_type and trb_ring, which read memory), the PHY module's
+#   status/regs (reads), dmesg, the journal tail and the last 6000 trace lines. Stall dumps: each kind at most once
+#   per 10 min, 12 in all per boot.
+# Not read: the other endpoint debugfs files (*_queue, *_fifo_size, GDBGEPINFO) and lsp_dump: they write a debug
+# selector register first.
+set -u
+B=/mnt/lumiaboot/linux
+L=$B/logs
+[ -d $L ] || L=/var/log
+RUN=/run/lumia-usbwatch
+N=/sys/class/net/usb0
+UDC=/sys/class/udc/f9200000.usb
+G=/sys/kernel/config/usb_gadget/lumia
+DW=/sys/kernel/debug/usb/f9200000.usb
+CORE=/sys/bus/platform/devices/f9200000.usb
+GLUE=/sys/bus/platform/devices/f92f8800.usb
+TR=/sys/kernel/tracing
+TI=$TR/instances/lumia-usbwatch
+INT=10         # seconds between samples
+RXSTALL=300    # usb0 received nothing this long (carrier up, UDC configured): rxflat dump
+QSTALL=30      # qdisc backlog above 0 this long: backlog dump
+LSSTALL=60     # link in Suspend (the PC suspended the bus) this long: suspend dump
+GAP=600        # at least this long between two stall dumps of one kind
+MAXDUMPS=12    # stall and recovery dumps per boot (start and shutdown dumps always)
+FLUSH=600      # samples copied to D: this often
+EVENTS="dwc3_event dwc3_ctrl_req dwc3_ep_queue dwc3_ep_dequeue dwc3_gadget_giveback dwc3_gadget_generic_cmd
+        dwc3_gadget_ep_cmd dwc3_prepare_trb dwc3_complete_trb dwc3_gadget_ep_enable dwc3_gadget_ep_disable
+        dwc3_set_prtcap"
+S=$(date +%Y%m%d-%H%M%S)
+SAMPLES=$RUN/samples-$S.txt
+OUT=$L/usbwatch-$S.txt
+mkdir -p $RUN
+: > $SAMPLES
+
+# Builtins only (no process start): upt sets UP (uptime, 2 decimals) and NOW (whole seconds); rd VAR FILE reads the
+# file's first line into VAR ('?' when missing or empty); val FILE prints it (for the dumps).
+upt() { local u _; read -r u _ < /proc/uptime; UP=$u; NOW=${u%%.*}; }
+rd() { local __v=; { read -r __v < "$2"; } 2>/dev/null; printf -v "$1" '%s' "${__v:-?}"; }
+val() { local v; rd v "$1"; echo "$v"; }
+up() { local u _; read -r u _ < /proc/uptime; echo "$u"; }
+note() { local u _; read -r u _ < /proc/uptime; echo "$1"; echo "# t=$u $1" >> $SAMPLES; }
+
+trace_setup() {
+    local e n=0
+    mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+    [ -d $TR/instances ] || mount -t tracefs tracefs $TR 2>/dev/null
+    if [ ! -d $TR/instances ]; then echo "trace: no tracefs instances, no trace"; return; fi
+    [ -d $TI ] || mkdir $TI 2>/dev/null || { echo "trace: mkdir $TI failed, no trace"; return; }
+    echo 2048 > $TI/buffer_size_kb 2>/dev/null
+    echo mono > $TI/trace_clock 2>/dev/null
+    for e in $EVENTS; do
+        [ -e $TI/events/dwc3/$e/enable ] && echo 1 > $TI/events/dwc3/$e/enable 2>/dev/null && n=$((n + 1))
+    done
+    echo 1 > $TI/tracing_on 2>/dev/null
+    echo "trace: $n dwc3 events on in $TI, buffer $(cat $TI/buffer_size_kb 2>&1) KB per CPU, clock $(grep -o '\[[a-z0-9_-]*\]' $TI/trace_clock 2>/dev/null)"
+}
+
+# one sample: sets the globals UP NOW CAR UDCS RX QP and appends a line to $SAMPLES. One process start (tc), plus ip
+# every 6th sample.
+SN=0
+PC=-
+DPMS=
+for f in /sys/class/drm/card*-DSI-*/dpms; do [ -e "$f" ] && DPMS=$f; break; done
+# The USB interrupts, found once: /sys/kernel/irq/<n>/actions holds the handler names, per_cpu_count the counts
+# (the same numbers as /proc/interrupts, without reading all of it).
+IRQS=
+for f in /sys/kernel/irq/*; do
+    rd t $f/actions
+    case "$t" in *dwc3*|*pwr_event*|*qusb2_phy*|*hs_phy_irq*|*ss_phy_irq*) IRQS="$IRQS ${f##*/}:$t";; esac
+done
+sample() {
+    local q='?' t irq= i nm s op rb rdp re tx tb tdp te pmc pmg scr='?'
+    upt
+    rd CAR $N/carrier; rd UDCS $UDC/state; rd RX $N/statistics/rx_packets; rd op $N/operstate
+    rd rb $N/statistics/rx_bytes; rd rdp $N/statistics/rx_dropped; rd re $N/statistics/rx_errors
+    rd tx $N/statistics/tx_packets; rd tb $N/statistics/tx_bytes; rd tdp $N/statistics/tx_dropped
+    rd te $N/statistics/tx_errors; rd pmc $CORE/power/runtime_status; rd pmg $GLUE/power/runtime_status
+    [ -z "$DPMS" ] || rd scr $DPMS
+    # link state (On, Sleep = L1, Suspend = L2, Resume, Reset, ...): read only while the core is runtime-active, so
+    # the read never wakes it (the file's pm_runtime_resume_and_get would)
+    LS='?'; [ "$pmc" != active ] || rd LS $DW/link_state; LS=${LS// /_}
+    QP=0
+    t=$(tc -s qdisc show dev usb0 2>/dev/null)
+    if [[ $t == *backlog* ]]; then
+        set -f; set -- ${t#*backlog }; set +f
+        q="$1/$2/rq${4:-?}"; QP=${2%p}; [[ $QP =~ ^[0-9]+$ ]] || QP=0
+    fi
+    for i in $IRQS; do
+        nm=${i#*:}; rd t /sys/kernel/irq/${i%%:*}/per_cpu_count; s=0
+        if [[ $t =~ ^[0-9,]+$ ]]; then s=$(( ${t//,/+} )); else s='?'; fi
+        irq="$irq${irq:+,}$nm=$s"
+    done
+    if [ $((SN % 6)) = 0 ]; then
+        t=$(ip -4 neigh show dev usb0 2>/dev/null)
+        t=${t%%$'\n'*}
+        if [ -n "$t" ]; then set -f; set -- $t; set +f; PC="$1/${!#}"; else PC=-; fi
+    fi
+    SN=$((SN + 1))
+    echo "t=$UP car=$CAR op=$op udc=$UDCS ls=$LS pm=$pmc/$pmg rx=$RX/$rb rxdrop=$rdp rxerr=$re tx=$tx/$tb txdrop=$tdp" \
+         "txerr=$te q=$q irq=${irq:-?} pc=$PC scr=$scr" >> $SAMPLES
+}
+
+DUMPN=0
+dump() {
+    local f e t
+    DUMPN=$((DUMPN + 1))
+    f=$L/usbwatch-$S-$DUMPN-$1.txt
+    {
+        echo "### lumia-usbwatch dump $DUMPN: $1 at uptime $(up) s, $(date '+%F %T %Z'), boot $(cat /proc/sys/kernel/random/boot_id)"
+        echo "### last 120 samples"; tail -n 120 $SAMPLES
+        echo "### usb0"; ip -s -s -d link show usb0; ip addr show usb0; ip neigh show dev usb0; tc -s qdisc show dev usb0
+        echo "### udc"; for t in state current_speed function; do echo "$t: $(val $UDC/$t)"; done
+        echo "### gadget"; echo "UDC $(val $G/UDC)"; ls -l $G/configs/c.1/ 2>&1 | grep -- '->'
+        echo "### dwc3 runtime pm"
+        grep -H . $CORE/power/runtime_status $CORE/power/runtime_active_time $CORE/power/runtime_suspended_time \
+            $GLUE/power/runtime_status $GLUE/power/runtime_active_time $GLUE/power/runtime_suspended_time 2>&1
+        echo "### dwc3 link_state / mode"; echo "link_state: $(cat $DW/link_state 2>&1)"; echo "mode: $(cat $DW/mode 2>&1)"
+        echo "### dwc3 regdump"; cat $DW/regdump 2>&1
+        echo "### dwc3 endpoints (transfer_type, trb_ring)"
+        for e in $DW/ep*; do
+            t=$(cat $e/transfer_type 2>/dev/null)
+            case "$t" in ''|--) continue;; esac
+            echo "## ${e##*/}: $t"; cat $e/trb_ring 2>&1
+        done
+        echo "### interrupts"; grep -i -E 'dwc3|usb' /proc/interrupts
+        echo "### hsphy"
+        for e in /sys/bus/platform/drivers/lumia-usb-hsphy/*/status /sys/bus/platform/drivers/lumia-usb-hsphy/*/regs; do
+            [ -e "$e" ] && echo "$(basename $e): $(cat $e 2>&1)"
+        done
+        echo "### serial console"; systemctl is-active serial-getty@ttyGS0 2>&1
+        echo "### dmesg (usb, last 40)"; dmesg | grep -i -E 'dwc3|udc|gadget|usb|ncm|acm|hsphy' | tail -n 40
+        echo "### journal (last 40)"; journalctl -b -n 40 --no-pager -o short-monotonic 2>&1
+        echo "### trace (last 6000 lines)"; [ -e $TI/trace ] && tail -n 6000 $TI/trace
+    } > "$f" 2>&1
+    sync "$f" 2>/dev/null
+    note "dump $DUMPN ($1): $f"
+}
+
+# stall_dump <why> [always]: a dump unless the per-boot cap is reached or (without "always": a stall, not a
+# recovery) the last dump of this kind was less than $GAP s ago. Returns 0 when it dumped.
+declare -A LAST
+STALLDUMPS=0
+stall_dump() {
+    local last
+    if [ $STALLDUMPS -ge $MAXDUMPS ]; then note "no dump ($1): $MAXDUMPS stall dumps this boot already"; return 1; fi
+    if [ "${2:-}" != always ]; then
+        last=${LAST[$1]:--100000}
+        if [ $((NOW - last)) -lt $GAP ]; then
+            note "no dump ($1): the last $1 dump was $((NOW - last)) s ago"; return 1
+        fi
+        LAST[$1]=$NOW
+    fi
+    STALLDUMPS=$((STALLDUMPS + 1))
+    dump "$1"
+    return 0
+}
+
+FLUSHED=0
+flush() {
+    local n
+    n=$(wc -l < $SAMPLES)
+    [ $n -gt $FLUSHED ] || return 0
+    sed -n "$((FLUSHED + 1)),${n}p" $SAMPLES >> $OUT && FLUSHED=$n
+    sync $OUT 2>/dev/null
+}
+
+finish() {
+    trap '' TERM INT
+    note "stopping at uptime $(up) s"
+    dump shutdown
+    flush
+    [ -d $TI ] && { echo 0 > $TI/tracing_on; rmdir $TI 2>/dev/null; }
+    exit 0
+}
+
+for i in $(seq 1 12); do [ -e $N ] && break; sleep 5; done
+if [ ! -e $N ]; then
+    echo "lumia-usbwatch: no usb0 after 60 s (host boot or USB off): nothing to watch"
+    exit 0
+fi
+{
+    echo "### lumia-usbwatch $S, uptime $(up) s, boot $(cat /proc/sys/kernel/random/boot_id), overlay $(val $B/payload/overlay.version)"
+    echo "### every ${INT} s; rxflat after ${RXSTALL} s, backlog after ${QSTALL} s, suspend after ${LSSTALL} s; stall dumps of one kind >= ${GAP} s apart, at most ${MAXDUMPS}"
+    trace_setup
+} > $OUT 2>&1
+sed -n 's/^trace: /lumia-usbwatch: trace: /p' $OUT
+trap finish TERM INT
+# The wait between samples: a read with a time-out on a FIFO nobody writes (a builtin; SIGTERM ends it at once).
+mkfifo -m 600 $RUN/tick-$S 2>/dev/null && exec 3<> $RUN/tick-$S || TICK=sleep
+sample
+dump start
+flush
+
+# RXSTALLED / QSTALLED / LSSTALLED: the stall being watched (text / 1 / 1); RXDUMPED / QDUMPED / LSDUMPED: its stall
+# dump was written, so its end gets a "recovered" (or "resumed", one sample later) dump too. LSOFF: when the link
+# was first seen in Suspend.
+RXLAST=$RX; RXSINCE=$NOW; RXSTALLED=; RXDUMPED=; QSINCE=; QSTALLED=; QDUMPED=; PREV="$CAR/$UDCS"
+PREVLS=$LS; LSOFF=; LSSTALLED=; LSDUMPED=; PENDING=
+[ "$LS" != Suspend ] || LSOFF=$NOW
+NEXTFLUSH=$((NOW + FLUSH))
+while :; do
+    if [ "${TICK:-}" = sleep ]; then sleep $INT & wait $!; else read -r -t $INT -u 3 _; fi
+    sample
+    if [ -n "$PENDING" ]; then stall_dump $PENDING always; PENDING=; fi
+    if [ "$LS" != "$PREVLS" ]; then
+        note "link $LS (was $PREVLS)"
+        PREVLS=$LS
+    fi
+    if [ "$LS" = Suspend ]; then
+        [ -n "$LSOFF" ] || LSOFF=$NOW
+        if [ -z "$LSSTALLED" ] && [ $((NOW - LSOFF)) -ge $LSSTALL ]; then
+            LSSTALLED=1
+            note "the PC has held the USB bus suspended for $((NOW - LSOFF)) s"
+            stall_dump suspend && LSDUMPED=1
+        fi
+    elif [ -n "$LSOFF" ]; then
+        [ -z "$LSSTALLED" ] || note "bus suspend ended after $((NOW - LSOFF)) s (link $LS)"
+        [ -z "$LSDUMPED" ] || PENDING=resumed
+        LSOFF=; LSSTALLED=; LSDUMPED=
+    fi
+    if [ "$CAR/$UDCS" != "$PREV" ]; then
+        note "carrier $CAR, udc $UDCS (was $PREV)${RXSTALLED:+, while stalled: $RXSTALLED}"
+        PREV="$CAR/$UDCS"
+    fi
+    if [ "$CAR" = 1 ] && [ "$UDCS" = configured ]; then
+        if [ "$RX" != "$RXLAST" ]; then
+            if [ -n "$RXSTALLED" ]; then
+                note "usb0 receives again after $((NOW - RXSINCE)) s with nothing"
+                [ -z "$RXDUMPED" ] || stall_dump recovered always
+                RXSTALLED=; RXDUMPED=
+            fi
+            RXLAST=$RX; RXSINCE=$NOW
+        elif [ -z "$RXSTALLED" ] && [ $((NOW - RXSINCE)) -ge $RXSTALL ]; then
+            RXSTALLED="usb0 received nothing for $((NOW - RXSINCE)) s (link $LS)"
+            note "STALL? $RXSTALLED"
+            stall_dump rxflat && RXDUMPED=1
+        fi
+        if [ "$QP" -gt 0 ]; then
+            [ -n "$QSINCE" ] || QSINCE=$NOW
+            if [ -z "$QSTALLED" ] && [ $((NOW - QSINCE)) -ge $QSTALL ]; then
+                QSTALLED=1
+                note "STALL? the qdisc has held packets for $((NOW - QSINCE)) s (${QP}p now)"
+                stall_dump backlog && QDUMPED=1
+            fi
+        else
+            if [ -n "$QSTALLED" ]; then
+                note "qdisc backlog cleared after $((NOW - QSINCE)) s"
+                [ -z "$QDUMPED" ] || stall_dump recovered always
+            fi
+            QSINCE=; QSTALLED=; QDUMPED=
+        fi
+    else
+        [ -z "$RXSTALLED" ] || note "link down while stalled ($RXSTALLED)"
+        RXLAST=$RX; RXSINCE=$NOW; RXSTALLED=; RXDUMPED=; QSINCE=; QSTALLED=; QDUMPED=
+    fi
+    if [ $NOW -ge $NEXTFLUSH ]; then flush; NEXTFLUSH=$((NOW + FLUSH)); fi
+done
