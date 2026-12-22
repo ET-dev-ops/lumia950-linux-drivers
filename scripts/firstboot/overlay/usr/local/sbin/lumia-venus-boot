@@ -7,12 +7,15 @@
 # 133.33 MHz, TrustZone restore_sec_cfg(0, 0), TrustZone PAS id 9 firmware load). Venus then stays powered until
 # shutdown (lumia_hold=1). On battery (USB offline) it also samples the battery current for 60 s before and 60 s after
 # the load (sysfs reads only, the same values lumia-battery logs) to show what keeping Venus on costs; on the cable the
-# current includes charging, so it is not sampled. mpv uses Venus through /etc/mpv/mpv.conf (H.264, HEVC, VP8, MPEG-2).
+# current includes charging, so it is not sampled. mpv uses Venus through /etc/mpv/mpv.conf (H.264, HEVC, VP8, MPEG-2; H.263 too in /usr/local/bin/mpv).
 # Logs: venusboot-*.txt (this script) and venus-*.txt (the check and load, with every kernel line during the load).
 # Test stages after LOGDIR run after a good load, in order, each with its own venus-*.txt: "zerocopy" (a
 # D:\linux\videozc.flag boot, video test 11: mpv on the screen with the copy path and with zero-copy) and "fsexit"
-# (D:\linux\videofs.flag, video test 12: full-screen mpv with and without compositor bypass, and the desktop after).
-# Usage: lumia-venus-boot LOGDIR [zerocopy] [fsexit]
+# (D:\linux\videofs.flag, video test 12: full-screen mpv with and without compositor bypass, and the desktop after);
+# "leak", "timerq" (D:\linux\videogpu.flag, GPU test 1: mpv 20 times, Mesa's timer-query crash under gdb); "mesa",
+# "h263" (D:\linux\videomesa.flag, GPU test 2: our Mesa driver against the image's, then H.263 decode); "h263" alone
+# (D:\linux\videoh263.flag: H.263 with nothing before it to warm the battery).
+# Usage: lumia-venus-boot LOGDIR [zerocopy] [fsexit] [leak] [timerq] [mesa] [h263]
 set -u
 DIR=$1
 shift
@@ -76,7 +79,7 @@ if [ $SAMPLE = 1 ]; then
     fi
 fi
 for st in $STAGES; do
-    case $st in zerocopy|fsexit) ;; *) say "unknown test stage '$st': skipped"; continue;; esac
+    case $st in zerocopy|fsexit|leak|timerq|mesa|h263) ;; *) say "unknown test stage '$st': skipped"; continue;; esac
     if [ $rc = 0 ]; then
         say "starting lumia-venus-test $st"
         res=$(set -o pipefail; /usr/local/sbin/lumia-venus-test $st 2>&1 | tail -n 1)

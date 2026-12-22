@@ -7,12 +7,25 @@ when the caller's get_format picks it (mpv: --hwdec=v4l2m2m), each capture buffe
 with a DRM hw_frames_ctx) for the GPU to import directly. Callers that do not ask (the default get_format picks
 the software format, e.g. the ffmpeg command) get exactly the frames they got before.
 
+Also fixes a NULL dereference in FFmpeg 5.1.2's v4l2_dequeue_v4l2buf (v4l2_context.c): a POLLERR from a
+zero-timeout poll before the first source change event walked ctx->buffers while it was still NULL. mpv asks with
+timeout 0 whenever it has no packet ready, and crashed that way at the start of H.263 playback (2026-12-22).
+
+And a 0x0 frame size (v4l2_try_start, v4l2_m2m_dec.c): when that error poll left the source change event unread,
+the next VIDIOC_G_FMT stored the driver's new size first, so the event later looked like no change and the capture
+size was never set. With no size from the container it stayed 0x0, and the GPU refused to import every frame
+(mpv, H.263, 2026-12-22). The capture size now comes from that G_FMT when there is none yet.
+
+And H.263 colours (v4l2_buffers.c): V4L2 reports no chroma siting, so decoded frames were unmarked and taken as
+left-sited, while FFmpeg's own H.263 and MPEG-1 decoders mark theirs centred: in mpv the colours of hardware H.263
+sat half a pixel left of software's. Frames of those two codecs are now marked centred; others stay unmarked.
+
 Applies to the ffmpeg-5.1.2 release tarball with `patch -p1`. scripts/ffmpeg/build-libavcodec.sh builds it.
 LGPL-2.1-or-later, like the files it changes.
 
 diff -ruN a/libavcodec/v4l2_buffers.c b/libavcodec/v4l2_buffers.c
 --- a/libavcodec/v4l2_buffers.c	2026-12-22 11:26:53.924132800 +0200
-+++ b/libavcodec/v4l2_buffers.c	2026-12-22 11:32:56.800643700 +0200
++++ b/libavcodec/v4l2_buffers.c	2026-12-22 19:01:54.247509300 +0200
 @@ -33,6 +33,11 @@
  #include "v4l2_buffers.h"
  #include "v4l2_m2m.h"
@@ -113,7 +126,24 @@ diff -ruN a/libavcodec/v4l2_buffers.c b/libavcodec/v4l2_buffers.c
      if (ret)
          return ret;
  
-@@ -495,6 +572,9 @@
+@@ -432,6 +509,16 @@
+     frame->colorspace = v4l2_get_color_space(avbuf);
+     frame->color_range = v4l2_get_color_range(avbuf);
+     frame->color_trc = v4l2_get_color_trc(avbuf);
++    /* Lumia: V4L2 does not report chroma siting. FFmpeg's own H.263 and MPEG-1 decoders mark
++     * their frames centred, and unmarked frames are taken as left-sited (mpv), so the colours
++     * of hardware-decoded H.263 sat half a pixel left of the software decoder's (2026-12-22:
++     * luma 51 dB, RGB 31 dB, the errors only at vertical colour edges). Other codecs stay
++     * unmarked, as FFmpeg's decoders and mpv both take them as left-sited. */
++    if (buf_to_m2mctx(avbuf)->avctx) {
++        enum AVCodecID id = buf_to_m2mctx(avbuf)->avctx->codec_id;
++        if (id == AV_CODEC_ID_H263 || id == AV_CODEC_ID_MPEG1VIDEO)
++            frame->chroma_location = AVCHROMA_LOC_CENTER;
++    }
+     frame->pts = v4l2_get_pts(avbuf);
+     frame->pkt_dts = AV_NOPTS_VALUE;
+ 
+@@ -495,6 +582,9 @@
      V4L2Context *ctx = avbuf->context;
      int ret, i;
  
@@ -123,7 +153,7 @@ diff -ruN a/libavcodec/v4l2_buffers.c b/libavcodec/v4l2_buffers.c
      avbuf->buf.memory = V4L2_MEMORY_MMAP;
      avbuf->buf.type = ctx->type;
      avbuf->buf.index = index;
-@@ -538,6 +618,23 @@
+@@ -538,6 +628,23 @@
  
          if (avbuf->plane_info[i].mm_addr == MAP_FAILED)
              return AVERROR(ENOMEM);
@@ -172,8 +202,21 @@ diff -ruN a/libavcodec/v4l2_buffers.h b/libavcodec/v4l2_buffers.h
  /**
 diff -ruN a/libavcodec/v4l2_context.c b/libavcodec/v4l2_context.c
 --- a/libavcodec/v4l2_context.c	2026-12-22 11:26:54.067355800 +0200
-+++ b/libavcodec/v4l2_context.c	2026-12-22 11:27:39.396343400 +0200
-@@ -454,6 +454,13 @@
++++ b/libavcodec/v4l2_context.c	2026-12-22 18:08:17.278528100 +0200
+@@ -328,6 +328,12 @@
+         /* if we are trying to get free buffers but none have been queued yet
+            no need to raise a warning */
+         if (timeout == 0) {
++            /* Lumia: the capture buffers are only allocated at the first source change event; before it,
++             * ctx->buffers is NULL while num_buffers is already set. The poll reports POLLERR when the output
++             * queue has nothing queued and capture is not streaming yet: mpv (no packet ready, so timeout 0)
++             * hit this at the start of an H.263 stream and crashed here. */
++            if (!ctx->buffers)
++                return NULL;
+             for (i = 0; i < ctx->num_buffers; i++) {
+                 if (ctx->buffers[i].status != V4L2BUF_AVAILABLE)
+                     av_log(logger(ctx), AV_LOG_WARNING, "%s POLLERR\n", ctx->name);
+@@ -454,6 +460,13 @@
                  if (munmap(p->mm_addr, p->length) < 0)
                      av_log(logger(ctx), AV_LOG_ERROR, "%s unmap plane (%s))\n", ctx->name, av_err2str(AVERROR(errno)));
          }
@@ -187,7 +230,7 @@ diff -ruN a/libavcodec/v4l2_context.c b/libavcodec/v4l2_context.c
      }
  
      return ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_REQBUFS, &req);
-@@ -737,6 +744,11 @@
+@@ -737,6 +750,11 @@
          return AVERROR(ENOMEM);
      }
  
@@ -201,7 +244,7 @@ diff -ruN a/libavcodec/v4l2_context.c b/libavcodec/v4l2_context.c
          ret = ff_v4l2_buffer_initialize(&ctx->buffers[i], i);
 diff -ruN a/libavcodec/v4l2_context.h b/libavcodec/v4l2_context.h
 --- a/libavcodec/v4l2_context.h	2026-12-22 11:26:54.130508900 +0200
-+++ b/libavcodec/v4l2_context.h	2026-12-22 11:27:01.344859700 +0200
++++ b/libavcodec/v4l2_context.h	2026-12-22 13:47:24.601541500 +0200
 @@ -93,6 +93,15 @@
       */
      int done;
@@ -232,7 +275,7 @@ diff -ruN a/libavcodec/v4l2_m2m.c b/libavcodec/v4l2_m2m.c
      if (s->fd >= 0)
 diff -ruN a/libavcodec/v4l2_m2m_dec.c b/libavcodec/v4l2_m2m_dec.c
 --- a/libavcodec/v4l2_m2m_dec.c	2026-12-22 11:26:53.860422200 +0200
-+++ b/libavcodec/v4l2_m2m_dec.c	2026-12-22 11:37:30.625643400 +0200
++++ b/libavcodec/v4l2_m2m_dec.c	2026-12-22 18:50:11.250659000 +0200
 @@ -26,14 +26,70 @@
  #include "libavutil/pixfmt.h"
  #include "libavutil/pixdesc.h"
@@ -304,7 +347,31 @@ diff -ruN a/libavcodec/v4l2_m2m_dec.c b/libavcodec/v4l2_m2m_dec.c
  static int v4l2_try_start(AVCodecContext *avctx)
  {
      V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
-@@ -66,6 +122,22 @@
+@@ -62,10 +118,46 @@
+         return ret;
+     }
+ 
++    /* Lumia: this G_FMT can already see the size from a source change event that is still
++     * queued (mpv polls with timeout 0 while it has no packet; that poll reports POLLERR
++     * before capture streams, so the event stays unread). v4l2_handle_event then compares
++     * against this format, finds no change and never sets capture->width/height. With no
++     * size from the container they stayed 0: every frame was 0x0 and EGL refused to import
++     * it (mpv, H.263, overlay 29). Take the driver's size when there is none yet. */
++    {
++        int mp = V4L2_TYPE_IS_MULTIPLANAR(capture->type);
++        int dw = mp ? capture->format.fmt.pix_mp.width  : capture->format.fmt.pix.width;
++        int dh = mp ? capture->format.fmt.pix_mp.height : capture->format.fmt.pix.height;
++        if ((capture->width <= 0 || capture->height <= 0) && dw > 0 && dh > 0) {
++            capture->width  = dw;
++            capture->height = dh;
++            if (ff_set_dimensions(avctx, dw, dh) < 0)
++                av_log(avctx, AV_LOG_WARNING, "update avcodec height and width\n");
++        }
++        av_log(avctx, AV_LOG_INFO, "capture format %dx%d, frames %dx%d\n",
++               dw, dh, capture->width, capture->height);
++    }
++
+     /* 2.1 update the AVCodecContext */
      avctx->pix_fmt = ff_v4l2_format_v4l2_to_avfmt(capture->format.fmt.pix_mp.pixelformat, AV_CODEC_ID_RAWVIDEO);
      capture->av_pix_fmt = avctx->pix_fmt;
  
@@ -327,7 +394,7 @@ diff -ruN a/libavcodec/v4l2_m2m_dec.c b/libavcodec/v4l2_m2m_dec.c
      /* 3. set the crop parameters */
      selection.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
      selection.r.height = avctx->coded_height;
-@@ -85,6 +157,12 @@
+@@ -85,6 +177,12 @@
  
      /* 4. init the capture context now that we have the capture format */
      if (!capture->buffers) {
@@ -340,7 +407,7 @@ diff -ruN a/libavcodec/v4l2_m2m_dec.c b/libavcodec/v4l2_m2m_dec.c
          ret = ff_v4l2_context_init(capture);
          if (ret) {
              av_log(avctx, AV_LOG_ERROR, "can't request capture buffers\n");
-@@ -230,6 +308,12 @@
+@@ -230,6 +328,12 @@
      { NULL},
  };
  
@@ -353,7 +420,7 @@ diff -ruN a/libavcodec/v4l2_m2m_dec.c b/libavcodec/v4l2_m2m_dec.c
  #define M2MDEC_CLASS(NAME) \
      static const AVClass v4l2_m2m_ ## NAME ## _dec_class = { \
          .class_name = #NAME "_v4l2m2m_decoder", \
-@@ -254,6 +338,7 @@
+@@ -254,6 +358,7 @@
          .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY | AV_CODEC_CAP_AVOID_PROBING, \
          .caps_internal  = FF_CODEC_CAP_SETS_PKT_DTS | FF_CODEC_CAP_INIT_CLEANUP, \
          .p.wrapper_name = "v4l2m2m", \

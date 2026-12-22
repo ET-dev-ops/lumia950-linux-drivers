@@ -401,7 +401,12 @@ fi
 # path). D:\linux\videozc.flag (one boot, video test 11): lumia-venus-boot runs "lumia-venus-test zerocopy" after
 # the load, with the desktop log. D:\linux\videofs.flag (one boot, video test 12): the same with "fsexit" (full-screen
 # mpv with and without compositor bypass, and the desktop after it), without the desktop log: its sampling and its X
-# screenshot at ~150 s would load the desktop it measures.
+# screenshot at ~150 s would load the desktop it measures. D:\linux\videogpu.flag (one boot, GPU test 1): "leak",
+# then "timerq" (mpv 20 times; Mesa's timer-query crash under gdb), also without the desktop log.
+# D:\linux\videomesa.flag (one boot, GPU test 2): "mesa" (our Mesa driver against the image's: the crash test,
+# zero-copy mpv, glxinfo, glxgears), then "h263" (last: a firmware stop lasts until reboot), without the desktop log.
+# D:\linux\videoh263.flag (one boot, 2026-12-22, user: "Add an H.263-only flag"): "h263" alone, so no earlier stage
+# warms the battery past the stage's 45 C limit (it skipped itself twice after "mesa"), also without the desktop log.
 if [ -f $B/videocopy.flag ]; then
     echo videocopy.flag > /run/lumia-mpv-copy
     echo "mpv: copy path (videocopy.flag)"
@@ -411,13 +416,13 @@ fi
 VENUSZC=0
 VENUSZCLOG=0
 VSTAGES=
-for vf in videozc:zerocopy videofs:fsexit; do
+for vf in videozc:zerocopy videofs:fsexit videogpu:leak,timerq videomesa:mesa,h263 videoh263:h263; do
     [ -f $B/${vf%%:*}.flag ] || continue
     rm -f $B/${vf%%:*}.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
     if [ $VENUSBOOT = 1 ]; then
-        VENUSZC=1; VSTAGES="$VSTAGES ${vf#*:}"
+        VENUSZC=1; VSTAGES="$VSTAGES $(echo ${vf#*:} | tr , ' ')"
         [ ${vf#*:} = zerocopy ] && VENUSZCLOG=1
-        echo "video test armed: lumia-venus-test ${vf#*:} after the video driver load (${vf%%:*}.flag)"
+        echo "video test armed: lumia-venus-test $(echo ${vf#*:} | tr , ' ') after the video driver load (${vf%%:*}.flag)"
     else
         echo "video test ${vf#*:} not armed: the video driver is not loaded by lumia-venus-boot this boot"
     fi
@@ -665,6 +670,47 @@ if [ $ok = 1 ] && [ ! -e /var/lib/lumia/kscreen-reset-2 ]; then
     mkdir -p /var/lib/lumia && touch /var/lib/lumia/kscreen-reset-2
 fi
 if [ $ok = 1 ]; then use_kms; else echo "msm did not come up"; use_fbdev; fi
+# Mesa with the timer-query fix (2026-12-22, user "Patch Mesa's source"; GPU test 2 and the whole desktop on it in boot
+# B passed; the default since then, user "Yes, make it default"): /usr/local/lib/lumia/mesa holds Mesa 22.3.5's
+# msm_dri.so rebuilt with scripts/mesa/freedreno-end-query-no-period.patch. At every boot it is bind-mounted over
+# /usr/lib/dri/msm_dri.so before the GPU check, so the check, X (glamor), SDDM and the whole session run on it. The
+# image's file stays as it is (the mount ends at shutdown), and so do its other 42 names (kgsl_dri.so and the rest):
+# lumia-venus-test's stage mesa reaches the image's driver through kgsl_dri.so. Only over the image's own driver
+# (mesa 22.3.5-0.2, sha256 below): a driver from another Mesa release would not match the image's libglapi, libGLX_mesa
+# and libEGL_mesa, so after a Mesa update the phone keeps the updated driver. D:\linux\stockmesa.flag is the off
+# switch (not deleted here: it stays until the user deletes it). Whenever the image's driver stays, drirc-stock (the
+# old /etc/drirc: the GL timer queries hidden from mpv, which crash that driver) is bind-mounted over /etc/drirc, which
+# is otherwise empty now. /run/lumia-mesa says which driver this boot runs, for the tests.
+MESAD=/usr/local/lib/lumia/mesa
+MESA_IMAGE_SHA=031ced65675f63d45c21b5fb2ef1faeb1ce89463158feb34bba3793a3f066e15
+# The one-boot flag of boot B: the default now does what it did. Deleted if still there, so it does not linger.
+[ -f $B/mesadrv.flag ] && rm -f $B/mesadrv.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+mesa_ours() {	# puts our driver over the image's; prints what it did; fails when the image's driver stays
+    local img
+    [ -f $B/stockmesa.flag ] && { echo "the image's driver (D:\\linux\\stockmesa.flag)"; return 1; }
+    findmnt -n --mountpoint /usr/lib/dri/msm_dri.so > /dev/null && { echo "ours, already mounted"; return 0; }
+    { [ -f $MESAD/msm_dri.so ] && (cd $MESAD && sha256sum --quiet -c SHA256SUMS > /dev/null 2>&1); } ||
+        { echo "our driver is missing or fails its SHA256SUMS: the image's driver"; return 1; }
+    img=$(sha256sum < /usr/lib/dri/msm_dri.so | cut -c1-64)
+    [ "$img" = $MESA_IMAGE_SHA ] ||
+        { echo "/usr/lib/dri/msm_dri.so is not mesa 22.3.5-0.2's (sha256 ${img:0:16}; a Mesa update?): that driver"; return 1; }
+    mount --bind $MESAD/msm_dri.so /usr/lib/dri/msm_dri.so || { echo "the bind mount failed: the image's driver"; return 1; }
+    echo "our msm_dri.so (timer-query fix, sha256 $(sha256sum < /usr/lib/dri/msm_dri.so | cut -c1-16)) over /usr/lib/dri/msm_dri.so"
+}
+if mesa_msg=$(mesa_ours); then
+    echo "Mesa: $mesa_msg"
+    echo ours > /run/lumia-mesa
+else
+    echo "Mesa: $mesa_msg"
+    echo "stock: $mesa_msg" > /run/lumia-mesa
+    if findmnt -n --mountpoint /etc/drirc > /dev/null; then
+        echo "Mesa: /etc/drirc already mounted over"
+    elif [ -f $MESAD/drirc-stock ] && mount --bind $MESAD/drirc-stock /etc/drirc; then
+        echo "Mesa: drirc-stock over /etc/drirc (GL timer queries hidden from mpv on this driver)"
+    else
+        echo "Mesa: drirc-stock missing or not mounted: mpv may crash in this driver's GL timer queries"
+    fi
+fi
 # GPU test boot and GPU desktop: the Adreno 418 check (lumia-gpu-test, its own log), before the desktop starts.
 if { [ $GPUTEST = 1 ] || [ $GPUDESK = 1 ]; } && [ $msmrc = 0 ]; then
     echo "$(el) GPU test (log: gputest-*.txt)..."

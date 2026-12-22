@@ -1,0 +1,26 @@
+Lumia 950: freedreno (Mesa 22.3.5) crashed when a GL timer query ended right after a flush.
+
+fd_hw_end_query() pauses the query whenever its provider is active, but a flush or a framebuffer change already
+paused every active query (fd_batch_finish_queries) and only the next draw, clear or blit resumes them. A query
+ended before that has no open period, and pause_query() wrote the end sample through hq->period == NULL: mpv's
+GPU output (timer queries around its render passes) died with SIGSEGV about a second into playback on the
+Adreno 418. With the patch such a query is not paused again; its last period ended at the flush.
+
+Applies to the mesa-22.3.5 release tarball with `patch -p1`. scripts/mesa/build-msm-dri.sh builds it.
+MIT, like the file it changes.
+
+--- a/src/gallium/drivers/freedreno/freedreno_query_hw.c	2026-12-22 13:39:32.190683223 +0200
++++ b/src/gallium/drivers/freedreno/freedreno_query_hw.c	2026-12-22 13:39:32.223224720 +0200
+@@ -164,7 +164,11 @@
+ 
+    DBG("%p", q);
+ 
+-   if (batch && (ctx->active_queries || hq->provider->always))
++   /* A flush or a framebuffer change pauses every active query in the batch it closes (fd_batch_finish_queries),
++    * and only the next draw, clear or blit resumes them (fd_batch_update_queries). A query that ends before that
++    * has no open period, so there is nothing to pause: pause_query() would write the end sample through
++    * hq->period == NULL. Timer queries (provider->always) hit this, e.g. mpv's on the Adreno 418 (a4xx). */
++   if (batch && hq->period && (ctx->active_queries || hq->provider->always))
+       pause_query(batch, hq, batch->draw);
+ 
+    /* remove from active list: */

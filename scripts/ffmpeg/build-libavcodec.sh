@@ -35,6 +35,11 @@ export PKG_CONFIG_LIBDIR=$M/usr/lib/pkgconfig:$M/usr/share/pkgconfig PKG_CONFIG_
 CF="-march=armv8-a -O2 -pipe -fno-plt -fexceptions -Wp,-D_FORTIFY_SOURCE=2 -fstack-clash-protection"
 CF="$CF -fstack-protector-strong -Wno-error=incompatible-pointer-types -Wno-error=int-conversion"
 LF="-Wl,-O1,--sort-common,--as-needed,-z,relro,-z,now"
+# Headers, start files and libraries from the image only: with Ubuntu's libc6-dev-arm64-cross installed (pulled in by
+# g++-aarch64-linux-gnu for the Mesa build) the cross compiler would take its glibc 2.43 headers and start files ahead
+# of the image's glibc 2.35 (and then need e.g. __isoc23_strtol@GLIBC_2.38, which the phone does not have).
+CF="$CF -nostdinc -isystem $(aarch64-linux-gnu-gcc -print-file-name=include) -isystem $M/usr/include"
+LF="$LF -B$M/usr/lib/ -L$M/usr/lib"
 ./configure --prefix=/usr \
     --enable-cross-compile --arch=aarch64 --target-os=linux --cross-prefix=aarch64-linux-gnu- \
     --sysroot=$M --pkg-config=$B/pkg-config \

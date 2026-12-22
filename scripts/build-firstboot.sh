@@ -121,14 +121,18 @@ if [ -f $OUT/venus/SHA256SUMS ]; then
 fi
 # GPU render test (lumia-gpu-test runs it): offscreen OpenGL ES 2 through Mesa on the GPU render node,
 # cross-built against the image's Mesa and glibc (sysroot = the read-only image rootfs).
+# XCC: the cross gcc with the image's headers, start files and libraries only. Ubuntu's own arm64 glibc (2.43,
+# libc6-dev-arm64-cross, installed with g++-aarch64-linux-gnu for scripts/mesa) would otherwise come first and could
+# need symbol versions the phone's glibc 2.35 lacks (e.g. __isoc23_strtol@GLIBC_2.38).
+XCC="aarch64-linux-gnu-gcc --sysroot=$M -nostdinc -isystem $(aarch64-linux-gnu-gcc -print-file-name=include) -isystem $M/usr/include -B$M/usr/lib/ -L$M/usr/lib"
 mkdir -p usr/local/bin
-aarch64-linux-gnu-gcc --sysroot=$M -O2 -s -Wall -Wextra -Werror -o usr/local/bin/lumia-gl-test \
+$XCC -O2 -s -Wall -Wextra -Werror -o usr/local/bin/lumia-gl-test \
     $SRC/scripts/gltest/lumia-gl-test.c -lEGL -lGLESv2 -lgbm
-aarch64-linux-gnu-gcc --sysroot=$M -O2 -s -Wall -Wextra -Werror -o usr/local/bin/lumia-xshot \
+$XCC -O2 -s -Wall -Wextra -Werror -o usr/local/bin/lumia-xshot \
     $SRC/scripts/gltest/lumia-xshot.c -lX11
 # Screen turns for lumia-rotate with D:\linux\rotateanim.flag: no dark panel, and the turn animation (X RandR + RENDER +
 # DAMAGE; no hardware writes). The default turn is xrandr.
-aarch64-linux-gnu-gcc --sysroot=$M -O2 -s -Wall -Wextra -Werror -o usr/local/bin/lumia-rotate-anim \
+$XCC -O2 -s -Wall -Wextra -Werror -o usr/local/bin/lumia-rotate-anim \
     $SRC/scripts/rotate/lumia-rotate-anim.c -lXrandr -lXrender -lXdamage -lXfixes -lX11 -lm
 # (The JPEG copies of the North wallpaper, added for faster turns on 2026-12-21, are gone again: the user did not
 # want them. lumia-display removes the copies earlier overlays left on the phone.)
@@ -156,8 +160,21 @@ if [ -f $OUT/ffmpeg/SHA256SUMS ]; then
     install -m 755 $OUT/ffmpeg/libavcodec.so.59 usr/local/lib/lumia/ffmpeg/libavcodec.so.59
     install -m 644 $OUT/ffmpeg/v4l2m2m-drm-prime.patch usr/local/lib/lumia/ffmpeg/v4l2m2m-drm-prime.patch
 fi
+# Mesa with the timer-query fix (2026-12-22, user "Patch Mesa's source"): Mesa 22.3.5's msm_dri.so with
+# scripts/mesa/freedreno-end-query-no-period.patch, built by scripts/mesa/build-msm-dri.sh against this image.
+# Installed beside the image's driver, not over it: lumia-display bind-mounts it over /usr/lib/dri/msm_dri.so at every
+# boot (since 2026-12-22, user "Yes, make it default"; off with D:\linux\stockmesa.flag), and lumia-venus-test's stage
+# mesa tests it against the image's (LIBGL_DRIVERS_PATH). The overlay's own usr/local/lib/lumia/mesa/drirc-stock goes
+# over /etc/drirc whenever the image's driver stays. Optional: without out/mesa/SHA256SUMS the driver is left out,
+# and lumia-display keeps the image's driver with drirc-stock.
+if [ -f $OUT/mesa/SHA256SUMS ]; then
+    (cd $OUT/mesa && sha256sum --quiet -c SHA256SUMS) || { echo "out/mesa differs from its SHA256SUMS" >&2; exit 1; }
+    mkdir -p usr/local/lib/lumia/mesa
+    install -m 755 $OUT/mesa/msm_dri.so usr/local/lib/lumia/mesa/msm_dri.so
+    install -m 644 $OUT/mesa/freedreno-end-query-no-period.patch $OUT/mesa/SHA256SUMS usr/local/lib/lumia/mesa/
+fi
 # CPU and memory numbers for the CPU memory test (lumia-gpuclock-test mode cpubw)
-aarch64-linux-gnu-gcc --sysroot=$M -O2 -s -Wall -Wextra -Werror -pthread -o usr/local/bin/lumia-membench \
+$XCC -O2 -s -Wall -Wextra -Werror -pthread -o usr/local/bin/lumia-membench \
     $SRC/scripts/cputest/lumia-membench.c
 chmod 644 usr/local/share/lumia/authorized_keys
 ln -sf /etc/systemd/system/lumia-bootlog.timer     etc/systemd/system/timers.target.wants/

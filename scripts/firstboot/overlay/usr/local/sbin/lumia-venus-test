@@ -17,8 +17,16 @@
 #                                                  frames from the patched libavcodec; see zerocopy)
 #   lumia-venus-test fsexit                        full-screen mpv with and without compositor bypass, and the
 #                                                  desktop in the 40 s after each (see fsexit)
+#   lumia-venus-test leak                          mpv opened and closed 20 times: msm's kept GPU mappings, memory,
+#                                                  IOMMU faults (see leak)
+#   lumia-venus-test timerq                        mpv's GL timer-query crash in Mesa, reproduced under gdb (timerq)
+#   lumia-venus-test mesa                          our Mesa driver (the timer-query fix) against the image's: the
+#                                                  crash test, zero-copy mpv, glxinfo, glxgears (see mesa)
+#   lumia-venus-test h263                          H.263 decode (see h263); a firmware stop there lasts until
+#                                                  reboot, so it runs last
 # "load", "all" and "boot" do nothing without the word "approved" (they print what they would do). "load" needs a passed
-# "check" this boot; "decode", "encode", "mpeg4", "zerocopy" and "fsexit" a passed "load". Core options go to lumia-venus-core.ko
+# "check" this boot; "decode", "encode", "mpeg4", "zerocopy", "fsexit", "leak" and "h263" a passed "load" ("mesa" for
+# its mpv step). Core options go to lumia-venus-core.ko
 # (lumia_fast=1, lumia_hold=0, lumia_recover=1; defaults are the step 1 settings).
 # Log: /mnt/lumiaboot/linux/logs/venus-<date>.txt (or /var/log/lumia/ if the boot partition is not mounted), also
 # shown on the terminal, synced after every step; during "load" every new kernel line is appended and synced at once.
@@ -51,7 +59,7 @@ DYNDBG='dyndbg="format VenusFW +p;format VenusHigh +p"'
 # session errors, flush errors); the firmware's own messages (about 60 per playback, mostly harmless ERR lines) stay off.
 [ "$STAGE" = boot ] && DYNDBG='dyndbg="format VenusHigh +p"'
 
-case $STAGE in check|load|decode|encode|mpeg4|zerocopy|fsexit|all|boot) ;; *) sed -n '2,30p' "$0"; exit 2;; esac
+case $STAGE in check|load|decode|encode|mpeg4|zerocopy|fsexit|leak|timerq|mesa|h263|all|boot) ;; *) sed -n '2,33p' "$0"; exit 2;; esac
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 2; }
 
 if mountpoint -q /mnt/lumiaboot && [ -d /mnt/lumiaboot/linux/logs ]; then
@@ -460,6 +468,13 @@ bench() {	# decoder clip -> one line with ffmpeg's -benchmark result
 # every frame the same way), buffers cached, then uncached. screen: the /etc/drirc check, then mpv full screen as the
 # desktop user with /etc/mpv/mpv.conf (hardware decoding), cached, then uncached; a small mpv script prints the
 # frames dropped by the output and by the decoder at the end of the file. lumia_dec_cached is set back to 1 after.
+# Since 2026-12-22 the desktop runs on the fixed Mesa driver and /etc/drirc is empty: the check then wants mpv to get
+# the timer queries; on the image's driver (D:\linux\stockmesa.flag) lumia-display mounts the old override again.
+mesadesk() {	# the Mesa driver at /usr/lib/dri/msm_dri.so this boot: ours (lumia-display's bind mount) or stock
+    [ -f /usr/local/lib/lumia/mesa/msm_dri.so ] &&
+        [ "$(stat -L -c %i /usr/lib/dri/msm_dri.so)" = "$(stat -L -c %i /usr/local/lib/lumia/mesa/msm_dri.so)" ] &&
+        echo ours || echo stock
+}
 DECPAR=/sys/module/lumia_venus_dec/parameters/lumia_dec_cached
 setcached() { echo $1 > $DECPAR 2>/dev/null; }
 readout() {	# clip (H.264 1920x1080, 300 frames)
@@ -495,8 +510,11 @@ screen() {	# clip (H.264 1920x1080, 300 frames)
         a=$(runuser -u $U -- env DISPLAY=:0 XAUTHORITY=$XA $WORK/bin/mpv 2>/dev/null | grep -o -E 'GL_(ARB|EXT)_(disjoint_)?timer_query' | wc -l)
         b=$(runuser -u $U -- env DISPLAY=:0 XAUTHORITY=$XA glxinfo 2>/dev/null | grep -o -E 'GL_(ARB|EXT)_(disjoint_)?timer_query' | wc -l)
         rm -f $WORK/bin/mpv
-        if [ "$a" = 0 ] && [ "$b" -gt 0 ]; then ok "/etc/drirc: Mesa hides the GL timer queries from mpv (glxinfo $b, mpv 0)"
-        else bad "/etc/drirc not in effect: GL timer queries for mpv $a, for glxinfo $b"; fi
+        if [ "$(mesadesk)" = ours ]; then	# the fixed driver (the default since 2026-12-22): /etc/drirc is empty
+            if [ "$b" -gt 0 ] && [ "$a" = "$b" ]; then ok "our Mesa driver: mpv gets the GL timer queries, as glxinfo does ($b)"
+            else bad "our Mesa driver, but GL timer queries for mpv $a, for glxinfo $b (want the same)"; fi
+        elif [ "$a" = 0 ] && [ "$b" -gt 0 ]; then ok "the image's Mesa driver ($(cat /run/lumia-mesa 2>/dev/null)): /etc/drirc hides the GL timer queries from mpv (glxinfo $b, mpv 0)"
+        else bad "the image's Mesa driver, but /etc/drirc does not hide the GL timer queries from mpv: mpv $a, glxinfo $b"; fi
     else
         note "glxinfo missing: /etc/drirc not checked"
     fi
@@ -568,10 +586,12 @@ zcfield() { echo "$1" | sed -n "s/.* $2=\([^ ]*\).*/\1/p"; }	# stats line, name 
 zccpu() { echo "$1" | awk '{ print $5 + $8 }'; }	# "TIME w s wall, u s user, s s system CPU" -> u + s
 zcpsnr() { ffmpeg -hide_banner -nostdin -i $1 -i $2 -lavfi psnr -f null - 2>&1 | sed -n 's/.*average:\([0-9a-z.]*\).*/\1/p' | tail -n 1; }
 zcsetup() {	# $WORK/zc for the desktop user $U, and the mpv script: stats at unload; at the end of the file
-	# (--keep-open) a screenshot of the video to $LUMIA_SHOT if set, then quit
+	# (--keep-open) a screenshot to $LUMIA_SHOT if set (of the video; of the window as drawn with
+	# LUMIA_SHOTMODE=window), then quit
     mkdir -p $WORK/zc && chown $U $WORK/zc
     cat > $WORK/zc/lumiazc.lua <<'LUA'
 local shot = os.getenv("LUMIA_SHOT")
+local shotmode = os.getenv("LUMIA_SHOTMODE") or "video"
 mp.add_hook("on_unload", 50, function()
   local p = function(n) return tostring(mp.get_property(n)) end
   print("LUMIASTATS hwdec=" .. p("hwdec-current") .. " vo_drops=" .. p("frame-drop-count") .. " dec_drops=" ..
@@ -584,7 +604,7 @@ mp.observe_property("eof-reached", "bool", function(_, v)
     done = true
     mp.add_timeout(0.5, function()
       if shot and shot ~= "" then
-        print("LUMIASHOT " .. tostring(mp.commandv("screenshot-to-file", shot, "video")))
+        print("LUMIASHOT " .. tostring(mp.commandv("screenshot-to-file", shot, shotmode)))
       end
       mp.command("quit")
     end)
@@ -1032,6 +1052,389 @@ mpeg4() {
     [ $FAILS = 0 ]
 }
 
+# ------------------------------------------------------------------------------------------------ GPU test 1
+# D:\linux\videogpu.flag (one boot, 2026-12-22, user: "lets finish everything gpu"): lumia-venus-boot runs leak,
+# timerq and mp4x (MPEG-4 with its header in band, then H.263; removed after that boot: MPEG-4 Part 2 stopped the
+# firmware with its header in band too, so it stays in software; H.263 moved to stage h263) after the load, in that
+# order, each with its own venus-*.txt. No desktop log on that boot.
+KEPT=/sys/module/msm/parameters/lumia_close_kept_live
+cmafree() { awk '/^CmaFree:/ {print int($2 / 1024)}' /proc/meminfo; }
+memavail() { awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo; }
+deskuser() {	# sets the caller's XA and U (the X authority file and its owner); 1 if there is no X desktop
+    XA=$(ls /home/*/.Xauthority 2>/dev/null | head -n 1)
+    { [ -n "$XA" ] && pgrep -x Xorg > /dev/null; } || return 1
+    U=$(stat -c %U "$XA")
+}
+
+# leak: msm keeps a closed buffer's GPU mapping until its last fence (#52); lumia_close_kept_live counts the buffers
+# holding such a mapping now. Never checked over a long session: a steady climb would be leaked mappings. mpv
+# (/usr/local/bin/mpv: zero-copy, full screen) opens and closes LEAKRUNS times; the counter, CmaFree and MemAvailable
+# after each run, then 20 s later. Checks: every run hardware-decoded; kept_live at the end at most 2 above the start;
+# no GPU IOMMU faults; no driver errors. CmaFree and MemAvailable are notes (both move with page cache and lent pages).
+LEAKRUNS=20
+leak() {
+    local XA U clip i hw kl0 kl1 c0 c1 m0 m1 f0 f1 nbad=0 mx=0 v
+    FAILS=0
+    step "mpv opened and closed $LEAKRUNS times: kept GPU mappings, memory and faults (GPU test 1)"
+    need_load || return 1
+    deskuser || { bad "no X desktop"; return 1; }
+    [ -r $KEPT ] || { bad "msm has no lumia_close_kept_live"; return 1; }
+    [ -x /usr/local/bin/mpv ] || { bad "/usr/local/bin/mpv is missing"; return 1; }
+    prep_dec || return 1
+    k0=$(kcount)
+    cool_enough "mpv $LEAKRUNS times" || return 0
+    clip=$(mkclip H264 1280 720 3) || { bad "making the 1280x720 test clip failed"; return 1; }
+    zcsetup
+    settle
+    kl0=$(cat $KEPT); c0=$(cmafree); m0=$(memavail); f0=$(cat $ZCFAULTS 2>/dev/null)
+    echo "    before: kept_live $kl0, CmaFree $c0 MiB, MemAvailable $m0 MiB, lumia_smmu_faults ${f0:-?} ($(up) s)"
+    for i in $(seq 1 $LEAKRUNS); do
+        ZCSHOT=0 zcrun run$i $clip - /usr/local/bin/mpv > /dev/null
+        hw=$(zcfield "$ZST" hwdec)
+        { [ "$ZRC" = 0 ] && [ "$hw" = v4l2m2m ]; } || nbad=$((nbad + 1))
+        sleep 2
+        v=$(cat $KEPT); [ "$v" -gt $mx ] && mx=$v
+        printf '    run %2d: rc %s, %s, %s dropped; kept_live %s, CmaFree %s MiB, MemAvailable %s MiB\n' $i "$ZRC" \
+            "${hw:-?}" "$(zcfield "$ZST" vo_drops)" "$v" "$(cmafree)" "$(memavail)"
+    done
+    sleep 20
+    kl1=$(cat $KEPT); c1=$(cmafree); m1=$(memavail); f1=$(cat $ZCFAULTS 2>/dev/null)
+    echo "    20 s after the last run: kept_live $kl1 (highest after a run: $mx), CmaFree $c1 MiB, MemAvailable $m1 MiB, lumia_smmu_faults ${f1:-?}"
+    [ $nbad = 0 ] && ok "all $LEAKRUNS runs played to the end with hwdec v4l2m2m" || bad "$nbad of $LEAKRUNS runs failed or were not hardware-decoded"
+    if [ "$kl1" -le $((kl0 + 2)) ]; then ok "kept_live $kl0 -> $kl1 over $LEAKRUNS runs: no climb"
+    else bad "kept_live climbed $kl0 -> $kl1 over $LEAKRUNS runs: GPU mappings leak"; fi
+    [ "$f0" = "$f1" ] && ok "no GPU IOMMU faults (lumia_smmu_faults ${f1:-?})" || bad "GPU IOMMU faults: lumia_smmu_faults $f0 -> $f1"
+    note "CmaFree $c0 -> $c1 MiB, MemAvailable $m0 -> $m1 MiB (page cache and lent pages move both)"
+    kerrors $k0
+    klines $k0 > $SAVE/kernel-leak.txt
+    sync $SAVE/* 2>/dev/null
+    echo "leak: $FAILS failure(s)"
+    logsync
+    [ $FAILS = 0 ]
+}
+
+# timerq: mpv's GL timer queries crashed Mesa 22.3.5's freedreno driver (2026-12-20); /etc/drirc hides the three
+# timer-query extensions from programs named mpv since. To find the bug: one run of a copy of mpv under another name
+# (so /etc/drirc does not apply), software decoding, under gdb as the desktop user: the backtrace, registers, the
+# faulting instructions and where msm_dri.so is mapped (offsets into the image's msm_dri.so). A crash ends only that
+# mpv; in 2026-12-20's crash the GPU kept running (no fault, no hang). No crash in ~12 s of video is a note.
+# GPU test 1 (2026-12-22) found it: a NULL hq->period in pause_query, fixed by scripts/mesa (GPU test 2: stage mesa).
+tqsetup() {	# $WORK/zc/mpvtq, a copy of /usr/bin/mpv under another name; sets the caller's home (the desktop user's)
+    cp /usr/bin/mpv $WORK/zc/mpvtq && chmod 755 $WORK/zc/mpvtq || { bad "copying mpv failed"; return 1; }
+    home=$(getent passwd $U | cut -d: -f6)
+}
+tqgdb() {	# driver-dir|- out loops [mpv options]: $WORK/zc/mpvtq full screen on $clip (loops + 1 times), --hwdec=no
+	# unless the options say otherwise, under gdb as the desktop user; with a driver directory Mesa loads msm_dri.so
+	# from there (LIBGL_DRIVERS_PATH), "-" is the system's /usr/lib/dri. gdb's output, mpv's and the dynamic linker's
+	# list of what it loaded (LD_DEBUG=files, set for mpv only) go to out; on a crash also the backtrace, registers,
+	# the faulting instructions, the mappings and every thread's stack. Uses the caller's U, XA, home and clip.
+    local d=$1 out=$2 loops=$3 drv=
+    shift 3
+    [ "$d" = - ] || drv="LIBGL_DRIVERS_PATH=$d"
+    ( cd $WORK/zc && runuser -u $U -- env DISPLAY=:0 XAUTHORITY=$XA HOME="$home" $drv timeout 180 gdb -nx -q -batch \
+        -ex 'set pagination off' -ex 'set confirm off' -ex 'set print thread-events off' \
+        -ex 'handle SIGPIPE nostop noprint pass' -ex 'set startup-with-shell off' \
+        -ex 'set environment LD_DEBUG=files' -ex run \
+        -ex 'echo LUMIA-BT\n' -ex bt -ex 'echo LUMIA-REGS\n' -ex 'info registers' \
+        -ex 'echo LUMIA-PC\n' -ex 'x/20i $pc-48' -ex 'echo LUMIA-MAPS\n' -ex 'info proc mappings' \
+        -ex 'echo LUMIA-THREADS\n' -ex 'thread apply all bt 8' -ex 'echo LUMIA-END\n' -ex kill \
+        --args ./mpvtq --fs --no-audio --hwdec=no --loop-file=$loops --script=$WORK/zc/lumiazc.lua \
+        --msg-level=all=warn,lumiazc=info "$@" $clip ) > $out 2>&1
+}
+# tqgdb or glxrun output -> the DRI driver that was loaded. Mesa's loader tries <dir>/tls/msm_dri.so first and
+# LD_DEBUG=files logs that attempt too (GPU test 2 read it as the driver), so take the file ld.so mapped.
+tqdri() { grep -o 'file=[^ ]*_dri\.so \[[0-9]*\]; *generating link map' $1 | head -n 1 | sed 's/^file=//; s/ .*//'; }
+timerq() {
+    local XA U clip home out sig d
+    FAILS=0
+    step "GL timer queries in Mesa's freedreno driver: mpv without /etc/drirc's override, under gdb (GPU test 1)"
+    deskuser || { bad "no X desktop"; return 1; }
+    command -v gdb > /dev/null || { bad "gdb is missing"; return 1; }
+    prep_dec || return 1
+    k0=$(kcount); f0=$(cat $ZCFAULTS 2>/dev/null)
+    clip=$(mkclip H264 1280 720 3) || { bad "making the 1280x720 test clip failed"; return 1; }
+    zcsetup
+    tqsetup || return 1
+    out=$SAVE/timerq-gdb.txt
+    echo "-- $WORK/zc/mpvtq (a copy of /usr/bin/mpv), full screen, --hwdec=no, the 3 s clip 4 times; gdb output: $out ($(up) s)"
+    tqgdb - $out 3
+    d=$(tqdri $out); echo "    mpv loaded the GL driver ${d:-?}"
+    sig=$(grep -m 1 'received signal' $out)
+    if [ -n "$sig" ]; then
+        ok "reproduced: $sig"
+        echo "    backtrace:"
+        sed -n '/^LUMIA-BT/,/^LUMIA-REGS/p' $out | grep '^#' | head -n 20 | cut -c1-200 | sed 's/^/      /'
+        echo "    faulting instructions (=> marks the pc):"
+        sed -n '/^LUMIA-PC/,/^LUMIA-MAPS/p' $out | grep -v '^LUMIA' | cut -c1-120 | sed 's/^/      /'
+        echo "    registers:"
+        sed -n '/^LUMIA-REGS/,/^LUMIA-PC/p' $out | awk '$1 ~ /^(x[0-9]+|sp|pc|fp|lr)$/ {printf "%s=%s ", $1, $2} END {print ""}' |
+            fold -w 120 | sed 's/^/      /'
+        echo "    msm_dri.so mapped at:"
+        sed -n '/^LUMIA-MAPS/,/^LUMIA-THREADS/p' $out | grep 'msm_dri.so' | head -n 4 | sed 's/^/      /'
+    elif grep -q 'exited normally\|exited with code' $out; then
+        note "no crash: mpvtq played the clip to the end with the timer queries visible ($(grep -m 1 'exited' $out))"
+        grep -m 2 'LUMIASTATS' $out | sed 's/^/      /'
+    else
+        bad "gdb did not report a crash or an exit; last lines:"; grep -v '^LUMIA' $out | tail -n 8 | sed 's/^/      /'
+    fi
+    f1=$(cat $ZCFAULTS 2>/dev/null)
+    [ "$f0" = "$f1" ] && ok "no GPU IOMMU faults (lumia_smmu_faults ${f1:-?})" || bad "GPU IOMMU faults: lumia_smmu_faults $f0 -> $f1"
+    klines $k0 | grep -i -E 'hang|fault|recover' | grep -i -E 'adreno|msm|gpu' | head -n 5 | sed 's/^/    k: /'
+    kerrors $k0
+    klines $k0 > $SAVE/kernel-timerq.txt
+    sync $SAVE/* 2>/dev/null
+    echo "timerq: $FAILS failure(s)"
+    logsync
+    [ $FAILS = 0 ]
+}
+
+# ------------------------------------------------------------------------------------------------ GPU test 2
+# D:\linux\videomesa.flag (one boot, 2026-12-22, user: "Patch Mesa's source"): lumia-venus-boot runs mesa, then h263,
+# after the load, each with its own venus-*.txt. Our driver: Mesa 22.3.5's msm_dri.so rebuilt with
+# scripts/mesa/freedreno-end-query-no-period.patch (scripts/mesa/build-msm-dri.sh), in $MESADIR. The image's driver is
+# one file under 43 names (a megadriver); the name kgsl_dri.so still reaches it when lumia-display has put ours over
+# /usr/lib/dri/msm_dri.so for the whole desktop (D:\linux\mesadrv.flag in boot B; at every boot since 2026-12-22, off
+# with D:\linux\stockmesa.flag). Every GL program here is told which driver directory to use, so the stage runs the
+# same on both kinds of boot. The image's driver crashes in mpv's GL timer queries: its zero-copy run in (5) gets the
+# old override (drirc-stock) as its own ~/.drirc, since /etc/drirc is empty when the desktop runs on ours.
+MESADIR=/usr/local/lib/lumia/mesa
+STOCKDRI=/usr/lib/dri/kgsl_dri.so
+STOCKDRI_SHA=031ced65675f63d45c21b5fb2ef1faeb1ce89463158feb34bba3793a3f066e15	# the image's (mesa 22.3.5-0.2)
+deskdri() {	# process name -> which driver it has mapped, by inode: ours, stock, none, other or "not running"
+    local p i
+    p=$(pgrep -x -o "$1") || { echo "not running"; return; }
+    i=$(awk '$6 ~ /\/(msm|kgsl)_dri\.so$/ {print $5; exit}' /proc/$p/maps 2>/dev/null)
+    if [ -z "$i" ]; then echo none
+    elif [ "$i" = "$(stat -L -c %i $MESADIR/msm_dri.so)" ]; then echo ours
+    elif [ "$i" = "$(stat -L -c %i $STOCKDRI)" ]; then echo stock
+    else echo "other (inode $i)"; fi
+}
+glxrun() {	# stock|ours -> glxinfo with that driver to $SAVE/mesa-glxinfo-<which>.txt (.err: the dynamic linker's list)
+    local dir=$WORK/stockdri r
+    [ $1 = ours ] && dir=$MESADIR
+    runuser -u $U -- env DISPLAY=:0 XAUTHORITY=$XA LIBGL_DRIVERS_PATH=$dir LD_DEBUG=files timeout 30 glxinfo \
+        > $SAVE/mesa-glxinfo-$1.txt 2> $SAVE/mesa-glxinfo-$1.err
+    r=$?
+    echo "    $1: glxinfo rc $r, driver $(tqdri $SAVE/mesa-glxinfo-$1.err); $(grep -m 1 'OpenGL renderer string' $SAVE/mesa-glxinfo-$1.txt | cut -d: -f2- | sed 's/^ *//');" \
+        "$(grep -m 1 'OpenGL version string' $SAVE/mesa-glxinfo-$1.txt | cut -d: -f2- | sed 's/^ *//')"
+}
+glxext() { grep -o -E '\bGLX?_[A-Za-z0-9_]+' $SAVE/mesa-glxinfo-$1.txt | sort -u; }	# stock|ours -> extension names
+
+# mesa: (1) which driver the desktop runs on; (2) glxinfo with each driver: renderer, version and extensions must
+# match (the patch changes none); (3) GPU test 1's timer-query test with the image's driver, a control: it should
+# crash as before; (4) the same with ours, the clip 10 times (~30 s): it should play to the end; (5) zero-copy mpv
+# with each driver, ours with the timer queries visible (mpvtq: no drirc applies), the image's with them hidden
+# (drirc-stock as its ~/.drirc), each ending with a
+# screenshot of its window as drawn: the pictures should match; (6) glxgears 12 s with ours. Throughout: no GPU
+# IOMMU faults and no GPU fault, hang or recovery in the kernel log. Program crashes (the control's) are listed.
+mesa() {
+    local XA U home clip out d sig ours stock sha desk i a b hw psnr r n f0 f1
+    FAILS=0
+    step "Our Mesa driver (the timer-query fix) against the image's (GPU test 2)"
+    deskuser || { bad "no X desktop"; return 1; }
+    command -v gdb > /dev/null || { bad "gdb is missing"; return 1; }
+    [ -f $MESADIR/msm_dri.so ] || { bad "our driver is missing: $MESADIR/msm_dri.so"; return 1; }
+    prep_dec || return 1
+    k0=$(kcount); f0=$(cat $ZCFAULTS 2>/dev/null)
+    ours=$(sha256sum < $MESADIR/msm_dri.so | cut -c1-64)
+    if (cd $MESADIR && sha256sum --quiet -c SHA256SUMS); then ok "our driver: $MESADIR/msm_dri.so, sha256 ${ours:0:16}, as its SHA256SUMS says"
+    else bad "our driver differs from $MESADIR/SHA256SUMS"; fi
+    stock=$(sha256sum < $STOCKDRI | cut -c1-64)
+    [ "$stock" = $STOCKDRI_SHA ] && ok "the image's driver: $STOCKDRI, sha256 ${stock:0:16}" ||
+        bad "$STOCKDRI is not the image's driver (sha256 ${stock:0:16})"
+    mkdir -p $WORK/stockdri && ln -sfn $STOCKDRI $WORK/stockdri/msm_dri.so
+
+    echo "-- (1) the desktop's driver ($(up) s)"
+    sha=$(sha256sum < /usr/lib/dri/msm_dri.so | cut -c1-64)
+    if [ "$sha" = "$ours" ]; then desk=ours; elif [ "$sha" = "$stock" ]; then desk=stock; else desk="unknown (${sha:0:16})"; fi
+    echo "    /usr/lib/dri/msm_dri.so: $desk (lumia-display: $(cat /run/lumia-mesa 2>/dev/null || echo "no /run/lumia-mesa"))"
+    echo "    mapped by Xorg: $(deskdri Xorg); kwin_x11: $(deskdri kwin_x11); plasmashell: $(deskdri plasmashell)"
+    if [ "$desk" = ours ]; then
+        for i in Xorg kwin_x11 plasmashell; do
+            [ "$(deskdri $i)" = ours ] && ok "$i runs on our driver" || bad "$i: $(deskdri $i), not our driver"
+        done
+    fi
+    logsync
+
+    echo "-- (2) glxinfo with each driver ($(up) s)"
+    glxrun stock; glxrun ours
+    [ "$(tqdri $SAVE/mesa-glxinfo-ours.err)" = $MESADIR/msm_dri.so ] && ok "glxinfo loaded our driver from $MESADIR" ||
+        bad "glxinfo did not load our driver"
+    a=$(grep -m 1 -E 'OpenGL (renderer|version) string' $SAVE/mesa-glxinfo-stock.txt; grep -E 'OpenGL (core profile |ES profile )?version string' $SAVE/mesa-glxinfo-stock.txt)
+    b=$(grep -m 1 -E 'OpenGL (renderer|version) string' $SAVE/mesa-glxinfo-ours.txt; grep -E 'OpenGL (core profile |ES profile )?version string' $SAVE/mesa-glxinfo-ours.txt)
+    [ -n "$a" ] && [ "$a" = "$b" ] && ok "renderer and GL versions the same with both" || bad "renderer or GL versions differ"
+    n=$(glxext ours | wc -l)
+    if [ "$(glxext stock)" = "$(glxext ours)" ] && [ "$n" -gt 50 ]; then ok "the same $n GL and GLX extension names with both"
+    else bad "extensions differ: only the image's: $(comm -23 <(glxext stock) <(glxext ours) | tr '\n' ' '); only ours: $(comm -13 <(glxext stock) <(glxext ours) | tr '\n' ' ')"; fi
+    glxext ours | grep -q -x GL_ARB_timer_query && ok "GL_ARB_timer_query offered (outside /etc/drirc's mpv entry)" ||
+        bad "GL_ARB_timer_query not offered"
+    logsync
+
+    clip=$(mkclip H264 1280 720 3) || { bad "making the 1280x720 test clip failed"; return 1; }
+    zcsetup
+    tqsetup || return 1
+    echo "-- (3) GPU test 1's timer-query test with the image's driver: should crash, as then ($(up) s)"
+    out=$SAVE/mesa-tq-stock.txt
+    tqgdb $WORK/stockdri $out 3
+    d=$(tqdri $out); sig=$(grep -m 1 'received signal' $out)
+    echo "    mpv loaded ${d:-?}"
+    if [ -n "$sig" ]; then
+        ok "the image's driver: $sig, as in GPU test 1"
+        sed -n '/^LUMIA-BT/,/^LUMIA-REGS/p' $out | grep '^#' | head -n 4 | cut -c1-200 | sed 's/^/      /'
+    else
+        note "the image's driver did not crash this time ($(grep -m 1 'exited' $out)): the control did not reproduce"
+    fi
+    logsync
+    sleep 5
+    echo "-- (4) the same with our driver, the clip 10 times (~30 s): should play to the end ($(up) s)"
+    out=$SAVE/mesa-tq-ours.txt
+    tqgdb $MESADIR $out 9
+    d=$(tqdri $out); sig=$(grep -m 1 'received signal' $out)
+    echo "    mpv loaded ${d:-?}"
+    [ "$d" = $MESADIR/msm_dri.so ] || bad "mpv did not load our driver"
+    if [ -n "$sig" ]; then
+        bad "our driver: $sig"
+        sed -n '/^LUMIA-BT/,/^LUMIA-REGS/p' $out | grep '^#' | head -n 12 | cut -c1-200 | sed 's/^/      /'
+    elif grep -q 'exited normally' $out; then
+        ok "our driver: mpv played the clip 10 times with the timer queries visible and exited normally"
+        grep -m 1 'LUMIASTATS' $out | sed 's/^/      /'
+    else
+        bad "our driver: no normal exit; last lines:"; grep -v -E '^LUMIA|^ *[0-9]+:' $out | tail -n 8 | sed 's/^/      /'
+    fi
+    logsync
+
+    echo "-- (5) zero-copy mpv with each driver, ours with the timer queries visible; the window drawn, then a screenshot of it ($(up) s)"
+    if [ -f $ZCLIB/libavcodec.so.59 ] && [ -x /usr/local/bin/mpv ] && need_load > /dev/null; then
+        sleep 5
+        mkdir -p $WORK/zc/stockhome && cp $MESADIR/drirc-stock $WORK/zc/stockhome/.drirc && chown -R $U $WORK/zc/stockhome
+        zcrun mesa-stock $clip - "env HOME=$WORK/zc/stockhome LIBGL_DRIVERS_PATH=$WORK/stockdri LUMIA_SHOTMODE=window /usr/local/bin/mpv" --osc=no --osd-level=0
+        hw=$(zcfield "$ZST" hwdec)
+        [ "$ZRC" = 0 ] && [ "$hw" = v4l2m2m ] && ok "the image's driver (/usr/local/bin/mpv): hwdec $hw, $(zcfield "$ZST" vo_drops) dropped" ||
+            bad "the image's driver: mpv rc $ZRC, hwdec ${hw:-?} (want v4l2m2m)"
+        sleep 5
+        zcrun mesa-ours $clip $ZCLIB "env LIBGL_DRIVERS_PATH=$MESADIR LUMIA_SHOTMODE=window $WORK/zc/mpvtq" --hwdec=v4l2m2m --osc=no --osd-level=0
+        hw=$(zcfield "$ZST" hwdec)
+        [ "$ZRC" = 0 ] && [ "$hw" = v4l2m2m ] && ok "our driver (mpvtq, timer queries visible): hwdec $hw, $(zcfield "$ZST" vo_drops) dropped" ||
+            bad "our driver: mpv rc $ZRC, hwdec ${hw:-?} (want v4l2m2m)"
+        if [ -s $SAVE/zc-mesa-stock.png ] && [ -s $SAVE/zc-mesa-ours.png ]; then
+            psnr=$(zcpsnr $SAVE/zc-mesa-stock.png $SAVE/zc-mesa-ours.png)
+            case $psnr in
+                inf) ok "the two windows are identical (PSNR inf)";;
+                [4-9][0-9]*|[1-9][0-9][0-9]*) note "the two windows differ slightly: PSNR $psnr dB";;
+                *) bad "the two windows differ: PSNR ${psnr:-?} dB";;
+            esac
+        else
+            bad "a window screenshot is missing (zc-mesa-stock.png, zc-mesa-ours.png)"
+        fi
+    else
+        note "(5) skipped: Venus is not loaded this boot, or the patched libavcodec or /usr/local/bin/mpv is missing"
+    fi
+    logsync
+
+    echo "-- (6) glxgears with our driver, 12 s ($(up) s)"
+    runuser -u $U -- env DISPLAY=:0 XAUTHORITY=$XA LIBGL_DRIVERS_PATH=$MESADIR timeout 12 stdbuf -oL glxgears \
+        > $SAVE/mesa-glxgears.txt 2>&1
+    r=$?
+    n=$(grep -c 'frames in' $SAVE/mesa-glxgears.txt)
+    [ $r = 124 ] && [ $n -ge 2 ] && ok "glxgears ran 12 s: $(grep 'frames in' $SAVE/mesa-glxgears.txt | tail -n 1)" ||
+        { bad "glxgears: rc $r, $n reports"; tail -n 4 $SAVE/mesa-glxgears.txt | sed 's/^/      /'; }
+
+    f1=$(cat $ZCFAULTS 2>/dev/null)
+    [ "$f0" = "$f1" ] && ok "no GPU IOMMU faults (lumia_smmu_faults ${f1:-?})" || bad "GPU IOMMU faults: lumia_smmu_faults $f0 -> $f1"
+    a=$(klines $k0 | grep -i -E 'gpu fault|iova|hangcheck|gpu hang|recover|arm-smmu')
+    [ -z "$a" ] && ok "no GPU fault, hang or recovery in the kernel log" ||
+        { bad "GPU trouble in the kernel log:"; echo "$a" | head -n 6 | sed 's/^/    k: /'; }
+    klines $k0 | grep -E 'unhandled|segfault' | head -n 4 | sed 's/^/    program crash: /'
+    kerrors $k0
+    klines $k0 > $SAVE/kernel-mesa.txt
+    sync $SAVE/* 2>/dev/null
+    echo "mesa: $FAILS failure(s)"
+    logsync
+    [ $FAILS = 0 ]
+}
+
+# h263: H.263 goes to the firmware's MPEG-4 Part 2 decoder, which stopped the firmware in video tests 3 and 4 and in
+# GPU test 1 (a raw .m4v clip with its headers in band: vbuffer.c:1203, sys error data2 0xb1028), so MPEG-4 Part 2
+# stays decoded in software. H.263 was never tried: one 352x288 clip, hardware against FFmpeg's software decoder.
+# A firmware stop lasts until reboot, so this stage runs last.
+# h263: ffmpeg's h263_v4l2m2m against its software decoder (GPU test 2: PSNR 69.4 dB); since 2026-12-22 then mpv as
+# the desktop runs it (/usr/local/bin/mpv: zero-copy) and /usr/bin/mpv decoding in software, each ending with a
+# screenshot of its window: the pictures should match. Overlay 27 (h263 in mpv.conf): mpv crashed at the first frame
+# in FFmpeg 5.1.2's v4l2_dequeue_v4l2buf (POLLERR with timeout 0 before the capture buffers exist: a NULL array);
+# overlay 28: the patched libavcodec checks for it, and only /usr/local/bin/mpv adds h263. After "mesa" the battery
+# stayed above 45 C twice, so D:\linux\videoh263.flag (overlay 29) runs this stage alone. Overlay 29: no crash, but
+# every frame was 0x0 (a source change event read too late left the size unset) and failed to import into EGL;
+# overlay 30's libavcodec takes the size from the driver, and this stage now counts failed imports. Overlay 30: every
+# frame shown, but the windows differed (PSNR 31 dB; luma 51 dB, errors only at vertical colour edges): hardware
+# frames had no chroma location (mpv: left), FFmpeg's H.263 decoder says centre; overlay 31 marks them centre.
+h263() {
+    local h fmts XA U hw psnr n
+    FAILS=0
+    step "H.263 decode (GPU test 2, runs last)"
+    need_load || return 1
+    find_nodes
+    [ -n "$DEC" ] || { bad "no decoder node"; return 1; }
+    ffmpeg -hide_banner -decoders 2>/dev/null | grep -q -w h263_v4l2m2m || { note "ffmpeg has no h263_v4l2m2m: skipped"; return 0; }
+    fmts=$(v4l2-ctl -d $DEC --list-formats-out 2>/dev/null | grep -o "'[A-Z0-9 ]*'" | tr -d "'" | tr '\n' ' ')
+    echo "    $DEC takes: ${fmts:-? (v4l2-ctl listed nothing)}"
+    if [ -n "$fmts" ] && ! echo " $fmts " | grep -q ' H263 '; then note "the decoder does not offer H.263: skipped"; return 0; fi
+    prep_dec || return 1
+    k0=$(kcount)
+    cool_enough "H.263" || return 0
+    # baseline H.263: a standard picture size (CIF) at 29.97 frames/s, in 3GP (its usual container)
+    h=$WORK/H263-352x288-2s.3gp
+    [ -s $h ] || timeout 300 ffmpeg -hide_banner -v error -y -f lavfi -i testsrc2=size=352x288:rate=30000/1001 -t 2 \
+        -c:v h263 -q:v 3 -pix_fmt yuv420p $h
+    if [ -s $h ]; then
+        echo "-- H.263 352x288 (CIF), 60 frames, 3GP, stock libavcodec ($(up) s)"
+        compare H263 h263_v4l2m2m h263 0 $h 352 288
+    else
+        bad "making the H.263 clip failed"
+    fi
+    if [ $FAILS = 0 ] && [ -s $h ] && deskuser && [ -x /usr/local/bin/mpv ]; then
+        echo "-- H.263 in mpv: /usr/local/bin/mpv with /etc/mpv/mpv.conf (zero-copy), then /usr/bin/mpv in software ($(up) s)"
+        if grep -q -E '^hwdec-codecs=(.*,)?h263(,|$)' /etc/mpv/mpv.conf; then ok "/etc/mpv/mpv.conf lists h263 for hardware decoding"
+        elif grep -q -F ',h263}' /usr/local/bin/mpv; then ok "/usr/local/bin/mpv adds h263 to mpv.conf's hardware codecs (zero-copy only)"
+        else note "neither /etc/mpv/mpv.conf nor /usr/local/bin/mpv lists h263: mpv decodes it in software"; fi
+        echo "    libavcodec for mpv: $(sha256sum < $ZCLIB/libavcodec.so.59 2>/dev/null | cut -c1-16); the NULL-buffer fix: $(grep -c -F 'Also fixes a NULL dereference' $ZCLIB/v4l2m2m-drm-prime.patch 2>/dev/null || echo 0)"
+        zcsetup
+        sleep 5
+        zcrun h263-hw $h - "env LUMIA_SHOTMODE=window /usr/local/bin/mpv" --osc=no --osd-level=0
+        hw=$(zcfield "$ZST" hwdec)
+        [ "$ZRC" = 0 ] && [ "$hw" = v4l2m2m ] && ok "mpv: hwdec $hw, pix $(zcfield "$ZST" pix), $(zcfield "$ZST" vo_drops) dropped" ||
+            bad "mpv: rc $ZRC, hwdec ${hw:-?} (want v4l2m2m)"
+        # overlay 29: rc 0 and v4l2m2m, yet every frame was 0x0 and failed to import into EGL (nothing shown)
+        echo "    $(grep -m 1 -o 'Decoder format: [0-9]*x[0-9]*' $SAVE/zc-h263-hw.txt); libavcodec: $(grep -m 1 -o 'capture format [0-9x]*, frames [0-9x]*' $SAVE/zc-h263-hw.txt);" \
+            "chroma location $(grep -m 1 -o 'Decoder format: .* CL=[^ ]*' $SAVE/zc-h263-hw.txt | sed 's/.* CL=//')"
+        n=$(grep -c 'Mapping hardware decoded surface failed' $SAVE/zc-h263-hw.txt 2>/dev/null)
+        [ "${n:-0}" = 0 ] && ok "every frame reached the GPU (no failed dma-buf imports)" ||
+            bad "$n frame(s) failed to import into EGL ($(grep -m 1 -o 'Failed to import surface in EGL: [0-9]*' $SAVE/zc-h263-hw.txt))"
+        sleep 5
+        zcrun h263-sw $h - "env LUMIA_SHOTMODE=window /usr/bin/mpv" --hwdec=no --osc=no --osd-level=0
+        [ "$ZRC" = 0 ] || bad "mpv in software: rc $ZRC"
+        echo "    software: chroma location $(grep -m 1 -o 'Decoder format: .* CL=[^ ]*' $SAVE/zc-h263-sw.txt | sed 's/.* CL=//') (overlay 30: hardware unknown = taken as left, software mpeg1/jpeg = centre)"
+        if [ -s $SAVE/zc-h263-hw.png ] && [ -s $SAVE/zc-h263-sw.png ]; then
+            psnr=$(zcpsnr $SAVE/zc-h263-hw.png $SAVE/zc-h263-sw.png)
+            case $psnr in
+                inf) ok "the two windows are identical (PSNR inf)";;
+                [4-9][0-9]*|[1-9][0-9][0-9]*) ok "the two windows match: PSNR $psnr dB (>= 40)";;
+                *) bad "the two windows differ: PSNR ${psnr:-?} dB";;
+            esac
+        else
+            bad "a window screenshot is missing (hardware $([ -s $SAVE/zc-h263-hw.png ] && echo yes || echo no), software $([ -s $SAVE/zc-h263-sw.png ] && echo yes || echo no))"
+        fi
+    elif [ $FAILS = 0 ] && [ -s $h ]; then
+        note "no X desktop or no /usr/local/bin/mpv: H.263 in mpv skipped"
+    fi
+    klines $k0 | grep -q 'Venus system error' && bad "the firmware stopped: Venus is unusable until reboot"
+    kerrors $k0
+    klines $k0 > $SAVE/kernel-h263.txt
+    sync $SAVE/* 2>/dev/null
+    echo "h263: $FAILS failure(s)"
+    logsync
+    [ $FAILS = 0 ]
+}
+
 # ------------------------------------------------------------------------------------------------ main
 # "all": check and load must pass; then decode and encode both run (each reports its own failures). MPEG-4 is left
 # out since video test 5: it crashed the firmware the same way in tests 3 and 4 ("lumia-venus-test mpeg4" runs it).
@@ -1044,6 +1447,10 @@ case $STAGE in
     mpeg4) mpeg4; rc=$?;;
     zerocopy) zerocopy; rc=$?;;
     fsexit) fsexit; rc=$?;;
+    leak) leak; rc=$?;;
+    timerq) timerq; rc=$?;;
+    mesa) mesa; rc=$?;;
+    h263) h263; rc=$?;;
     all)
         if [ "$APPROVED" != approved ]; then actions; echo "not started: 'lumia-venus-test all approved'"; rc=2
         elif check && load; then
