@@ -62,6 +62,7 @@ every test.
 | `scripts/write-rootfs*.p*`, `verify-rootfs.ps1`, `first-boot-setup.sh`, `mount-image.sh` | Writing the Manjaro root file system to a phone partition and checking it |
 | `scripts/survey-*.sh`, `inspect-*.sh`, `diff-*.ps1`, `*-dump*` | Investigation tools: source surveys (upstream vs vendor), register dumps and their diffs, image inspection |
 | `scripts/gltest/` | OpenGL ES and X test programs run on the phone |
+| `scripts/qt/patch-libqt5qml.py` | Patches a copy of Qt's QML library for plasmashell: the fix for the QML JIT crash at login (Qt QTBUG-111935) |
 
 ## Building and loading
 

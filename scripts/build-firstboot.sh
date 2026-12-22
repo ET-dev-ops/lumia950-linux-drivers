@@ -132,6 +132,17 @@ aarch64-linux-gnu-gcc --sysroot=$M -O2 -s -Wall -Wextra -Werror -o usr/local/bin
     $SRC/scripts/rotate/lumia-rotate-anim.c -lXrandr -lXrender -lXdamage -lXfixes -lX11 -lm
 # (The JPEG copies of the North wallpaper, added for faster turns on 2026-12-21, are gone again: the user did not
 # want them. lumia-display removes the copies earlier overlays left on the phone.)
+# Qt's QML library with the CreateCallContext fix (2026-12-22; the plasmashell crash at login, user: "lets fix the
+# javascript problem Qt"): a copy of the image's libQt5Qml.so.5.15.8 (qt5-declarative 5.15.8+kde+r24-2, LGPL-3.0;
+# from the read-only image) patched by scripts/qt/patch-libqt5qml.py, which checks the copy's sha256 and bytes first.
+# lumia-display puts its folder in plasmashell's LD_LIBRARY_PATH (the unit's drop-in) unless D:\linux\plasmadebug.flag
+# has the word "stockqml". The image's own library is not touched.
+QD=usr/local/lib/lumia/qt
+mkdir -p $QD
+cp $M/usr/lib/libQt5Qml.so.5.15.8 $QD/
+python3 $SRC/scripts/qt/patch-libqt5qml.py $QD/libQt5Qml.so.5.15.8
+chmod 755 $QD/libQt5Qml.so.5.15.8
+ln -sfn libQt5Qml.so.5.15.8 $QD/libQt5Qml.so.5
 # CPU and memory numbers for the CPU memory test (lumia-gpuclock-test mode cpubw)
 aarch64-linux-gnu-gcc --sysroot=$M -O2 -s -Wall -Wextra -Werror -pthread -o usr/local/bin/lumia-membench \
     $SRC/scripts/cputest/lumia-membench.c

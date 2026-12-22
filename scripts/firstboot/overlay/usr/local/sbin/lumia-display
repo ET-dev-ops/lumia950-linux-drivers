@@ -526,6 +526,13 @@ done
 # background); "fullcrash" = without the two defaults (a core to debug, DrKonqi). "nocore" and "nodrkonqi" (the
 # defaults now) are still accepted. The unit's environment and limits only: plasmashell's own files and the user's
 # settings are left alone.
+# The crash's cause (2026-12-22, from the kept crash dumps; user: "lets fix the javascript problem Qt"): Qt 5.15.8's
+# QML JIT does not save the accumulator around CreateCallContext's runtime call (Qt 6 does), so on ARM64 a value left
+# in x9 by Runtime::PushCallContext::call (0x3f) went into the running frame's accumulator slot, and the next garbage
+# collection took it for an object pointer. The overlay has a copy of the image's libQt5Qml.so.5.15.8 in which that
+# function returns x9 = 0 (`undefined`; scripts/qt/patch-libqt5qml.py); the unit's drop-in puts its folder in
+# LD_LIBRARY_PATH, so plasmashell and the programs it starts load it instead of /usr/lib's. Word "stockqml": without it.
+QML=/usr/local/lib/lumia/qt
 PDD=/etc/systemd/user/plasma-plasmashell.service.d
 rm -f $PDD/lumia.conf $PDD/lumia-debug.conf	# lumia-debug.conf: the flag-only drop-in of overlays 20261221-155700 to -212040
 PDW=
@@ -533,8 +540,10 @@ PDW=
 PDE=
 PDS=
 PDFULL=0
+PDQML=1
 for w in $PDW; do
     case "$w" in
+        stockqml) PDQML=0;;
         trace) PDE="$PDE QT_LOGGING_RULES=kf.plasma.quick.debug=true";;
         nojit) PDE="$PDE QV4_FORCE_INTERPRETER=1";;
         jitcalls=[0-9]|jitcalls=[0-9][0-9]|jitcalls=[0-9][0-9][0-9]|jitcalls=[0-9][0-9][0-9][0-9]|jitcalls=[0-9][0-9][0-9][0-9][0-9])
@@ -546,6 +555,8 @@ for w in $PDW; do
     esac
 done
 [ $PDFULL = 0 ] && { PDE=" KDE_DEBUG=1$PDE"; PDS=" LimitCORE=0"; }
+if [ $PDQML = 1 ] && [ -f $QML/libQt5Qml.so.5 ]; then PDE=" LD_LIBRARY_PATH=$QML$PDE"
+elif [ $PDQML = 1 ]; then echo "patched libQt5Qml not in the overlay ($QML): plasmashell uses /usr/lib's"; fi
 if [ -n "$PDE$PDS" ]; then
     mkdir -p $PDD && { echo '[Service]'; for e in $PDE; do echo "Environment=$e"; done
         for e in $PDS; do echo "$e"; done; } > $PDD/lumia.conf
