@@ -71,6 +71,7 @@ ln -sf /etc/systemd/system/lumia-dsi-dump.service  etc/systemd/system/multi-user
 ln -sf /etc/systemd/system/lumia-kmstest.service   etc/systemd/system/multi-user.target.wants/
 ln -sf /etc/systemd/system/lumia-display.service   etc/systemd/system/multi-user.target.wants/
 ln -sf /etc/systemd/system/lumia-battery.service   etc/systemd/system/multi-user.target.wants/
+ln -sf /etc/systemd/system/lumia-wifi.service      etc/systemd/system/multi-user.target.wants/
 # Display bring-up modules, kept out of the module tree so nothing autoloads them; lumia-kmstest loads them.
 mkdir -p usr/local/lib/lumia
 for k in mmcc-msm8994.ko panel-lumia-talkman.ko ubwc_config.ko msm.ko; do
@@ -119,6 +120,22 @@ if [ -f $OUT/venus/SHA256SUMS ]; then
         install -m 644 $OUT/venus/$f usr/local/lib/lumia/venus/$f
     done
     install -m 644 "$VENUS_FW_SRC" usr/lib/firmware/qcom/msm8992/talkman/qcvss8994.mbn
+fi
+# Wi-Fi (WIFI-DESIGN.md; scripts/build-wifi.sh -> out/wifi): the read-only PCIe probe (step 1, pcieprobe.flag) and the
+# PCIe take-over module (step 2, wifitest.flag), started by lumia-wifi.service only on a boot with one of those flags.
+# Board data: the WOA package's bdwlan30.bin (Lumia 950 board file), copied unchanged (the source stays read-only;
+# sha256 checked here and by the scripts); lumia-wifi-test puts it in /run for that boot only.
+# Optional: without out/wifi/SHA256SUMS the modules and the board file are left out and both tests log "not run".
+WIFI_BD_SRC="/mnt/c/Users/USER/Desktop/Lumia/Lumia 950/WOA.Deployer/Downloaded/DEVICE.SOC_QC899X.TALKMAN/Drivers/WLAN/bdwlan30.bin"
+WIFI_BD_SHA=53016024e0311024fa661cf10c607370e2ce296f350d487429dc402562f7b395
+if [ -f $OUT/wifi/SHA256SUMS ]; then
+    (cd $OUT/wifi && sha256sum --quiet -c SHA256SUMS) || { echo "out/wifi differs from its SHA256SUMS" >&2; exit 1; }
+    [ "$(sha256sum "$WIFI_BD_SRC" 2>/dev/null | cut -d' ' -f1)" = $WIFI_BD_SHA ] ||
+        { echo "Wi-Fi board file missing or changed: $WIFI_BD_SRC" >&2; exit 1; }
+    mkdir -p usr/local/lib/lumia/wifi
+    install -m 644 $OUT/wifi/lumia-pcieprobe.ko $OUT/wifi/lumia-wifi-pcie.ko usr/local/lib/lumia/wifi/
+    install -m 644 "$WIFI_BD_SRC" usr/local/lib/lumia/wifi/bdwlan30.bin
+    (cd usr/local/lib/lumia/wifi && sha256sum lumia-pcieprobe.ko lumia-wifi-pcie.ko bdwlan30.bin > SHA256SUMS)
 fi
 # GPU render test (lumia-gpu-test runs it): offscreen OpenGL ES 2 through Mesa on the GPU render node,
 # cross-built against the image's Mesa and glibc (sysroot = the read-only image rootfs).

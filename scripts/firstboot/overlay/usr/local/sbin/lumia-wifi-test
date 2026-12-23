@@ -1,0 +1,164 @@
+#!/bin/bash
+# Wi-Fi step 2 (WIFI-DESIGN.md, option A), one boot (D:\linux\wifitest.flag; lumia-wifi starts it).
+# Words (from the flag): "apq" = INTx on GIC SPI 244/245/247/248 instead of the DSDT's 272-275; "noaspm" = ASPM
+# policy "performance" (ASPM off on the new link) before the take-over; "rawbd" = the board file exactly as shipped
+# (by default its checksum field is recomputed, see lumia-ath10k-board2); "nol16" = no L16 vote (by default the
+# module votes the RPM's L16, 2.7 V, on after the take-over, as Windows does for Wi-Fi; probe 1 found it off).
+# 1. lumia-wifi-pcie.ko: read-only checks (PCIe0 powered, link up, the UEFI's config window, the card a QCA6174);
+#    if they pass it adds the ECAM host node at run time and Linux enumerates the root port and the card. If they
+#    fail it refuses and nothing else happens.
+# 2. Board data for this boot only: /run/lumia-wifi/fw/ath10k/QCA6174/hw3.0/board-2.bin (bdwlan30.bin, the WOA
+#    package's Lumia 950 board file, under the name ath10k asks for: the card's PCI IDs from sysfs; its checksum
+#    field recomputed unless "rawbd") and board.bin (the same data, ath10k's fallback), and firmware_class.path
+#    pointing at /run/lumia-wifi/fw. The firmware itself
+#    (firmware-6.bin) comes from the image; nothing under /usr/lib/firmware is changed.
+# 3. modprobe ath10k_pci (blacklisted for autoload by /etc/modprobe.d/lumia-no-ath10k-pci.conf), then the wlan
+#    interface, a scan (lists networks, connects to nothing), and the interrupt counts.
+# Wi-Fi stays loaded for the rest of the boot, so the user can try connecting from Plasma's network applet.
+# Usage: lumia-wifi-test DIR [apq] [noaspm] [rawbd] [nol16]
+set -u
+DIR=$1
+shift
+OUT=$DIR/wifitest-$(date +%Y%m%d-%H%M%S).txt
+exec > >(tee -a "$OUT") 2>&1
+W=/usr/local/lib/lumia/wifi
+FW=/run/lumia-wifi/fw
+up() { cut -d' ' -f1 /proc/uptime; }
+flush() { sync "$OUT"; }
+INTX=acpi
+NOASPM=0
+FIXSUM=--fix-checksum
+L16=1
+for w in "$@"; do
+    case "$w" in
+        apq) INTX=apq ;;
+        noaspm) NOASPM=1 ;;
+        rawbd) FIXSUM= ;;
+        nol16) L16=0 ;;
+    esac
+done
+echo "lumia-wifi-test $(date +%T), uptime $(up) s, kernel $(uname -r), intx=$INTX noaspm=$NOASPM board ${FIXSUM:-raw} l16=$L16"
+echo "cmdline: $(cat /proc/cmdline)"
+flush
+while [ "$(cut -d. -f1 /proc/uptime)" -lt 90 ]; do sleep 1; done
+mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug
+if ! (cd $W && sha256sum --quiet -c SHA256SUMS); then
+    echo "RESULT: NOT RUN ($W differs from its SHA256SUMS)"
+    flush
+    exit 1
+fi
+irqs() {    # the lines of /proc/interrupts that matter: PCI, ath10k, and the candidate INTx lines (hwirq = SPI + 32)
+    grep -i -E 'pci|ath10k|aer|pme|GIC[^ ]* +(276|277|279|280|304|305|306|307) ' /proc/interrupts | sed 's/^/  /'
+}
+echo "== before, at $(up) s"
+echo "ASPM policy: $(cat /sys/module/pcie_aspm/parameters/policy 2>&1)"
+echo "PCI devices: $(ls /sys/bus/pci/devices 2>/dev/null | tr '\n' ' ')"
+echo "interrupts:"; irqs
+if [ $NOASPM = 1 ]; then
+    echo performance > /sys/module/pcie_aspm/parameters/policy
+    echo "ASPM policy now: $(cat /sys/module/pcie_aspm/parameters/policy 2>&1)"
+fi
+flush
+
+l16state() {    # both views of L16: the RPM regulator (Linux's vote) and the SPMI regulator (the PMIC's enable bit)
+    for r in /sys/class/regulator/regulator.*; do
+        [ "$(cat $r/name 2>/dev/null)" = l16 ] || continue
+        echo "  l16: $(cat $r/microvolts 2>/dev/null) uV, state $(cat $r/state 2>/dev/null), users $(cat $r/num_users 2>/dev/null) ($(readlink -f $r | grep -o -E 'rpm-requests|pmic@1'))"
+    done
+}
+echo "L16 before:"; l16state
+echo "== take-over (lumia-wifi-pcie.ko intx=$INTX l16=$L16) at $(up) s"
+flush
+insmod $W/lumia-wifi-pcie.ko intx=$INTX l16=$L16
+rc=$?
+sleep 2
+dmesg | grep -E 'lumia-wifi-pcie|pci|PCI' | sed 's/^/  /' | tail -n 60
+echo "  (insmod rc=$rc)"
+echo "L16 after:"; l16state
+flush
+if [ $rc != 0 ]; then
+    echo "RESULT: NOT TAKEN OVER (the checks refused; see the lines above)"
+    flush
+    exit 0
+fi
+echo "PCI devices:"
+CARD=
+for d in /sys/bus/pci/devices/*; do
+    [ -e "$d" ] || continue
+    v=$(cat $d/vendor) dv=$(cat $d/device)
+    echo "  $(basename $d): $v:$dv class $(cat $d/class) subsystem $(cat $d/subsystem_vendor):$(cat $d/subsystem_device) irq $(cat $d/irq) driver $(basename "$(readlink $d/driver 2>/dev/null)" 2>/dev/null)"
+    sed -n '1,3p' $d/resource | sed 's/^/      /'
+    [ "$v:$dv" = 0x168c:0x003e ] && CARD=$d
+done
+command -v lspci >/dev/null && lspci -nn -vv 2>&1 | sed 's/^/  /' | head -n 120
+flush
+if [ -z "$CARD" ]; then
+    echo "RESULT: FAILED (no QCA6174 on the bus after the take-over)"
+    flush
+    exit 0
+fi
+
+echo "== board data at $(up) s"
+SV=$(sed 's/^0x//' $CARD/subsystem_vendor)
+SD=$(sed 's/^0x//' $CARD/subsystem_device)
+NAME="bus=pci,vendor=168c,device=003e,subsystem-vendor=$SV,subsystem-device=$SD"
+mkdir -p $FW/ath10k/QCA6174/hw3.0
+# shellcheck disable=SC2086
+/usr/local/sbin/lumia-ath10k-board2 $FIXSUM --board-bin $FW/ath10k/QCA6174/hw3.0/board.bin \
+    $FW/ath10k/QCA6174/hw3.0/board-2.bin $W/bdwlan30.bin "$NAME" || { echo "RESULT: FAILED (board data)"; flush; exit 0; }
+echo -n $FW > /sys/module/firmware_class/parameters/path
+echo "firmware_class.path: $(cat /sys/module/firmware_class/parameters/path)"
+ls -l $FW/ath10k/QCA6174/hw3.0 /usr/lib/firmware/ath10k/QCA6174/hw3.0 2>&1 | sed 's/^/  /'
+flush
+
+echo "== ath10k_pci at $(up) s"
+flush
+modprobe ath10k_pci
+echo "  (modprobe rc=$?)"
+WLAN=
+for i in $(seq 1 30); do
+    for n in /sys/class/net/*; do
+        [ "$(readlink -f $n/device 2>/dev/null)" = "$(readlink -f $CARD)" ] && WLAN=$(basename $n)
+    done
+    [ -n "$WLAN" ] && break
+    sleep 1
+done
+dmesg | grep -E 'ath10k|ath1|cfg80211|firmware' | sed 's/^/  /' | tail -n 60
+echo "interface: ${WLAN:-none} after ${i}s"
+echo "interrupts:"; irqs
+flush
+if [ -z "$WLAN" ]; then
+    echo "RESULT: FAILED (ath10k made no network interface)"
+    flush
+    exit 0
+fi
+command -v iw >/dev/null && iw dev 2>&1 | sed 's/^/  /'
+ip addr show $WLAN 2>&1 | sed 's/^/  /'
+cat /sys/class/net/$WLAN/address 2>/dev/null | sed 's/^/  MAC: /'
+flush
+
+echo "== scan at $(up) s (lists networks; connects to nothing)"
+flush
+N=0
+if command -v nmcli >/dev/null; then
+    sleep 10	# NetworkManager takes the new interface up and scans on its own first
+    nmcli -f DEVICE,TYPE,STATE dev 2>&1 | sed 's/^/  /'
+    nmcli -f SSID,BSSID,CHAN,FREQ,SIGNAL,SECURITY dev wifi list ifname $WLAN --rescan yes > /tmp/lumia-wifi-scan.txt 2>&1
+    sed 's/^/  /' /tmp/lumia-wifi-scan.txt
+    N=$(($(grep -c . /tmp/lumia-wifi-scan.txt) - 1))
+elif command -v iw >/dev/null; then
+    ip link set $WLAN up
+    iw dev $WLAN scan 2>&1 | grep -E '^BSS|SSID:|signal:|freq:' | sed 's/^/  /' > /tmp/lumia-wifi-scan.txt
+    cat /tmp/lumia-wifi-scan.txt
+    N=$(grep -c '^  BSS' /tmp/lumia-wifi-scan.txt)
+fi
+echo "interrupts:"; irqs
+dmesg | grep -E 'ath10k' | sed 's/^/  /' | tail -n 20
+[ $N -lt 0 ] && N=0
+if [ $N -gt 0 ]; then
+    echo "RESULT: WORKS ($WLAN up, $N networks seen; intx=$INTX)"
+else
+    echo "RESULT: NO NETWORKS SEEN ($WLAN exists; see the ath10k lines and the interrupt counts)"
+fi
+echo "done at $(up) s; Wi-Fi stays loaded for this boot"
+flush

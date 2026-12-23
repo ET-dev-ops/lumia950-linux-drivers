@@ -1,0 +1,34 @@
+#!/bin/bash
+# Wi-Fi one-boot tests (WIFI-DESIGN.md), started by lumia-wifi.service when one of these flags is on D:\linux:
+#   pcieprobe.flag  step 1: lumia-pcie-probe, read-only probe of PCIe0 and the QCA6174.
+#   wifitest.flag   step 2: lumia-wifi-test, ath10k over the UEFI-trained PCIe link. Words in the flag:
+#                   "apq" (INTx on GIC SPI 244/245/247/248 instead of the DSDT's 272-275), "noaspm" (ASPM off),
+#                   "rawbd" (the board file exactly as shipped, checksum not recomputed), "nol16" (no L16 vote).
+# Both flags are deleted (and the deletion synced) before anything runs, so the next boot is a normal one even if
+# this one hangs. With both flags, the probe runs first.
+set -u
+B=/mnt/lumiaboot/linux
+L=$B/logs
+mkdir -p $L
+PROBE=0
+TEST=0
+WORDS=
+if [ -f $B/pcieprobe.flag ]; then
+    PROBE=1
+    rm -f $B/pcieprobe.flag
+fi
+if [ -f $B/wifitest.flag ]; then
+    TEST=1
+    WORDS=$(tr -s ' \r\n\t' ' ' < $B/wifitest.flag)
+    rm -f $B/wifitest.flag
+fi
+sync
+python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+if [ $PROBE = 1 ]; then
+    /usr/local/sbin/lumia-pcie-probe $L
+fi
+if [ $TEST = 1 ]; then
+    # shellcheck disable=SC2086
+    /usr/local/sbin/lumia-wifi-test $L $WORDS
+fi
+exit 0

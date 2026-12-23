@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+# Write an ath10k board-2.bin that holds one board entry: the given board data under one or more board names
+# (Lumia 950 Wi-Fi, WIFI-DESIGN.md). Format as ath10k parses it (drivers/net/wireless/ath/ath10k/core.c,
+# ath10k_core_fetch_board_data_api_n): "QCA-ATH10K-BOARD\0" padded to 4 bytes, then IEs (le32 id, le32 length,
+# data padded to 4). IE 0 (board) holds sub-IEs: 0 = name, 1 = data; every name before the data matches it.
+# The board data is checked for QCA6174's size and the length in its own header before anything is written.
+#
+# --fix-checksum: QCA board data is valid when the XOR of all its 16-bit words is 0xffff (the image's generic
+# board.bin is; ath10k_pci_validate_cal checks EEPROM calibration data the same way). The WOA package's bdwlan30.bin
+# is not (0xfaf7): Windows most likely patches the phone's own MAC into it and recomputes the checksum before the
+# download. With this option the checksum field (bytes 2-3) is recomputed; nothing else changes.
+# --board-bin PATH: also write the (possibly fixed) board data itself, for ath10k's board.bin fallback.
+# Usage: lumia-ath10k-board2 [--fix-checksum] [--board-bin PATH] OUT BOARDDATA NAME [NAME...]
+import os
+import struct
+import sys
+
+MAGIC = b"QCA-ATH10K-BOARD\0"
+BOARD_LEN = 8124  # ath10k hw_params cal_data_len for QCA6174 hw3.x; also the size of the image's board.bin
+
+
+def pad4(b):
+    return b + b"\0" * (-len(b) % 4)
+
+
+def ie(ie_id, data):
+    return struct.pack("<II", ie_id, len(data)) + pad4(data)
+
+
+def xor16(data):
+    x = 0
+    for (w,) in struct.iter_unpack("<H", data):
+        x ^= w
+    return x
+
+
+def write(path, blob):
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(blob)
+    os.replace(tmp, path)
+
+
+def main(argv):
+    args = argv[1:]
+    fix = False
+    board_bin = None
+    while args and args[0].startswith("--"):
+        if args[0] == "--fix-checksum":
+            fix = True
+            args = args[1:]
+        elif args[0] == "--board-bin" and len(args) > 1:
+            board_bin = args[1]
+            args = args[2:]
+        else:
+            sys.exit("unknown option %s" % args[0])
+    if len(args) < 3:
+        sys.exit("usage: lumia-ath10k-board2 [--fix-checksum] [--board-bin PATH] OUT BOARDDATA NAME [NAME...]")
+    out, src, names = args[0], args[1], args[2:]
+    data = bytearray(open(src, "rb").read())
+    if len(data) != BOARD_LEN or struct.unpack_from("<H", data, 0)[0] != BOARD_LEN:
+        sys.exit("%s: %d bytes, header length %#x: not QCA6174 board data" %
+                 (src, len(data), struct.unpack_from("<H", data, 0)[0] if len(data) >= 2 else -1))
+    for n in names:
+        if not n.startswith("bus=") or len(n) >= 100 or not n.isascii():
+            sys.exit("bad board name: %r" % n)
+    old_sum, old_x = struct.unpack_from("<H", data, 2)[0], xor16(data)
+    if fix and old_x != 0xffff:
+        struct.pack_into("<H", data, 2, old_sum ^ old_x ^ 0xffff)
+    new_sum, new_x = struct.unpack_from("<H", data, 2)[0], xor16(data)
+    print("board data %s: checksum field %#06x, word xor %#06x%s" % (
+        src, old_sum, old_x,
+        "" if (new_sum, new_x) == (old_sum, old_x) else "; fixed to %#06x, xor %#06x" % (new_sum, new_x)))
+    data = bytes(data)
+    sub = b"".join(ie(0, n.encode()) for n in names) + ie(1, data)
+    blob = pad4(MAGIC) + ie(0, sub)
+    write(out, blob)
+    print("%s: %d bytes, %d name(s): %s" % (out, len(blob), len(names), ", ".join(names)))
+    if board_bin:
+        write(board_bin, data)
+        print("%s: %d bytes" % (board_bin, len(data)))
+
+
+if __name__ == "__main__":
+    main(sys.argv)

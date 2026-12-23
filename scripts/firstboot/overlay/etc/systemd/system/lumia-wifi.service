@@ -1,0 +1,16 @@
+[Unit]
+Description=Lumia 950 Wi-Fi one-boot tests (pcieprobe.flag: read-only PCIe probe; wifitest.flag: ath10k over the UEFI's PCIe link)
+# Runs only on a boot with one of the flags; lumia-wifi deletes them first. After the mount (the flags and the logs
+# are on D:), and after the module loader.
+After=mnt-lumiaboot.mount systemd-modules-load.service
+Wants=mnt-lumiaboot.mount
+ConditionPathExists=|/mnt/lumiaboot/linux/pcieprobe.flag
+ConditionPathExists=|/mnt/lumiaboot/linux/wifitest.flag
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/lumia-wifi
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

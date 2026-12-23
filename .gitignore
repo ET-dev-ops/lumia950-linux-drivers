@@ -38,3 +38,6 @@ __pycache__/
 
 # USB controller HS PHY driver and its DT overlays
 !/usb/
+
+# Wi-Fi (QCA6174 over PCIe0): probe and PCIe take-over modules
+!/wifi/

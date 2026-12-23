@@ -1,0 +1,72 @@
+#!/bin/bash
+# Wi-Fi step 1 (WIFI-DESIGN.md): read-only probe of the MSM8992's PCIe0 and the QCA6174 Wi-Fi chip, one boot
+# (D:\linux\pcieprobe.flag; lumia-wifi starts it). Nothing is written to any register.
+# - Linux's own view first: kernel messages, the PCIe clocks (clk_summary), power domains, regulators L12/L16/L28/L30,
+#   the PMIC GPIO controllers' pins (PM8994 GPIO 9 = DV1, the chip's discrete supply; 18 = 32 kHz sleep clock;
+#   19 = BT_EN) through the bound pinctrl drivers' debugfs, and the PCI devices Linux knows (expected: none).
+# - lumia-pcieprobe.ko, loaded once per part and unloaded again, the log synced before and after each part, so a read
+#   that hangs the phone still leaves everything read before it on disk: gcc, tlmm, parf, phy, dbi, ep. Each part
+#   reads the GCC state first and skips its block when that block's power domain or clocks are off.
+# Usage: lumia-pcie-probe DIR
+set -u
+DIR=$1
+OUT=$DIR/pcieprobe-$(date +%Y%m%d-%H%M%S).txt
+exec > >(tee -a "$OUT") 2>&1
+W=/usr/local/lib/lumia/wifi
+K=$W/lumia-pcieprobe.ko
+up() { cut -d' ' -f1 /proc/uptime; }
+flush() { sync "$OUT"; }
+echo "lumia-pcie-probe $(date +%T), uptime $(up) s, kernel $(uname -r)"
+echo "cmdline: $(cat /proc/cmdline)"
+flush
+# After the desktop has started (as the CPU probe does): a hang then costs this boot's session, not the login.
+while [ "$(cut -d. -f1 /proc/uptime)" -lt 90 ]; do sleep 1; done
+mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug
+
+echo "== Linux's view at $(up) s"
+echo "kernel messages (pci, wlan, ath, cnss, bluetooth):"
+dmesg | grep -i -E 'pci|wlan|ath1|cnss|bluetooth|hci_uart|qca' | sed 's/^/  /' | head -n 40
+echo "PCI devices: $(ls /sys/bus/pci/devices 2>/dev/null | tr '\n' ' ')"
+echo "clocks (clk_summary lines with pcie):"
+grep -i pcie /sys/kernel/debug/clk/clk_summary 2>&1 | sed 's/^/  /' | head -n 20
+for c in gcc_pcie_0_cfg_ahb_clk gcc_pcie_0_mstr_axi_clk gcc_pcie_0_slv_axi_clk gcc_pcie_0_aux_clk gcc_pcie_0_pipe_clk pcie_0_phy_ldo; do
+    d=/sys/kernel/debug/clk/$c
+    [ -d $d ] && echo "  $c: enable_count $(cat $d/clk_enable_count 2>&1) prepare_count $(cat $d/clk_prepare_count 2>&1)"
+done
+echo "power domains (pm_genpd_summary lines with pcie):"
+grep -i pcie /sys/kernel/debug/pm_genpd/pm_genpd_summary 2>&1 | sed 's/^/  /' | head -n 10
+echo "regulators:"
+for r in /sys/class/regulator/regulator.*; do
+    n=$(cat $r/name 2>/dev/null)
+    case "$n" in
+        l12|l16|l28|l30) echo "  $n: $(cat $r/microvolts 2>/dev/null || echo '?') uV, state $(cat $r/state 2>/dev/null || echo '?'), users $(cat $r/num_users 2>/dev/null || echo '?') ($(readlink -f $r | sed 's|.*/devices/||'))" ;;
+    esac
+done
+echo "PMIC GPIO pins (bound pinctrl drivers' debugfs; gpio9 = DV1 on pm8994, gpio18 sleep clock, gpio19 BT_EN):"
+for d in /sys/kernel/debug/pinctrl/*/; do
+    case "$d" in *fd510000*) continue ;; esac
+    case "$d" in *gpio*) ;; *) continue ;; esac
+    echo "  $(basename $d):"
+    grep -E '\((gpio9|gpio18|gpio19)\)' $d/pins 2>&1 | sed 's/^/    /'
+done
+flush
+
+part() {    # PART: one load of the module
+    local p=$1 rc
+    echo "== part $p at $(up) s"
+    flush
+    insmod $K part=$p
+    rc=$?
+    dmesg | grep -E "lumia-pcieprobe: $p[ :]" | sed 's/^\[ *[0-9.]*\] lumia-pcieprobe: /  /'
+    [ $rc = 0 ] && rmmod lumia_pcieprobe
+    echo "  (insmod rc=$rc)"
+    flush
+}
+if [ -f $K ] && (cd $W && sha256sum --quiet -c SHA256SUMS 2>/dev/null); then
+    for p in gcc tlmm parf phy dbi ep; do part $p; done
+else
+    echo "no $K or SHA256SUMS mismatch: no register reads"
+fi
+echo "PCI devices at the end: $(ls /sys/bus/pci/devices 2>/dev/null | tr '\n' ' ')"
+echo "done at $(up) s"
+flush
