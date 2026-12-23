@@ -1,0 +1,231 @@
+# Extras from Windows 10 Mobile
+
+Things taken from the Lumia 950's own Windows 10 Mobile image and rebuilt for Linux on the phone, plus the tools that
+read that image. This folder holds **our own code only**. Microsoft's files (the FFU, the VHD made from it, every
+file extracted from it, fonts, images, DLLs) stay on `H:\RM-1104-extracted\`, outside the repo. They are not ours to
+publish, and none of them goes onto the phone. `.gitignore` also refuses `*.dll`, `*.ttf`, `*.vhd`, `*.ffu` and
+similar files under `extras/`.
+
+| Path | What |
+|---|---|
+| `tools/ffu.py` | Reads an FFU without flashing or mounting it: headers, GPT, NTFS listings, file copies, a VHD of the disk |
+| `tools/fingerkb.py` | Reads the touch keyboard's layouts out of `FingerKB.dll` |
+| `keyboard/` | `lumia-osk`, the on-screen keyboard for the phone, with its boot switch, test log and desktop entries |
+| `tools/emoji-table.py` | Makes the keyboard's emoji list from Unicode's `emoji-test.txt` (run by the build) |
+| `tools/qt-names-check.py` | Checks that every Qt name the keyboard uses exists in the image's PyQt5 (run by the build) |
+
+## The RM-1104 FFU, opened up (`H:\RM-1104-extracted\`)
+
+Source: `H:\RM-1104\RM1104_1078.0017.10586.13053.15482.02FAFD_retail_prod_signed.ffu` (read-only, never changed).
+
+| File | What |
+|---|---|
+| `RM1104_Lumia950.vhd` | Dynamic VHD of the whole 17 GiB disk (38 partitions), 2.8 GB on disk; read-only attribute set |
+| `MainOS\` | Every file of the MainOS partition (15,983 files, 2.5 GB). A hard-linked file is a full copy at each of its paths |
+| `Data\` | Every file of the Data partition (134 files, 141 MB) |
+| `MainOS-files.txt`, `Data-files.txt` | Full listings: path and size of every file |
+
+Most of the time you don't need to mount anything: `MainOS\` and `Data\` already hold every file. For example, the
+keyboard's DLLs are in `MainOS\Windows\System32\`.
+
+**The VHD's disk and partition GUIDs are new.** The FFU's disk GUID and its MainOS and EFIESP partition GUIDs are the
+same as the phone's, and `scripts\stage-payload.ps1` finds the phone by those GUIDs. With the original GUIDs, a
+mounted copy could be taken for the phone. `ffu.py vhd` writes new ones and recomputes the GPT checksums
+(`--keep-guids` keeps the originals; don't use it for a VHD you will mount). Everything else is the FFU's,
+sector for sector.
+
+To mount the VHD (read-only), do it while the phone is **not** in mass-storage mode, so no drive letters move. Run
+this in an elevated PowerShell:
+
+```powershell
+Mount-DiskImage -ImagePath 'H:\RM-1104-extracted\RM1104_Lumia950.vhd' -Access ReadOnly
+```
+
+Dismount it the same way when done:
+
+```powershell
+Dismount-DiskImage -ImagePath 'H:\RM-1104-extracted\RM1104_Lumia950.vhd'
+```
+
+Double-clicking the VHD also mounts it read-only, because of the file's read-only attribute.
+
+How it was made (run from Git Bash: set `MSYS_NO_PATHCONV=1`, or Git Bash rewrites `/` arguments; use
+`PYTHONIOENCODING=utf-8` for listings with non-ASCII names):
+
+```
+python extras/tools/ffu.py info H:/RM-1104/RM1104_...ffu
+python extras/tools/ffu.py vhd  H:/RM-1104/RM1104_...ffu H:/RM-1104-extracted/RM1104_Lumia950.vhd
+python extras/tools/ffu.py get  H:/RM-1104/RM1104_...ffu MainOS / -o H:/RM-1104-extracted/MainOS
+python extras/tools/ffu.py get  H:/RM-1104/RM1104_...ffu Data / -o H:/RM-1104-extracted/Data
+python extras/tools/ffu.py tree H:/RM-1104/RM1104_...ffu MainOS H:/RM-1104-extracted/MainOS-files.txt
+```
+
+`ffu.py` reads NTFS itself, read-only: MFT records with fixups, extension records, every hard link, sparse runs,
+LZNT1-compressed files, and modification times. It writes through `\\?\` long paths on Windows. Checks run on this
+image:
+- the VHD's footer, header and GPT checksums are correct;
+- the partition layout matches the FFU's;
+- 402 sampled blocks match the FFU's, apart from the GPT;
+- the compressed servicing XML files decompress fully and parse.
+
+## On-screen keyboard (`keyboard/`)
+
+The phone had no on-screen keyboard. `lumia-osk` is one built like the Windows 10 Mobile keyboard:
+
+**Layout.** The en-US pages: letters, symbols 1/2 and symbols 2/2. Key positions and long-press lists are the ones
+`fingerkb.py` reads from `FingerKB.dll`.
+
+**How it behaves:**
+- A callout shows the key under your finger.
+- Hold a key that has accents: a strip opens; slide along it and lift to choose.
+- Shift: one tap for the next letter, two quick taps for caps lock.
+- Backspace repeats while held.
+- Hold the space bar and slide sideways to move the caret.
+- **The cursor stick:** the blue dot where z and x meet the keys below them. Put a finger on it and push it left,
+  right, up or down. The caret moves that way, one step at once, then faster the further you push. Chevrons show
+  on the dot's four sides; the one it moves to becomes an accent arrow from the dot. A tap on the dot just types
+  the key under your finger.
+- **Emoji:** the emoji key (the smiling face, where Windows 10 Mobile had it) opens a page with every emoji in
+  Unicode's list (Emoji 15.1: 1,898 emoji, and 1,615 skin-tone forms):
+  - a tab per group, and one for the emoji you used last;
+  - slide sideways to turn the page, on into the next group;
+  - hold an emoji that has skin tones to choose one;
+  - `abc` goes back.
+- **Dark or light:** it follows the desktop's colour scheme (Plasma), also when the scheme changes while it runs. The
+  accent is the scheme's highlight colour.
+
+**Linux addition:** a bar above the keys has Esc, Tab, Ctrl, Alt, the four arrow keys and a key that hides the
+keyboard.
+
+**Not copied:** Microsoft's symbol font (`PHONESYMBOLS.TTF`), its key images, its markup and its emoji font. The
+icons are drawn in code, the labels use Noto Sans, and the emoji are Google's Noto Color Emoji.
+
+**Show and hide it.** It starts with the desktop, hidden. Show or hide it from:
+- its icon in the system tray;
+- its own hide key, at the right end of the top bar;
+- the "On-Screen Keyboard" menu entry, or `lumia-osk toggle`.
+
+The keyboard never takes the focus, so keys go to the window you were typing in. While it is shown, windows make
+room for it: maximized windows shrink, and it sits above the panel.
+
+**It shows itself when you tap a text field or a terminal.** If it showed itself, it hides again when the focus
+moves on to something that is not text. It does not show itself:
+- after a mouse click (only a touch counts);
+- while a hardware keyboard is attached, USB or Bluetooth: any input device with letter keys in
+  `/proc/bus/input/devices`. The phone's own buttons have none.
+
+The tray icon still shows it in both cases.
+
+How it knows:
+- **Focus:** AT-SPI focus events. The keyboard turns the accessibility bus on. Qt 5 apps report to it only when
+  `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` is set, so `/etc/xdg/plasma-workspace/env/lumia-osk.sh` sets it for the
+  session at login. GTK apps and Firefox report once the bus is on.
+- **Touch or mouse:** XInput 2 raw events (touch begin, button press) on the keyboard's own X connection. A press
+  from a direct-touch device counts as touch; XTEST presses, from `lumia-touch`'s right-click, are left out.
+- **Settling:** it acts only once the focus has stayed put for 0.25 s, on where the focus ended up. Without this,
+  a focus passing through a text field on its way elsewhere flashed the keyboard up for a tenth of a second
+  (test boot 5: System Settings, Firefox).
+- **Busy apps:** an app gets 0.5 s to answer whether the focused thing is text; after that the focus change is
+  skipped. By default AT-SPI would wait up to 25 s for an app in its first 15 s, freezing the keyboard meanwhile.
+
+Cost: every app sends its focus changes over D-Bus, and Firefox builds its accessibility tree. `autoshow = no`
+turns this off, the session part from the next login.
+
+**Settings:** `~/.config/lumia-osk.conf`, section `[keyboard]`:
+
+| Setting | Default | What |
+|---|---|---|
+| `dock` | `yes` | Windows make room for the keyboard |
+| `autoshow` | `yes` | Show the keyboard when a text field or terminal takes the focus after a touch |
+| `feedback` | `yes` | The callout above a pressed key |
+| `bar` | `yes` | The Esc/Tab/Ctrl/Alt/arrow/hide bar |
+| `start` | `hidden` | `shown` shows the keyboard when the desktop starts |
+| `height` | `0.58` | Height of the four key rows as a fraction of the screen width, portrait |
+| `height_landscape` | `0.22` | The same in landscape |
+| `theme` | `auto` | `dark` or `light`; `auto` follows the desktop's colour scheme |
+| `accent` | the scheme's highlight | Colour of pressed keys, the callout, the dot and the chosen accent (e.g. `#0078d7`) |
+
+**Boot switches** (read by `lumia-osk-boot.service`):
+
+| Flag | Lasts | Effect |
+|---|---|---|
+| `D:\linux\noosk.flag` | until you delete it | The keyboard does not start |
+| `D:\linux\osk.flag` | one boot | Test mode: the keyboard logs every press, and every focus change with the role and app that took it, to `D:\linux\logs\osk-*.txt` |
+
+The test log never has the characters typed, only the kind of key (letter, digit, symbol or other) and how it was
+sent.
+
+**Touch.** Touches go through `lumia-touch`, which normally holds each touch back until the finger lifts, and turns a
+long press into a right-click. Touches that start on the keyboard pass straight through. The keyboard publishes its
+area in the root window's `_LUMIA_OSK_RECT` while it is shown, so it gets each press at once and times long presses
+itself.
+
+**Build.** `scripts/build-firstboot.sh` copies the files into the overlay:
+
+| File | Goes to |
+|---|---|
+| `lumia-osk` | `/usr/local/bin` |
+| `lumia-osk-boot`, `lumia-osk-log` | `/usr/local/sbin` |
+| the unit | `/etc/systemd/system` |
+| the autostart entry | `/etc/xdg/autostart` |
+| the menu entry | `/usr/local/share/applications` |
+| `lumia-osk-env.sh` | `/etc/xdg/plasma-workspace/env/lumia-osk.sh` |
+| Noto Color Emoji, and its licence | `/usr/local/share/fonts/noto-emoji`, `/usr/local/share/doc/noto-emoji` |
+| the emoji list (made by `tools/emoji-table.py`) | `/usr/local/share/lumia-osk/emoji.txt` |
+
+**The emoji files are downloads,** cached in WSL's `/root/lumia-cache/emoji` (the user's OK, 2026-12-23). They come
+from Ubuntu's archive and were checked by apt against its signed lists:
+
+| Package | Bytes | SHA-256 | What is used |
+|---|---|---|---|
+| `fonts-noto-color-emoji_2.051-1build1_all.deb` | 9,967,220 | `040b1e0a…d7235` | `NotoColorEmoji.ttf`, 11,020,136 bytes (OFL) |
+| `unicode-data_16.0.0-1build1_all.deb` | 9,542,900 | `65a8afe2…70449` | `emoji/emoji-test.txt`, Emoji 15.1 |
+
+They were unpacked with `dpkg-deb -x`, which runs nothing. Without them the build warns, and the emoji page shows a
+note instead. `lumia-osk-boot` runs `fc-cache` for the font at boot, so every app can use it, not just the keyboard.
+
+The build also runs `lumia-osk --selftest`, a self-test that needs no Qt or X. It covers:
+- the key logic and the cursor stick;
+- the emoji page: tap, swipe, skin tones, ZWJ sequences and recent;
+- the hardware-keyboard check, the auto-show decision and its settling.
+
+The self-test can't cover the Qt side, so the build also runs `tools/qt-names-check.py`. It checks every `Class.Name`
+the keyboard uses against the image's PyQt5 and fails the build if one is missing. Test boot 3 lost the keyboard to
+`QEvent.ThemeChange`, which only Qt 6 has. Python errors at run time go to the keyboard's log (`error:` lines) and
+don't stop it.
+
+**Needs on the phone** (all in the Manjaro image): python3 with PyQt5, `libX11`, `libXtst`, Noto Sans and the Breeze
+icon theme (`input-keyboard-virtual`); for auto-show, also `libXi`, the `Atspi-2.0` typelib and at-spi2-core (Qt
+5.15.8 there honours `QT_LINUX_ACCESSIBILITY_ALWAYS_ON`).
+
+### Where the layout data is in `FingerKB.dll`
+
+`FingerKB.dll` is ARM Thumb-2 code with its layout tables in `.text` (see the docstring of `tools/fingerkb.py`). It
+holds a directory of 3528 layout pages, named like `en-US.Default`, `en-US.DefaultSymbol1` and `en-US.EmailSymbol2`.
+
+**Page descriptor:** a name pointer, then a pointer to an array of key-record pointers.
+
+**Key record** (32 bytes):
+- lower and upper label ids into a UTF-16 string pool;
+- the Windows virtual key;
+- a geometry slot: a table of left, right, top and bottom fractions;
+- the key kind;
+- an index into a global table of long-press alternates.
+
+**Other resources in the DLL:** the compiled UIX/UIB markup (styles, the accent picker, key-press feedback) and
+Microsoft's symbol font. Colours and size ratios are encoded in that markup and were not decoded; the keyboard's are
+set by eye.
+
+**Related files in `MainOS\Windows\System32`:**
+
+| File | What |
+|---|---|
+| `InputService.dll` | Key handling, shape writing |
+| `winmsipc.dll` | The input panel control |
+| `CandidateWindow.dll` | The suggestion bar |
+| `MTF*.dll` and the `mtf_*` packages | Dictionaries |
+
+```
+python extras/tools/fingerkb.py list H:/RM-1104-extracted/MainOS/Windows/System32/FingerKB.dll "^de-DE\."
+python extras/tools/fingerkb.py show H:/RM-1104-extracted/MainOS/Windows/System32/FingerKB.dll en-US.Default
+```

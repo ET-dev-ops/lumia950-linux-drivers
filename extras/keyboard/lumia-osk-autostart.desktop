@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=On-Screen Keyboard
+Comment=Lumia on-screen keyboard: starts with the desktop, hidden, with an icon in the system tray
+Exec=/usr/local/bin/lumia-osk
+Icon=input-keyboard-virtual
+Terminal=false
+NoDisplay=true
+X-KDE-autostart-phase=2

@@ -41,3 +41,18 @@ __pycache__/
 
 # Wi-Fi (QCA6174 over PCIe0): probe and PCIe take-over modules
 !/wifi/
+
+# Extras taken from Windows 10 Mobile and rebuilt for Linux (extras/README.md): our own code only. The FFU, the VHD
+# made from it and every file extracted from it stay on H:\RM-1104-extracted, outside the repo: Microsoft's files are
+# not ours to publish.
+!/extras/
+/extras/**/*.vhd
+/extras/**/*.vhdx
+/extras/**/*.ffu
+/extras/**/*.dll
+/extras/**/*.mui
+/extras/**/*.exe
+/extras/**/*.ttf
+/extras/**/*.pri
+/extras/**/*.uib
+/extras/**/*.uix

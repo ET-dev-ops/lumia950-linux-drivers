@@ -1,0 +1,35 @@
+#!/bin/bash
+# Boot switches for the on-screen keyboard (lumia-osk, extras/keyboard), run once at boot by lumia-osk-boot.service,
+# before the display manager. Writes /run/lumia-osk/mode, which lumia-osk reads when the desktop session starts it:
+#   D:\linux\noosk.flag (stays until the user deletes it): "off", the keyboard does not start (lumia-touch then never
+#     sees its area, so every touch is handled as before the keyboard).
+#   D:\linux\osk.flag (one boot; deleted here): "test", lumia-osk logs every press (the kind of key, never the
+#     character typed) and every focus change, and lumia-osk-log copies its journal lines to
+#     D:\linux\logs\osk-HHMMSS.txt for 20 minutes.
+#   neither: "normal".
+# Also brings fontconfig's cache up to date for the emoji font the overlay installs, so apps find it at once.
+# Writes nothing but /run/lumia-osk, the font cache and, on a test boot, the deleted flag and the log. No hardware
+# access.
+B=/mnt/lumiaboot/linux
+R=/run/lumia-osk
+mkdir -p $R && chmod 755 $R
+MODE=normal
+if [ -f $B/noosk.flag ]; then
+    MODE=off
+elif [ -f $B/osk.flag ]; then
+    rm -f $B/osk.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B
+    MODE=test
+fi
+echo $MODE > $R/mode
+chmod 644 $R/mode
+echo "on-screen keyboard: $MODE"
+F=/usr/local/share/fonts/noto-emoji
+if [ -d $F ]; then
+    fc-cache $F >/dev/null 2>&1
+    echo "emoji font cache: rc=$?"
+fi
+if [ $MODE = test ] && [ -d $B/logs ]; then
+    systemd-run --unit=lumia-osk-log --no-block /usr/local/sbin/lumia-osk-log $B/logs 1200
+    echo "on-screen keyboard test log started (rc=$?): osk-*.txt"
+fi
+exit 0

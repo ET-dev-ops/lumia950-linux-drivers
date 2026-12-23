@@ -1,0 +1,34 @@
+#!/bin/bash
+# Test log of the on-screen keyboard (D:\linux\osk.flag boot; lumia-osk-boot starts it): every 5 s the new journal
+# lines of lumia-osk, and every minute its process (memory, CPU), each batch synced to the boot partition so that a
+# hang or a hard power-off loses nothing. lumia-osk never logs the characters typed.
+# Usage: lumia-osk-log DIR [SECONDS]
+set -u
+DIR=$1; SECS=${2:-1200}
+OUT=$DIR/osk-$(date +%H%M%S).txt
+CUR=/run/lumia-osk/journal.cursor
+{
+    echo "lumia-osk test log: boot $(cat /proc/sys/kernel/random/boot_id), $(date), for $SECS s"
+    echo "mode: $(cat /run/lumia-osk/mode 2>/dev/null)"
+} > "$OUT"
+sync "$OUT"
+END=$(( $(date +%s) + SECS ))
+N=0
+while [ "$(date +%s)" -lt $END ]; do
+    # its own lines, and its stderr (Python and Qt messages; journald names them python3, as test boot 3 showed)
+    journalctl -b -o short-monotonic --no-pager --cursor-file=$CUR SYSLOG_IDENTIFIER=lumia-osk \
+        + SYSLOG_IDENTIFIER=python3 _UID=1000 >> "$OUT" 2>/dev/null
+    if [ $((N % 12)) = 0 ]; then
+        P=$(pgrep -f '^/usr/bin/python3 /usr/local/bin/lumia-osk' | paste -sd, -)
+        if [ -n "$P" ]; then
+            echo "-- $(cut -d' ' -f1 /proc/uptime) s: lumia-osk running (pid rss-KiB cpu% time): $(ps -o pid=,rss=,pcpu=,etime= -p "$P" | tr -s ' ' | tr '\n' ';')" >> "$OUT"
+        else
+            echo "-- $(cut -d' ' -f1 /proc/uptime) s: lumia-osk not running" >> "$OUT"
+        fi
+    fi
+    sync "$OUT"
+    N=$((N + 1))
+    sleep 5
+done
+echo "-- end of the test log" >> "$OUT"
+sync "$OUT"

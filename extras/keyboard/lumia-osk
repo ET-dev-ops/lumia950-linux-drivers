@@ -1,0 +1,2369 @@
+#!/usr/bin/python3
+"""lumia-osk: on-screen keyboard for the Lumia 950 (Manjaro ARM, KDE Plasma on X11), laid out and behaving like the
+Windows 10 Mobile touch keyboard.
+
+The layout is the Windows 10 Mobile en-US one, read out of the phone's own FingerKB.dll with extras/tools/fingerkb.py
+and written down here by hand: three pages (letters, symbols 1/2, symbols 2/2), the same key positions, the same
+long-press accent lists. Nothing of Microsoft's is copied: no code, images or fonts; the icons are drawn here and the
+labels use Noto Sans.
+
+Behaviour, as on Windows 10 Mobile:
+  - tap a key: the character goes to the focused window when the finger lifts (a callout shows it above the key);
+    a finger that slides to another key types that one instead; a second finger types the first finger's key at once
+  - hold a key that has accents (e, a, o, $, ...) for 0.45 s: a strip of them opens above it; slide along it and lift
+    to type one, lift far away to type nothing
+  - shift: one tap = the next letter upper case, two quick taps = caps lock, a tap in caps lock = off
+  - backspace repeats while held; enter; &123 / abc / 1/2 / 2/2 switch pages
+  - hold the space bar and slide sideways: the caret moves (Left / Right keys)
+  - the blue dot where z, x and the keys below them meet is the cursor stick: put a finger on it and push it left,
+    right, up or down; the caret moves that way (arrow keys), faster the further the finger goes. Chevrons show on
+    its four sides, and the one it moves to becomes an arrow from the dot. A tap on the dot types the key under the
+    finger
+  - the emoji key (the smiling face) opens the emoji page: every emoji of Unicode's list (Emoji 15.1), in its groups,
+    with a tab per group and one for recent emoji; slide sideways to turn the page; hold an emoji that has skin tones
+    to choose one; abc goes back
+  - dark or light, following the desktop's colour scheme (Plasma), with its highlight colour as the accent
+Linux additions: a bar above the keys has Esc, Tab, Ctrl, Alt, the arrow keys and a key that hides the keyboard (Ctrl
+and Alt hold for the next key).
+
+How it works: a dock window (_NET_WM_WINDOW_TYPE_DOCK) at the bottom of the screen, above the panel, that never takes
+the focus (WM_HINTS input false and no WM_TAKE_FOCUS); keys go to the focused window through XTest. A character the
+keymap has no key for (é, €, ...) is put on a spare keycode first, as xdotool does. While shown, the window keeps
+_LUMIA_OSK_RECT on the root window (window id and its area in screen pixels): lumia-touch passes touches that start
+there straight to X, so key presses arrive at once and the keyboard times long presses itself (lumia-touch would
+otherwise hold each touch back and turn a long press into a right-click).
+
+Shown and hidden from its tray icon (Plasma's system tray), from its own hide key, or with "lumia-osk toggle" (the
+"On-Screen Keyboard" menu entry). It also shows itself when a text field or a terminal takes the focus after a touch,
+and hides again when the focus moves on to something else (if it showed itself). Not after a mouse click, and not
+while a hardware keyboard is attached (USB or Bluetooth: one with letter keys in /proc/bus/input/devices). How:
+AT-SPI focus events (lumia-osk turns the accessibility bus on; Qt apps report to it because
+/etc/xdg/plasma-workspace/env/lumia-osk.sh sets QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 for the session), and XInput 2
+raw events on lumia-osk's own X connection to tell a touchscreen from a mouse. Config autoshow = no turns this off
+(and the session setting, from the next login).
+
+Started in the Plasma session by /etc/xdg/autostart/lumia-osk.desktop. /run/lumia-osk/mode (lumia-osk-boot, at boot):
+"off" (D:\\linux\\noosk.flag): exit at once; "test" (D:\\linux\\osk.flag, one boot): log every touch and key, and
+every focus change with the role and app that took it, to the journal (identifier lumia-osk; lumia-osk-log copies it
+to D:\\linux\\logs\\osk-*.txt). The log never has the characters typed: only what kind of key it was (letter, digit,
+symbol, other) and how it was sent.
+
+Settings: ~/.config/lumia-osk.conf, section [keyboard] (all optional): dock = yes (windows make room for the keyboard),
+autoshow = yes, feedback = yes (the callout), bar = yes (the Esc/Tab/Ctrl/Alt/arrow/hide bar), start = hidden |
+shown, height = 0.58 and height_landscape = 0.22 (height of the four key rows / screen width), theme = auto | dark |
+light, accent = (the desktop's highlight colour, or e.g. #0078d7).
+
+Emoji: the list is /usr/local/share/lumia-osk/emoji.txt (made at build time by extras/tools/emoji-table.py from
+Unicode's emoji-test.txt), the font Noto Color Emoji (/usr/local/share/fonts/noto-emoji). An emoji goes to the app as
+its code points, one XTest key each (on spare keycodes, as accents do). Recent emoji are kept in
+~/.local/state/lumia-osk/recent-emoji.
+
+Usage: lumia-osk [run | toggle | show | hide | --selftest]
+"""
+import configparser
+import ctypes
+import math
+import os
+import signal
+import socket
+import sys
+import time
+import traceback
+
+try:
+    from PyQt5.QtCore import Qt, QEvent, QPoint, QPointF, QRect, QRectF, QSocketNotifier, QTimer
+    from PyQt5.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF
+    from PyQt5.QtWidgets import QAction, QApplication, QMenu, QSystemTrayIcon, QWidget
+except ImportError:                 # --selftest runs the layout and key logic without Qt
+    QWidget = object
+
+VERSION = '3 (2026-12-23)'
+LONG_PRESS_S = 0.45
+REPEAT_DELAY_S = 0.45
+REPEAT_EVERY_S = 0.07
+DOUBLE_TAP_S = 0.40
+MODE_FILE = '/run/lumia-osk/mode'
+# cursor stick (the dot): touch radius and dead zone in key-row heights; steps per second from slow (just past the dead
+# zone) to fast (2 rows past it); the first step comes at once, the next after STICK_DELAY_S
+STICK_TOUCH = 0.30
+STICK_DEAD = 0.30
+STICK_SLOW = 4.0
+STICK_FAST = 30.0
+STICK_LINES_MAX = 12.0
+STICK_DELAY_S = 0.30
+AUTOSHOW_TOUCH_S = 10.0         # auto-show only if a touch came at most this long before the focus
+AUTOSHOW_SETTLE_S = 0.25        # act on a focus change once the focus has stayed put this long (test boot 5)
+ATSPI_TIMEOUT_MS = 500          # longest wait for an app to answer "is this a text field?" (test boot 5)
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Layout: Windows 10 Mobile en-US (FingerKB.dll en-US.Default, en-US.DefaultSymbol1, en-US.DefaultSymbol2).
+# Coordinates are fractions of the key area: left, right, top, bottom. Rows are 0.25 high.
+
+LETTER_ALTS = {'q': '1', 'w': '2', 'e': '3éêèë', 'r': '4', 't': '5þťţ', 'y': '6ýÿ', 'u': '7úûùü', 'i': '8íîìï',
+               'o': '9óôòöœø', 'p': '0', 'a': 'áâàäæå', 's': 'ß§', 'd': 'ð', 'c': 'ç©', 'n': 'ñ', 'm': 'µ'}
+SYMBOL_ALTS = {'1': '½⅓¼', '2': '⅔²', '3': '¾³', '0': '°', '$': '¢£€¥₹¤', '%': '‰', '(': '[{<', ')': ']}>',
+               '-': '_~¬·', '!': '¡', "'": '`‘’', '"': '”“»«', '?': '¿', '^': '√', '<': '≤', '>': '≥', '+': '±',
+               '=': '≠', '|': '¦'}
+ROWS = [(0.0, 0.25), (0.25, 0.5), (0.5, 0.75), (0.75, 1.0)]
+
+
+def upper_of(c):
+    """The shifted form: what FingerKB.dll gives (it keeps ß and µ, which Python would turn into SS and Greek Mu)."""
+    if c in 'ßµ':
+        return c
+    u = c.upper()
+    return u if len(u) == 1 else c
+
+
+class Key:
+    """kind: char, shift, back, enter, space, page (key area); emoji (a grid cell: lower = its emoji, alts = its skin
+    tones), group (an emoji group's tab, arg = its index) on the emoji page; esc, tab, ctrl, alt, left, down, up, right, hide
+    (bar)."""
+    __slots__ = ('kind', 'lower', 'upper', 'alts', 'l', 'r', 't', 'b', 'arg', 'rect', 'bar')
+
+    def __init__(self, kind, l, r, t, b, lower='', alts='', arg=None, bar=False):
+        self.kind, self.l, self.r, self.t, self.b = kind, l, r, t, b
+        self.lower = lower
+        self.upper = upper_of(lower) if lower else ''
+        self.alts = list(alts)
+        self.arg = arg
+        self.bar = bar
+        self.rect = (0.0, 0.0, 0.0, 0.0)
+
+    def __repr__(self):
+        return 'Key(%s)' % (self.kind if self.kind != 'char' else 'char')
+
+
+def char_row(chars, x0, row, alts, w=0.1):
+    t, b = ROWS[row]
+    return [Key('char', x0 + i * w, x0 + (i + 1) * w, t, b, c, alts.get(c, '')) for i, c in enumerate(chars)]
+
+
+def build_pages():
+    alpha = (char_row('qwertyuiop', 0.0, 0, LETTER_ALTS) + char_row('asdfghjkl', 0.05, 1, LETTER_ALTS)
+             + [Key('shift', 0.0, 0.15, 0.5, 0.75)] + char_row('zxcvbnm', 0.15, 2, LETTER_ALTS)
+             + [Key('back', 0.85, 1.0, 0.5, 0.75),
+                Key('page', 0.0, 0.15, 0.75, 1.0, arg='sym1'), Key('page', 0.15, 0.25, 0.75, 1.0, arg='emoji'),
+                Key('char', 0.25, 0.35, 0.75, 1.0, ','), Key('space', 0.35, 0.75, 0.75, 1.0),
+                Key('char', 0.75, 0.85, 0.75, 1.0, '.', ',?!-'), Key('enter', 0.85, 1.0, 0.75, 1.0)])
+
+    def symbols(row2, page_to):
+        return (char_row('1234567890', 0.0, 0, SYMBOL_ALTS) + char_row(row2[0], 0.0, 1, SYMBOL_ALTS)
+                + [Key('page', 0.0, 0.15, 0.5, 0.75, arg=page_to)] + char_row(row2[1], 0.15, 2, SYMBOL_ALTS)
+                + [Key('back', 0.85, 1.0, 0.5, 0.75),
+                   Key('page', 0.0, 0.15, 0.75, 1.0, arg='alpha'), Key('char', 0.15, 0.25, 0.75, 1.0, ','),
+                   Key('space', 0.25, 0.75, 0.75, 1.0), Key('char', 0.75, 0.85, 0.75, 1.0, '.', '?:!-'),
+                   Key('enter', 0.85, 1.0, 0.75, 1.0)])
+
+    pages = {'alpha': alpha,
+             'sym1': symbols(('@#$%&*()-\\', '!;:\'"?/'), 'sym2'),
+             'sym2': symbols(('^[]{}<>€£¥', '•-+=_~|'), 'sym1')}
+    names = ('esc', 'tab', 'ctrl', 'alt', 'left', 'down', 'up', 'right', 'hide')
+    bar = [Key(k, i / float(len(names)), (i + 1) / float(len(names)), 0.0, 1.0, bar=True) for i, k in enumerate(names)]
+    return pages, bar
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Emoji: the list is made at build time from Unicode's emoji-test.txt (extras/tools/emoji-table.py); the font is Noto
+# Color Emoji. Recent emoji are kept in ~/.local/state/lumia-osk/recent-emoji, as Windows 10 Mobile kept them.
+
+EMOJI_FILE = '/usr/local/share/lumia-osk/emoji.txt'
+EMOJI_FONT = 'Noto Color Emoji'
+EMOJI_TAB_ICONS = {'Smileys & Emotion': '😀', 'People & Body': '👋', 'Animals & Nature': '🐻', 'Food & Drink': '🍔',
+                   'Travel & Places': '🚗', 'Activities': '⚽', 'Objects': '💡', 'Symbols': '🔣', 'Flags': '🏁'}
+RECENT_ICON = '🕓'
+RECENT_MAX = 48
+
+
+def parse_emoji_table(text):
+    """[(group name, [(emoji, [skin-tone forms])])] from the table emoji-table.py writes."""
+    groups = []
+    for line in text.splitlines():
+        if not line.strip() or line.startswith('# ') or line.rstrip() == '#':   # not '#' alone: the keycap #️⃣
+            continue
+        if line.startswith('@'):
+            groups.append((line[1:].strip(), []))
+        elif groups:
+            f = line.split()
+            groups[-1][1].append((f[0], f[1:]))
+    return groups
+
+
+class EmojiSet:
+    """The emoji groups, with "recent" first; recent is saved after each emoji typed."""
+
+    def __init__(self, groups, recent_file=None):
+        self.recent_file = recent_file
+        self.recent = []
+        self.tones = {e: v for _, ents in groups for e, v in ents}
+        self.groups = [('Recent', RECENT_ICON, self.recent)] + [
+            (n, EMOJI_TAB_ICONS.get(n, ents[0][0] if ents else '?'), ents) for n, ents in groups]
+        self.count = sum(len(ents) for _, ents in groups)
+        if recent_file:
+            try:
+                with open(recent_file, encoding='utf-8') as f:
+                    for s in f.read().split():
+                        self.recent.append((s, self.tones.get(s, [])))
+                del self.recent[RECENT_MAX:]
+            except (OSError, ValueError):
+                pass
+
+    def add_recent(self, s):
+        self.recent[:] = [(s, self.tones.get(s, []))] + [r for r in self.recent if r[0] != s][:RECENT_MAX - 1]
+        if not self.recent_file:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.recent_file), exist_ok=True)
+            tmp = self.recent_file + '.new'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                f.write('\n'.join(r[0] for r in self.recent) + '\n')
+            os.replace(tmp, self.recent_file)
+        except OSError:
+            pass
+
+
+def load_emoji(log):
+    try:
+        with open(EMOJI_FILE, encoding='utf-8') as f:
+            groups = parse_emoji_table(f.read())
+    except OSError as e:
+        log('emoji: no list (%s): the emoji page stays empty' % e)
+        groups = []
+    state = os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state')
+    return EmojiSet(groups, os.path.join(state, 'lumia-osk', 'recent-emoji'))
+
+
+PAGE_LABEL = {'sym1': '&123', 'alpha': 'abc', 'sym2': '1/2'}      # what a page key shows, by its target
+
+# X keysyms
+KS = {'back': 0xff08, 'tab': 0xff09, 'enter': 0xff0d, 'esc': 0xff1b, 'left': 0xff51, 'up': 0xff52, 'right': 0xff53,
+      'down': 0xff54, 'shift': 0xffe1, 'ctrl': 0xffe3, 'alt': 0xffe9}
+
+
+def keysym_of(ch):
+    o = ord(ch)
+    if 0x20 <= o <= 0x7e or 0xa0 <= o <= 0xff:
+        return o
+    return 0x1000000 + o
+
+
+def char_class(ch):
+    """For the test log, which never has the characters themselves."""
+    if ch.isascii():
+        return 'letter' if ch.isalpha() else 'digit' if ch.isdigit() else 'space' if ch == ' ' else 'symbol'
+    return 'other'
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Key logic, without Qt (lumia-osk --selftest runs it with a fake output).
+
+class Press:
+    __slots__ = ('tid', 'key', 'x0', 'y0', 't0', 'mode', 'done', 'pick', 'cx', 'next_repeat', 'n_moves', 'live', 'fx',
+                 'fy', 'sdir', 'steps')
+
+    def __init__(self, tid, key, x, y, now):
+        self.tid, self.key, self.x0, self.y0, self.t0 = tid, key, x, y, now
+        self.mode = 'key'           # key, picker, cursor (space bar), stick (the dot)
+        self.done = False           # its action has happened (on press, or typed early by a second finger)
+        self.pick = None            # picker selection
+        self.cx = x
+        self.next_repeat = None
+        self.n_moves = 0
+        self.live = False           # stick: the finger left the dead zone (until then a lift types the key under it)
+        self.fx, self.fy = x, y     # stick: where the finger is now
+        self.sdir = None            # stick: the arrow key it is sending
+        self.steps = {}             # stick: arrow keys sent, for the test log
+
+
+class Engine:
+    """Pages, key rectangles in window pixels, touches, shift / Ctrl / Alt states and what each touch types.
+    out: .char(ch, mods) and .key(name, mods); ui: redraw(), callout(key or None), picker(press or None),
+    hide_keyboard()."""
+
+    def __init__(self, out, ui, log, test=False, bar=True, emoji=None):
+        self.out, self.ui, self.log, self.test = out, ui, log, test
+        self.pages, self.bar_keys = build_pages()
+        self.emoji = emoji or EmojiSet([])
+        self.emoji_cat = 0 if self.emoji.recent or len(self.emoji.groups) < 2 else 1
+        self.emoji_pg = 0
+        self.cols = 8               # emoji grid columns (16 in landscape)
+        self.cell_w = 0.0
+        self.pages['emoji'] = self.emoji_keys(self.cols)
+        self.use_bar = bar
+        self.page = 'alpha'
+        self.shift = 'off'          # off, once, caps
+        self.shift_t = 0.0
+        self.shift_used = False     # a letter was typed while the shift key was held
+        self.mods = {'ctrl': False, 'alt': False}
+        self.presses = {}
+        self.w = self.h = self.bar_h = self.row_h = 0.0
+        self.picker_cells = None    # (left, top, cell_w, cell_h, items) in window pixels, while a picker is open
+        self.touches = 0
+        self.stick_c = (0.0, 0.0)   # the cursor stick's centre in window pixels
+
+    # geometry ---------------------------------------------------------------------------------------------------
+    def layout(self, w, keys_h, bar_h):
+        self.w, self.bar_h = float(w), float(bar_h if self.use_bar else 0)
+        self.row_h = keys_h / 4.0
+        self.h = self.bar_h + keys_h
+        self.stick_c = (0.25 * w, self.bar_h + 0.75 * keys_h)     # where z | x meet the keys below, as on W10M
+        cols = max(8, int(round(w / (self.row_h * 1.15))))
+        if cols != self.cols:
+            self.cols = cols
+            self.pages['emoji'] = self.emoji_keys(cols)
+            self.emoji_pg = min(self.emoji_pg, self.emoji_npages(self.emoji_cat) - 1)
+        self.cell_w = w / float(cols)
+        for keys in self.pages.values():
+            for k in keys:
+                k.rect = (k.l * w, self.bar_h + k.t * keys_h, (k.r - k.l) * w, (k.b - k.t) * keys_h)
+        for k in self.bar_keys:
+            k.rect = (k.l * w, 0.0, (k.r - k.l) * w, self.bar_h)
+        self.refresh_grid()
+
+    # emoji page -------------------------------------------------------------------------------------------------
+    def emoji_keys(self, cols):
+        """Three rows of emoji cells, then abc, a tab (kind group) per group (recent first) and backspace."""
+        keys = [Key('emoji', c / float(cols), (c + 1) / float(cols), ROWS[r][0], ROWS[r][1], arg=r * cols + c)
+                for r in range(3) for c in range(cols)]
+        n = len(self.emoji.groups)
+        keys.append(Key('page', 0.0, 0.15, 0.75, 1.0, arg='alpha'))
+        keys += [Key('group', 0.15 + 0.7 * i / n, 0.15 + 0.7 * (i + 1) / n, 0.75, 1.0, arg=i) for i in range(n)]
+        keys.append(Key('back', 0.85, 1.0, 0.75, 1.0))
+        return keys
+
+    def emoji_npages(self, cat):
+        return max(1, -(-len(self.emoji.groups[cat][2]) // (3 * self.cols)))
+
+    def refresh_grid(self):
+        ents = self.emoji.groups[self.emoji_cat][2]
+        base = self.emoji_pg * 3 * self.cols
+        for k in self.pages['emoji']:
+            if k.kind == 'emoji':
+                i = base + k.arg
+                e = ents[i] if i < len(ents) else None
+                k.lower = k.upper = e[0] if e else ''
+                k.alts = [e[0]] + list(e[1]) if e and e[1] else []
+
+    def emoji_flip(self, step):
+        """Next or previous page of the grid; past a group's end into the next group (empty ones skipped)."""
+        n = len(self.emoji.groups)
+        cat, pg = self.emoji_cat, self.emoji_pg + step
+        for _ in range(n + 1):
+            if 0 <= pg < self.emoji_npages(cat) and self.emoji.groups[cat][2]:
+                break
+            if step > 0:
+                cat, pg = (cat + 1) % n, 0
+            else:
+                cat = (cat - 1) % n
+                pg = self.emoji_npages(cat) - 1
+        self.emoji_cat, self.emoji_pg = cat, pg
+        self.refresh_grid()
+        self.ui.redraw()
+
+    def emoji_tab(self, i):
+        self.emoji_cat, self.emoji_pg = i, 0
+        self.refresh_grid()
+        self.ui.redraw()
+
+    def type_emoji(self, s):
+        self.out.text(s, ())
+        if self.test:
+            self.log('typed: emoji')
+        self._used_mods()
+        self.emoji.add_recent(s)
+
+    def keys(self):
+        return (self.bar_keys if self.use_bar else []) + self.pages[self.page]
+
+    def hit(self, x, y):
+        best, bd = None, None
+        for k in self.keys():
+            kx, ky, kw, kh = k.rect
+            if kw <= 0 or kh <= 0:
+                continue
+            dx = max(kx - x, 0.0, x - (kx + kw))
+            dy = max(ky - y, 0.0, y - (ky + kh))
+            d = dx * dx + dy * dy
+            if bd is None or d < bd:
+                best, bd = k, d
+                if d == 0:
+                    break
+        return best
+
+    # state ------------------------------------------------------------------------------------------------------
+    def shifted(self):
+        return self.shift != 'off'
+
+    def label(self, k):
+        return k.upper if self.shifted() and self.page == 'alpha' else k.lower
+
+    def active_mods(self):
+        return tuple(m for m, on in self.mods.items() if on)
+
+    def _used_mods(self):
+        if any(self.mods.values()):
+            self.mods = {m: False for m in self.mods}
+            self.ui.redraw()
+
+    def type_char(self, ch, how='tap'):
+        self.out.char(ch, self.active_mods())
+        if self.test:
+            self.log('typed: %s (%s)%s' % (char_class(ch), how, (' with ' + '+'.join(self.active_mods()))
+                                           if self.active_mods() else ''))
+        self._used_mods()
+        if self.shift == 'once' and ch.isalpha():
+            if any(p.key.kind == 'shift' for p in self.presses.values()):
+                self.shift_used = True
+            else:
+                self.shift = 'off'
+            self.ui.redraw()
+
+    def send(self, name):
+        self.out.key(name, self.active_mods())
+        if self.test:
+            self.log('key: %s%s' % (name, (' with ' + '+'.join(self.active_mods())) if self.active_mods() else ''))
+        self._used_mods()
+
+    def set_page(self, page):
+        if page != self.page:
+            self.cancel_all()
+            self.page = page
+            if page == 'emoji':
+                self.refresh_grid()                 # recent may have changed
+            if self.test:
+                self.log('page: %s' % page)
+            self.ui.redraw()
+
+    def tap_shift(self, now):
+        if self.shift == 'off':
+            self.shift = 'once'
+        elif self.shift == 'once':
+            self.shift = 'caps' if now - self.shift_t < DOUBLE_TAP_S else 'off'
+        else:
+            self.shift = 'off'
+        self.shift_t = now
+        self.shift_used = False
+        if self.test:
+            self.log('shift: %s' % self.shift)
+        self.ui.redraw()
+
+    # touches ----------------------------------------------------------------------------------------------------
+    def stick_on_page(self):
+        return self.page in ('alpha', 'sym1', 'sym2')
+
+    def on_stick(self, x, y):
+        cx, cy = self.stick_c
+        return self.stick_on_page() and math.hypot(x - cx, y - cy) <= self.row_h * STICK_TOUCH
+
+    def down(self, tid, x, y, now):
+        self.touches += 1
+        for p in list(self.presses.values()):       # a second finger: the first one's key is typed now
+            if (p.mode == 'key' or (p.mode == 'stick' and not p.live)) and not p.done and p.key.kind == 'char':
+                self.type_char(self.label(p.key), 'rollover')
+                p.mode, p.done = 'key', True
+        k = self.hit(x, y)
+        if k is None:
+            return
+        p = self.presses[tid] = Press(tid, k, x, y, now)
+        if (k.kind in ('char', 'space') or (k.kind == 'page' and k.arg == 'emoji')) and self.on_stick(x, y):
+            p.mode = 'stick'                        # the dot; a lift without moving types k
+            if k.kind == 'char':
+                self.ui.callout(k)
+            self.ui.redraw()
+            return
+        if k.kind == 'shift':
+            self.tap_shift(now)
+            p.done = True
+        elif k.kind in ('ctrl', 'alt'):
+            self.mods[k.kind] = not self.mods[k.kind]
+            if self.test:
+                self.log('%s: %s' % (k.kind, 'on' if self.mods[k.kind] else 'off'))
+            p.done = True
+        elif k.kind in ('back', 'left', 'right', 'up', 'down'):
+            self.send(k.kind)
+            p.done = True
+            p.next_repeat = now + REPEAT_DELAY_S
+        if k.kind == 'char' or (k.kind == 'emoji' and k.lower):
+            self.ui.callout(k)
+        self.ui.redraw()
+
+    def move(self, tid, x, y, now):
+        p = self.presses.get(tid)
+        if p is None:
+            return
+        p.n_moves += 1
+        if p.mode == 'stick':
+            p.fx, p.fy = x, y
+            self.stick_update(p, now)               # redraws only when the direction changes
+            return
+        if p.mode == 'picker':
+            sel = self.picker_pick(x, y)
+            if sel != p.pick:
+                p.pick = sel
+                self.ui.picker(p)
+            return
+        if p.mode == 'swipe':
+            return
+        if p.key.kind == 'emoji':                   # a sideways slide on the grid turns the page (on the lift)
+            dx, dy = x - p.x0, y - p.y0
+            if p.mode == 'key' and abs(dx) > self.cell_w * 0.35 and abs(dx) > abs(dy):
+                p.mode = 'swipe'
+                self.ui.callout(None)
+                self.ui.redraw()
+            return
+        if p.key.kind == 'space':
+            step = max(self.w * 0.04, 1.0)
+            if p.mode != 'cursor' and abs(x - p.x0) > step * 1.5:
+                p.mode, p.cx = 'cursor', p.x0
+                if self.test:
+                    self.log('space bar: caret mode')
+            if p.mode == 'cursor':
+                while x - p.cx > step:
+                    self.send('right')
+                    p.cx += step
+                while p.cx - x > step:
+                    self.send('left')
+                    p.cx -= step
+            return
+        if p.done or p.mode != 'key':
+            return
+        k = self.hit(x, y)
+        if k is not None and k is not p.key and k.kind in ('char', 'space', 'enter'):
+            p.key, p.t0 = k, now                    # slid onto another key: that one, and the long press restarts
+            self.ui.callout(k if k.kind == 'char' else None)
+            self.ui.redraw()
+
+    def up(self, tid, x, y, now):
+        p = self.presses.pop(tid, None)
+        if p is None:
+            return
+        k = p.key
+        if p.mode == 'picker':
+            sel = self.picker_pick(x, y)
+            self.picker_cells = None
+            self.ui.picker(None)
+            if sel is not None and k.kind == 'emoji':
+                self.type_emoji(k.alts[sel])
+            elif sel is not None:
+                self.type_char(self.alt_text(k, sel), 'accent')
+            elif self.test:
+                self.log('accent strip closed without a choice')
+        elif p.mode == 'cursor':
+            pass
+        elif p.mode == 'swipe':
+            self.emoji_flip(1 if x < p.x0 else -1)  # finger to the left: the next page, as on a phone
+        elif p.mode == 'stick' and p.live:
+            if self.test:
+                self.log('cursor stick: %d steps (%s)' % (sum(p.steps.values()), ', '.join(
+                    '%s %d' % kv for kv in sorted(p.steps.items())) or 'none'))
+        elif k.kind == 'shift':
+            if self.shift_used and self.shift == 'once':
+                self.shift = 'off'
+                self.ui.redraw()
+        elif not p.done:
+            if k.kind == 'char':
+                self.type_char(self.label(k))
+            elif k.kind == 'space':
+                self.type_char(' ')
+            elif k.kind in ('enter', 'esc', 'tab'):
+                self.send(k.kind)
+            elif k.kind == 'page':
+                self.set_page(k.arg)
+            elif k.kind == 'emoji':
+                if k.lower:
+                    self.type_emoji(k.lower)
+            elif k.kind == 'group':
+                self.emoji_tab(k.arg)
+            elif k.kind == 'hide':
+                if self.test:
+                    self.log('hide key')
+                self.ui.hide_keyboard()
+        if not any(q.key.kind in ('char', 'emoji') and (q.mode == 'key' or (q.mode == 'stick' and not q.live))
+                   and not q.done for q in self.presses.values()):
+            self.ui.callout(None)
+        self.ui.redraw()
+
+    def cancel_all(self):
+        self.presses.clear()
+        if self.picker_cells is not None:
+            self.picker_cells = None
+            self.ui.picker(None)
+        self.ui.callout(None)
+
+    def tick(self, now):
+        """Long presses and key repeat; True while a press may still need it."""
+        need = False
+        for p in list(self.presses.values()):
+            if p.mode == 'stick':
+                if p.live:
+                    need = True
+                    self.stick_update(p, now)
+                continue
+            if p.mode == 'key' and not p.done and p.key.kind in ('char', 'emoji') and p.key.alts:
+                need = True
+                if now - p.t0 >= LONG_PRESS_S and self.picker_cells is None:
+                    self.open_picker(p)
+            elif p.next_repeat is not None:
+                need = True
+                if now >= p.next_repeat:
+                    self.send(p.key.kind)
+                    p.next_repeat = now + REPEAT_EVERY_S
+        return need
+
+    # cursor stick -----------------------------------------------------------------------------------------------
+    def stick_dir(self, p):
+        """(arrow key or None, distance past the dead zone). One axis at a time; it keeps its axis until the other
+        one is clearly larger, so a slightly slanted push does not alternate between them."""
+        dx, dy = p.fx - p.x0, p.fy - p.y0
+        ax, ay = abs(dx), abs(dy)
+        if p.sdir in ('left', 'right'):
+            horiz = ay < ax * 1.4
+        elif p.sdir in ('up', 'down'):
+            horiz = ax >= ay * 1.4
+        else:
+            horiz = ax >= ay
+        along = ax if horiz else ay
+        dead = self.row_h * STICK_DEAD
+        if along < dead:
+            return None, 0.0
+        if horiz:
+            return ('right' if dx > 0 else 'left'), along - dead
+        return ('down' if dy > 0 else 'up'), along - dead
+
+    def stick_interval(self, d, dist):
+        t = min(dist / (self.row_h * 2.0), 1.0)
+        rate = STICK_SLOW + (STICK_FAST - STICK_SLOW) * t * t
+        if d in ('up', 'down'):
+            rate = min(rate, STICK_LINES_MAX)
+        return 1.0 / rate
+
+    def stick_update(self, p, now):
+        d, dist = self.stick_dir(p)
+        if not p.live:
+            if d is None:
+                return
+            p.live = True                           # from here on the press is the stick, not the key under it
+            self.ui.callout(None)
+            self.ui.redraw()                        # the key under it is no longer pressed
+        if d != p.sdir:                             # a new push: one step at once, more after STICK_DELAY_S
+            p.sdir = d
+            self.ui.redraw_stick()                  # the arrow: only the dot's square
+            if d is None:
+                p.next_repeat = None
+                return
+            self.stick_step(p, d)
+            p.next_repeat = now + STICK_DELAY_S
+        elif d is not None and now >= p.next_repeat:
+            iv = self.stick_interval(d, dist)
+            n = 0
+            while now >= p.next_repeat and n < 3:   # catch up between 30 ms ticks, but never in a burst
+                self.stick_step(p, d)
+                p.next_repeat += iv
+                n += 1
+            if now >= p.next_repeat:
+                p.next_repeat = now + iv
+
+    def stick_step(self, p, d):
+        self.out.key(d, ())
+        p.steps[d] = p.steps.get(d, 0) + 1
+
+    def stick_press(self):
+        """The press that is moving the caret with the stick, or None (for drawing)."""
+        for p in self.presses.values():
+            if p.mode == 'stick' and p.live:
+                return p
+        return None
+
+    # accent strip -----------------------------------------------------------------------------------------------
+    def alt_text(self, k, i):
+        a = k.alts[i]
+        return upper_of(a) if self.shifted() and self.page == 'alpha' else a
+
+    def open_picker(self, p):
+        k = p.key
+        n = len(k.alts)
+        cell_w = min(0.1 * self.w, self.w / n)
+        cell_h = self.row_h * 1.1
+        kx, ky, kw, kh = k.rect
+        left = min(max(kx + kw / 2 - n * cell_w / 2, 0.0), self.w - n * cell_w)
+        top = ky - cell_h - self.row_h * 0.05
+        self.picker_cells = (left, top, cell_w, cell_h, n)
+        p.mode = 'picker'
+        sel = self.picker_pick(p.x0, p.y0)
+        p.pick = 0 if sel is None else sel
+        if self.test:
+            self.log('accent strip opened: %d choices' % n)
+        self.ui.callout(None)
+        self.ui.picker(p)
+
+    def picker_pick(self, x, y):
+        if self.picker_cells is None:
+            return None
+        left, top, cw, ch, n = self.picker_cells
+        if y < top - 1.5 * ch or y > top + ch + 2.2 * self.row_h:
+            return None
+        return min(max(int((x - left) // cw), 0), n - 1)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# X11 through libX11 and libXtst (ctypes).
+
+class XErrorEvent(ctypes.Structure):
+    _fields_ = [('type', ctypes.c_int), ('display', ctypes.c_void_p), ('resourceid', ctypes.c_ulong),
+                ('serial', ctypes.c_ulong), ('error_code', ctypes.c_ubyte), ('request_code', ctypes.c_ubyte),
+                ('minor_code', ctypes.c_ubyte)]
+
+
+_ERRH = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(XErrorEvent))
+XA_ATOM, XA_CARDINAL, XA_WINDOW = 4, 6, 33
+
+
+class X11:
+    def __init__(self, log):
+        c = ctypes
+        P = c.POINTER
+        self.log = log
+        self.errors = []
+        self.x = x = c.CDLL('libX11.so.6')
+        self.t = t = c.CDLL('libXtst.so.6')
+        x.XOpenDisplay.restype = c.c_void_p
+        x.XOpenDisplay.argtypes = [c.c_char_p]
+        x.XDefaultRootWindow.restype = c.c_ulong
+        x.XDefaultRootWindow.argtypes = [c.c_void_p]
+        x.XInternAtom.restype = c.c_ulong
+        x.XInternAtom.argtypes = [c.c_void_p, c.c_char_p, c.c_int]
+        x.XChangeProperty.argtypes = [c.c_void_p, c.c_ulong, c.c_ulong, c.c_ulong, c.c_int, c.c_int, c.c_void_p,
+                                      c.c_int]
+        x.XDeleteProperty.argtypes = [c.c_void_p, c.c_ulong, c.c_ulong]
+        x.XGetWindowProperty.restype = c.c_int
+        x.XGetWindowProperty.argtypes = [c.c_void_p, c.c_ulong, c.c_ulong, c.c_long, c.c_long, c.c_int, c.c_ulong,
+                                         P(c.c_ulong), P(c.c_int), P(c.c_ulong), P(c.c_ulong), P(c.c_void_p)]
+        x.XFree.argtypes = [c.c_void_p]
+        x.XSync.argtypes = [c.c_void_p, c.c_int]
+        x.XFlush.argtypes = [c.c_void_p]
+        x.XDisplayKeycodes.argtypes = [c.c_void_p, P(c.c_int), P(c.c_int)]
+        x.XGetKeyboardMapping.restype = P(c.c_ulong)
+        x.XGetKeyboardMapping.argtypes = [c.c_void_p, c.c_ubyte, c.c_int, P(c.c_int)]
+        x.XChangeKeyboardMapping.argtypes = [c.c_void_p, c.c_int, c.c_int, P(c.c_ulong), c.c_int]
+        x.XGetGeometry.argtypes = [c.c_void_p, c.c_ulong, P(c.c_ulong), P(c.c_int), P(c.c_int), P(c.c_uint),
+                                   P(c.c_uint), P(c.c_uint), P(c.c_uint)]
+        x.XTranslateCoordinates.argtypes = [c.c_void_p, c.c_ulong, c.c_ulong, c.c_int, c.c_int, P(c.c_int),
+                                            P(c.c_int), P(c.c_ulong)]
+        x.XSetErrorHandler.restype = c.c_void_p
+        x.XSetErrorHandler.argtypes = [_ERRH]
+        t.XTestQueryExtension.restype = c.c_int
+        t.XTestQueryExtension.argtypes = [c.c_void_p, P(c.c_int), P(c.c_int), P(c.c_int), P(c.c_int)]
+        t.XTestFakeKeyEvent.argtypes = [c.c_void_p, c.c_uint, c.c_int, c.c_ulong]
+
+        def on_error(dpy, ev):
+            e = ev.contents
+            self.errors.append((e.error_code, e.request_code, e.minor_code))
+            return 0
+
+        self._errh = _ERRH(on_error)          # kept: Xlib calls it later
+        x.XSetErrorHandler(self._errh)
+        self.dpy = x.XOpenDisplay(None)
+        if not self.dpy:
+            raise OSError('cannot open X display %s' % os.environ.get('DISPLAY'))
+        n = [c.c_int() for _ in range(4)]
+        if not t.XTestQueryExtension(self.dpy, *[c.byref(v) for v in n]):
+            raise OSError('X has no XTEST extension')
+        self.root = x.XDefaultRootWindow(self.dpy)
+        self._atoms = {}
+
+    def atom(self, name):
+        a = self._atoms.get(name)
+        if a is None:
+            a = self._atoms[name] = self.x.XInternAtom(self.dpy, name.encode(), 0)
+        return a
+
+    def take_errors(self):
+        self.x.XSync(self.dpy, 0)
+        e, self.errors = self.errors, []
+        return e
+
+    def get32(self, win, prop, ptype=0, n=64):
+        c = ctypes
+        t, f, ni, after, data = c.c_ulong(), c.c_int(), c.c_ulong(), c.c_ulong(), c.c_void_p()
+        st = self.x.XGetWindowProperty(self.dpy, win, self.atom(prop), 0, n, 0, ptype, c.byref(t), c.byref(f),
+                                       c.byref(ni), c.byref(after), c.byref(data))
+        try:
+            if st != 0 or not data.value or f.value != 32:
+                return None
+            arr = c.cast(data, c.POINTER(c.c_ulong))
+            return [arr[i] for i in range(ni.value)]
+        finally:
+            if data.value:
+                self.x.XFree(data)
+
+    def set32(self, win, prop, ptype, values):
+        buf = (ctypes.c_ulong * max(len(values), 1))(*values)
+        self.x.XChangeProperty(self.dpy, win, self.atom(prop), ptype, 32, 0, ctypes.cast(buf, ctypes.c_void_p),
+                               len(values))
+
+    def delete(self, win, prop):
+        self.x.XDeleteProperty(self.dpy, win, self.atom(prop))
+
+    def flush(self):
+        self.x.XFlush(self.dpy)
+
+    def root_rect(self, win):
+        """The window's area in root coordinates (screen pixels), or None."""
+        c = ctypes
+        r, x, y = c.c_ulong(), c.c_int(), c.c_int()
+        w, h, b, d = c.c_uint(), c.c_uint(), c.c_uint(), c.c_uint()
+        if not self.x.XGetGeometry(self.dpy, win, c.byref(r), c.byref(x), c.byref(y), c.byref(w), c.byref(h),
+                                   c.byref(b), c.byref(d)):
+            return None
+        rx, ry, child = c.c_int(), c.c_int(), c.c_ulong()
+        if not self.x.XTranslateCoordinates(self.dpy, win, self.root, 0, 0, c.byref(rx), c.byref(ry),
+                                            c.byref(child)):
+            return None
+        return rx.value, ry.value, w.value, h.value
+
+    def make_dock(self, win):
+        """Dock type, no WM_TAKE_FOCUS (so KWin never gives it the focus), on all desktops. Returns a note."""
+        notes = []
+        dock = self.atom('_NET_WM_WINDOW_TYPE_DOCK')
+        types = self.get32(win, '_NET_WM_WINDOW_TYPE', XA_ATOM)
+        if not types or types[0] != dock:
+            self.set32(win, '_NET_WM_WINDOW_TYPE', XA_ATOM, [dock])
+            notes.append('window type set to dock (Qt had %s)' % ('none' if not types else len(types)))
+        prot = self.get32(win, 'WM_PROTOCOLS', XA_ATOM) or []
+        tf = self.atom('WM_TAKE_FOCUS')
+        if tf in prot:
+            self.set32(win, 'WM_PROTOCOLS', XA_ATOM, [a for a in prot if a != tf])
+            notes.append('WM_TAKE_FOCUS removed')
+        self.set32(win, '_NET_WM_DESKTOP', XA_CARDINAL, [0xffffffff])
+        err = self.take_errors()
+        if err:
+            notes.append('X errors %s' % err)
+        return ', '.join(notes) or 'already a dock without WM_TAKE_FOCUS'
+
+    def bottom_strut_of_others(self, own):
+        """The largest bottom strut of the other windows (the Plasma panel's), in screen pixels."""
+        best = 0
+        for w in self.get32(self.root, '_NET_CLIENT_LIST', XA_WINDOW, 1024) or []:
+            if w == own:
+                continue
+            s = self.get32(w, '_NET_WM_STRUT_PARTIAL', XA_CARDINAL, 12) or self.get32(w, '_NET_WM_STRUT',
+                                                                                    XA_CARDINAL, 4)
+            if s and len(s) >= 4:
+                best = max(best, s[3])
+        self.take_errors()          # a window may have gone meanwhile
+        return best
+
+    def active_window(self):
+        a = self.get32(self.root, '_NET_ACTIVE_WINDOW', XA_WINDOW, 1)
+        return a[0] if a else 0
+
+
+class Injector:
+    """Characters and keys to the focused window through XTest."""
+    SPARES = 8                      # an emoji can be up to 10 code points (8 different) in a row
+
+    def __init__(self, x11, log, test):
+        self.x11, self.log, self.test = x11, log, test
+        self.table = {}             # keysym -> (keycode, level 0 or 1)
+        self.t_map = 0.0
+        self.spares = []            # unused keycodes we may borrow, least recently used first
+        self.ours = {}              # borrowed keycode -> keysym on it
+        self.first_spare_logged = False
+
+    def refresh(self):
+        c = ctypes
+        x, dpy = self.x11.x, self.x11.dpy
+        lo, hi, per = c.c_int(), c.c_int(), c.c_int()
+        x.XDisplayKeycodes(dpy, c.byref(lo), c.byref(hi))
+        n = hi.value - lo.value + 1
+        m = x.XGetKeyboardMapping(dpy, lo.value, n, c.byref(per))
+        table, free = {}, []
+        try:
+            for i in range(n):
+                kc = lo.value + i
+                syms = [m[i * per.value + j] for j in range(per.value)]
+                if not any(syms):
+                    free.append(kc)
+                for level in (0, 1):
+                    if level < len(syms) and syms[level] and (syms[level] not in table
+                                                              or table[syms[level]][1] > level):
+                        table[syms[level]] = (kc, level)
+        finally:
+            x.XFree(m)
+        self.table = table
+        self.t_map = time.monotonic()
+        if not self.spares:
+            self.spares = free[-self.SPARES:]
+            if self.test:
+                self.log('keymap: keycodes %d-%d, %d keysyms per key; spare keycodes %s'
+                         % (lo.value, hi.value, per.value, self.spares or 'none'))
+
+    def lookup(self, sym):
+        if time.monotonic() - self.t_map > 2.0:
+            self.refresh()
+        hit = self.table.get(sym)
+        if hit:
+            return hit[0], hit[1], False
+        if not self.spares:
+            return None
+        kc = self.spares.pop(0)     # least recently used
+        self.spares.append(kc)
+        arr = (ctypes.c_ulong * 2)(sym, sym)
+        self.x11.x.XChangeKeyboardMapping(self.x11.dpy, kc, 2, arr, 1)
+        self.x11.x.XSync(self.x11.dpy, 0)
+        old = self.ours.get(kc)
+        if old is not None:
+            self.table.pop(old, None)
+        self.ours[kc] = sym
+        self.table[sym] = (kc, 0)
+        time.sleep(0.03)            # let clients take the new mapping before the key arrives
+        if self.test and not self.first_spare_logged:
+            self.log('a character without a key: put on spare keycode %d' % kc)
+            self.first_spare_logged = True
+        return kc, 0, True
+
+    def _tap(self, kc, shift, mods):
+        t, dpy = self.x11.t, self.x11.dpy
+        held = []
+        for m in mods:
+            mk = self.table.get(KS[m]) or self.lookup(KS[m])
+            if mk:
+                held.append(mk[0])
+        if shift:
+            sk = self.table.get(KS['shift']) or self.lookup(KS['shift'])
+            if sk:
+                held.append(sk[0])
+        for h in held:
+            t.XTestFakeKeyEvent(dpy, h, 1, 0)
+        t.XTestFakeKeyEvent(dpy, kc, 1, 0)
+        t.XTestFakeKeyEvent(dpy, kc, 0, 0)
+        for h in reversed(held):
+            t.XTestFakeKeyEvent(dpy, h, 0, 0)
+        self.x11.flush()
+
+    def char(self, ch, mods=()):
+        if ch == '\n':
+            return self.key('enter', mods)
+        hit = self.lookup(keysym_of(ch))
+        if hit is None:
+            self.log('no keycode for a %s character (keymap full)' % char_class(ch))
+            return
+        self._tap(hit[0], hit[1] == 1, mods)
+
+    def text(self, s, mods=()):
+        """Several code points in a row (an emoji with a skin tone, a family joined by ZWJ, a flag): each one is a
+        key of its own; the app puts them together."""
+        for ch in s:
+            self.char(ch, mods)
+
+    def key(self, name, mods=()):
+        hit = self.lookup(KS[name])
+        if hit is None:
+            self.log('no keycode for %s' % name)
+            return
+        self._tap(hit[0], hit[1] == 1, mods)
+
+    def restore(self):
+        for kc in self.ours:
+            arr = (ctypes.c_ulong * 2)(0, 0)
+            self.x11.x.XChangeKeyboardMapping(self.x11.dpy, kc, 2, arr, 1)
+        self.ours = {}
+        self.x11.take_errors()
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Drawing
+
+class Style:
+    """Dark or light, as Windows 10 Mobile had both; the accent is the desktop's highlight colour unless the config
+    sets one."""
+
+    def __init__(self, dark=True, accent='#0078d7'):
+        self.dark = dark
+        if dark:
+            self.bg, self.key, self.fn, self.bar = (QColor(c) for c in ('#000000', '#333333', '#1f1f1f', '#141414'))
+            self.text, self.dim, self.picker_bg = QColor('#ffffff'), QColor('#9a9a9a'), QColor('#2b2b2b')
+        else:
+            self.bg, self.key, self.fn, self.bar = (QColor(c) for c in ('#cdcdcd', '#f7f7f7', '#e2e2e2', '#bfbfbf'))
+            self.text, self.dim, self.picker_bg = QColor('#000000'), QColor('#5a5a5a'), QColor('#ffffff')
+        self.accent = QColor(accent)
+        self.on_accent = QColor('#ffffff') if self.accent.lightness() < 170 else QColor('#000000')
+
+    def describe(self):
+        return '%s, accent %s' % ('dark' if self.dark else 'light', self.accent.name())
+
+
+def icon_path(kind, cx, cy, s):
+    """Our own outlines: shift arrow, backspace, enter, hide keyboard, arrows. s = icon size in pixels."""
+    p = QPainterPath()
+    if kind == 'shift':
+        p.moveTo(cx, cy - s * 0.5)
+        for dx, dy in ((0.48, 0.02), (0.2, 0.02), (0.2, 0.45), (-0.2, 0.45), (-0.2, 0.02), (-0.48, 0.02)):
+            p.lineTo(cx + dx * s, cy + dy * s)
+        p.closeSubpath()
+    elif kind == 'back':
+        p.moveTo(cx - s * 0.6, cy)
+        for dx, dy in ((-0.25, -0.36), (0.58, -0.36), (0.58, 0.36), (-0.25, 0.36)):
+            p.lineTo(cx + dx * s, cy + dy * s)
+        p.closeSubpath()
+        x0 = cx + s * 0.16
+        d = s * 0.15
+        p.moveTo(x0 - d, cy - d)
+        p.lineTo(x0 + d, cy + d)
+        p.moveTo(x0 + d, cy - d)
+        p.lineTo(x0 - d, cy + d)
+    elif kind == 'enter':
+        p.moveTo(cx + s * 0.45, cy - s * 0.4)
+        p.lineTo(cx + s * 0.45, cy + s * 0.12)
+        p.lineTo(cx - s * 0.45, cy + s * 0.12)
+        p.moveTo(cx - s * 0.22, cy - s * 0.12)
+        p.lineTo(cx - s * 0.46, cy + s * 0.12)
+        p.lineTo(cx - s * 0.22, cy + s * 0.36)
+    elif kind == 'hide':
+        p.addRect(QRectF(cx - s * 0.5, cy - s * 0.48, s, s * 0.58))
+        for row, n in ((-0.32, 5), (-0.16, 5)):
+            for i in range(n):
+                x = cx - s * 0.36 + i * s * 0.18
+                p.addRect(QRectF(x - s * 0.04, cy + row * s - s * 0.035, s * 0.08, s * 0.07))
+        p.moveTo(cx - s * 0.25, cy - s * 0.02)
+        p.lineTo(cx + s * 0.25, cy - s * 0.02)
+        p.moveTo(cx - s * 0.2, cy + s * 0.24)
+        p.lineTo(cx, cy + s * 0.42)
+        p.lineTo(cx + s * 0.2, cy + s * 0.24)
+    elif kind == 'emoji':                           # a smiling face, for the emoji key
+        p.addEllipse(QPointF(cx, cy), s * 0.48, s * 0.48)
+        for ex in (-0.17, 0.17):
+            p.addEllipse(QPointF(cx + ex * s, cy - s * 0.12), s * 0.035, s * 0.05)
+        r = QRectF(cx - s * 0.28, cy - s * 0.22, s * 0.56, s * 0.5)
+        p.arcMoveTo(r, 200)
+        p.arcTo(r, 200, 140)
+    elif kind in ('left', 'right', 'up', 'down'):
+        ang = {'right': (1, 0), 'left': (-1, 0), 'down': (0, 1), 'up': (0, -1)}[kind]
+        ax, ay = ang
+        tip = QPointF(cx + ax * s * 0.4, cy + ay * s * 0.4)
+        p.moveTo(cx - ax * s * 0.4, cy - ay * s * 0.4)
+        p.lineTo(tip)
+        px, py = -ay, ax
+        p.moveTo(tip.x() - ax * s * 0.28 + px * s * 0.26, tip.y() - ay * s * 0.28 + py * s * 0.26)
+        p.lineTo(tip)
+        p.lineTo(tip.x() - ax * s * 0.28 - px * s * 0.26, tip.y() - ay * s * 0.28 - py * s * 0.26)
+    return p
+
+
+def keyboard_icon_pixmap(size=64):
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    qp = QPainter(pm)
+    qp.setRenderHint(QPainter.Antialiasing)
+    qp.setPen(QPen(QColor('#e8e8e8'), size * 0.06))
+    qp.drawPath(icon_path('hide', size / 2.0, size / 2.0, size * 0.8))
+    qp.end()
+    return QIcon(pm)
+
+
+class Popup(QWidget):
+    """The callout above a pressed key, or the accent strip: an override-redirect window that takes no input."""
+
+    def __init__(self, kb):
+        super().__init__(None, Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus
+                         | Qt.WindowTransparentForInput)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.kb = kb
+        self.items = []
+        self.sel = None
+        self.cells = 1
+        self.emoji = False
+
+    def show_at(self, rect_local, items, sel=None, cells=1, emoji=False):
+        self.items, self.sel, self.cells, self.emoji = items, sel, cells, emoji
+        x, y, w, h = rect_local
+        g = self.kb.mapToGlobal(QPoint(int(round(x)), int(round(y))))
+        self.setGeometry(QRect(g.x(), g.y(), int(round(w)), int(round(h))))
+        if not self.isVisible():
+            self.show()
+        self.update()
+
+    def paintEvent(self, ev):
+        st = self.kb.st
+        qp = QPainter(self)
+        qp.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        if self.cells <= 1:                         # callout
+            qp.fillRect(0, 0, w, h, st.accent)
+            qp.setPen(st.on_accent)
+            qp.setFont(self.kb.font_emoji_big if self.emoji else self.kb.font_big)
+            qp.drawText(QRectF(0, 0, w, h), Qt.AlignCenter, self.items[0] if self.items else '')
+            return
+        qp.fillRect(0, 0, w, h, st.picker_bg)
+        cw = w / float(self.cells)
+        qp.setFont(self.kb.font_emoji if self.emoji else self.kb.font_key)
+        for i, t in enumerate(self.items):
+            r = QRectF(i * cw, 0, cw, h)
+            if i == self.sel:
+                qp.fillRect(r, st.accent)
+            qp.setPen(st.on_accent if i == self.sel else st.text)
+            qp.drawText(r, Qt.AlignCenter, t)
+
+
+class Keyboard(QWidget):
+    def __init__(self, x11, cfg, log, test):
+        super().__init__(None, Qt.Window | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus
+                         | Qt.WindowStaysOnTopHint)
+        self.x11, self.cfg, self.log, self.test = x11, cfg, log, test
+        self.setAttribute(Qt.WA_X11NetWmWindowTypeDock)
+        self.setAttribute(Qt.WA_X11DoNotAcceptFocus)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_AcceptTouchEvents)
+        self.setAttribute(Qt.WA_OpaquePaintEvent)
+        self.setWindowTitle('lumia-osk')
+        self.st = self.make_style()
+        log('theme: %s' % self.st.describe())
+        self.inj = Injector(x11, log, test)
+        self.inj.refresh()
+        emoji = load_emoji(log)
+        log('emoji: %d in %d groups, %d recent' % (emoji.count, len(emoji.groups) - 1, len(emoji.recent)))
+        self.engine = Engine(self.inj, self, log, test, bar=cfg.getboolean('bar', True), emoji=emoji)
+        self.callout_win = Popup(self)
+        self.picker_win = Popup(self)
+        self.ticker = QTimer(self)
+        self.ticker.setInterval(30)
+        self.ticker.timeout.connect(self.on_tick)
+        self.publisher = QTimer(self)
+        self.publisher.setSingleShot(True)
+        self.publisher.timeout.connect(self.publish)
+        self.panel = 0
+        self.panel_watch = QTimer(self)         # the panel may come up after the keyboard (test boot 1: 0 px at 55 s)
+        self.panel_watch.setInterval(5000)
+        self.panel_watch.timeout.connect(self.check_panel)
+        self.font_key = QFont('Noto Sans')
+        self.font_small = QFont('Noto Sans')
+        self.font_mid = QFont('Noto Sans')
+        self.font_big = QFont('Noto Sans')
+        self.font_emoji = QFont(EMOJI_FONT)
+        self.font_emoji_tab = QFont(EMOJI_FONT)
+        self.font_emoji_big = QFont(EMOJI_FONT)
+        self.wid = int(self.winId())
+        self.log('window 0x%x: %s' % (self.wid, x11.make_dock(self.wid)))
+        self.screen_ = QApplication.primaryScreen()
+        self.screen_.geometryChanged.connect(self.on_screen)
+        QApplication.instance().primaryScreenChanged.connect(self.on_primary)
+        self.last_active_check = 0.0
+        self.auto_shown = False
+        self.relayout()
+
+    def on_primary(self, screen):
+        try:
+            self.screen_.geometryChanged.disconnect(self.on_screen)
+        except (TypeError, RuntimeError):
+            pass
+        self.screen_ = screen
+        screen.geometryChanged.connect(self.on_screen)
+        self.on_screen()
+
+    # theme ------------------------------------------------------------------------------------------------------
+    def make_style(self):
+        """Dark or light from the desktop's colour scheme (Plasma's platform theme gives Qt its palette), unless the
+        config says theme = dark or light; the accent is the scheme's highlight unless the config sets accent."""
+        theme = self.cfg.get('theme', 'auto').strip().lower()
+        pal = QApplication.palette()
+        dark = pal.color(QPalette.Window).lightness() < 128 if theme not in ('dark', 'light') else theme == 'dark'
+        return Style(dark, self.cfg.get('accent', '').strip() or pal.color(QPalette.Highlight).name())
+
+    def restyle(self, why):
+        st = self.make_style()
+        if st.describe() != self.st.describe():
+            self.st = st
+            self.log('theme: %s (%s)' % (st.describe(), why))
+            self.update()
+            for w in (self.callout_win, self.picker_win):
+                w.update()
+
+    # placement --------------------------------------------------------------------------------------------------
+    def relayout(self):
+        g = self.screen_.geometry()
+        W, H = g.width(), g.height()
+        portrait = H >= W
+        ratio = self.cfg.getfloat('height' if portrait else 'height_landscape', 0.58 if portrait else 0.22)
+        keys_h = min(W * ratio, H * 0.5)
+        bar_h = keys_h / 4.0 * (0.5 if portrait else 0.42) if self.cfg.getboolean('bar', True) else 0
+        self.engine.cancel_all()
+        self.engine.layout(W, keys_h, bar_h)
+        total = int(round(self.engine.h))
+        panel = self.panel = self.x11.bottom_strut_of_others(self.wid)
+        y = g.y() + H - panel - total
+        self.font_key.setPixelSize(max(int(self.engine.row_h * 0.36), 8))
+        self.font_small.setPixelSize(max(int(min(self.engine.row_h * 0.22, keys_h / 4 * 0.22)), 8))
+        self.font_mid.setPixelSize(max(int(self.engine.row_h * 0.28), 8))
+        self.font_big.setPixelSize(max(int(self.engine.row_h * 0.62), 10))
+        self.font_emoji.setPixelSize(max(int(min(self.engine.cell_w, self.engine.row_h) * 0.48), 10))
+        self.font_emoji_tab.setPixelSize(max(int(min((W * 0.7) / len(self.engine.emoji.groups),
+                                                     self.engine.row_h) * 0.36), 8))
+        self.font_emoji_big.setPixelSize(max(int(self.engine.row_h * 0.62), 10))
+        self.setGeometry(g.x(), y, W, total)
+        self.log('layout: screen %dx%d (%s), keyboard %dx%d at y %d above a %d px panel'
+                 % (W, H, 'portrait' if portrait else 'landscape', W, total, y, panel))
+        if self.isVisible():
+            self.set_strut()
+            self.publisher.start(200)
+        self.update()
+
+    def check_panel(self):
+        if self.isVisible() and not self.engine.presses and self.x11.bottom_strut_of_others(self.wid) != self.panel:
+            self.relayout()
+
+    def on_screen(self, *a):
+        self.relayout()
+        QTimer.singleShot(1500, self.relayout)      # the panel's strut settles after the turn
+
+    def set_strut(self):
+        g = self.screen_.geometry()
+        if not self.cfg.getboolean('dock', True):
+            self.x11.delete(self.wid, '_NET_WM_STRUT_PARTIAL')
+            self.x11.delete(self.wid, '_NET_WM_STRUT')
+            self.x11.flush()
+            return
+        bottom = g.y() + g.height() - self.geometry().y()
+        self.x11.set32(self.wid, '_NET_WM_STRUT_PARTIAL', XA_CARDINAL,
+                       [0, 0, 0, bottom, 0, 0, 0, 0, 0, 0, g.x(), g.x() + g.width() - 1])
+        self.x11.set32(self.wid, '_NET_WM_STRUT', XA_CARDINAL, [0, 0, 0, bottom])
+        self.x11.flush()
+
+    def publish(self):
+        """_LUMIA_OSK_RECT on the root window: lumia-touch passes touches that start here straight to X."""
+        if not self.isVisible():
+            return
+        r = self.x11.root_rect(self.wid)
+        self.x11.take_errors()
+        if r:
+            self.x11.set32(self.x11.root, '_LUMIA_OSK_RECT', XA_CARDINAL, [self.wid] + list(r))
+            self.x11.flush()
+            if self.test:
+                self.log('area for lumia-touch: %dx%d at (%d, %d)' % (r[2], r[3], r[0], r[1]))
+
+    def unpublish(self):
+        self.x11.delete(self.x11.root, '_LUMIA_OSK_RECT')
+        self.x11.flush()
+
+    def show_kb(self, why='', auto=False):
+        if self.isVisible():
+            return
+        self.auto_shown = auto                      # auto-show may hide it again when the focus moves on
+        self.restyle('on show')                     # in case a scheme change did not reach us
+        self.x11.make_dock(self.wid)
+        self.relayout()
+        self.set_strut()
+        self.show()
+        self.publisher.start(200)
+        self.panel_watch.start()
+        self.log('shown%s' % (' (%s)' % why if why else ''))
+
+    def hide_kb(self, why=''):
+        if not self.isVisible():
+            return
+        self.auto_shown = False
+        self.engine.cancel_all()
+        self.ticker.stop()
+        self.panel_watch.stop()
+        self.unpublish()
+        super().hide()
+        self.log('hidden%s' % (' (%s)' % why if why else ''))
+
+    def toggle(self, why=''):
+        if self.isVisible():
+            self.hide_kb(why)
+        else:
+            self.show_kb(why)
+
+    def moveEvent(self, ev):
+        if self.isVisible():
+            self.publisher.start(200)
+
+    def resizeEvent(self, ev):
+        if self.isVisible():
+            self.publisher.start(200)
+
+    # engine callbacks -------------------------------------------------------------------------------------------
+    def redraw(self):
+        self.update()
+
+    def redraw_stick(self):
+        self.update(self.stick_square())
+
+    def hide_keyboard(self):                         # the hide key
+        self.hide_kb('hide key')
+
+    def callout(self, key):
+        if key is None or not self.cfg.getboolean('feedback', True):
+            self.callout_win.hide()
+            return
+        kx, ky, kw, kh = key.rect
+        w = kw * 1.35 if kw < self.engine.w * 0.2 else kw
+        h = self.engine.row_h * 1.15
+        x = min(max(kx + kw / 2 - w / 2, 0), self.engine.w - w)
+        self.callout_win.show_at((x, ky - h, w, h), [self.engine.label(key)], emoji=key.kind == 'emoji')
+
+    def picker(self, press):
+        e = self.engine
+        if press is None or e.picker_cells is None:
+            self.picker_win.hide()
+            return
+        left, top, cw, ch, n = e.picker_cells
+        self.picker_win.show_at((left, top, cw * n, ch), [e.alt_text(press.key, i) for i in range(n)], press.pick,
+                                cells=n, emoji=press.key.kind == 'emoji')
+
+    # input ------------------------------------------------------------------------------------------------------
+    def event(self, ev):
+        t = ev.type()
+        if t in (QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd):
+            now = time.monotonic()
+            for tp in ev.touchPoints():
+                st = tp.state()
+                p = tp.pos()
+                if st & Qt.TouchPointPressed:
+                    self.engine.down(tp.id(), p.x(), p.y(), now)
+                elif st & Qt.TouchPointReleased:
+                    self.engine.up(tp.id(), p.x(), p.y(), now)
+                elif st & Qt.TouchPointMoved:
+                    self.engine.move(tp.id(), p.x(), p.y(), now)
+            ev.accept()
+            self.after_input()
+            return True
+        if t == QEvent.TouchCancel:
+            self.engine.cancel_all()
+            self.update()
+            ev.accept()
+            return True
+        if t in (QEvent.ApplicationPaletteChange, QEvent.PaletteChange):    # a new colour scheme (Qt 5 has no
+            QTimer.singleShot(0, lambda: self.restyle('colour scheme changed'))     # ThemeChange: test boot 3)
+        return super().event(ev)
+
+    def mousePressEvent(self, ev):
+        if ev.source() == Qt.MouseEventNotSynthesized and ev.button() == Qt.LeftButton:
+            self.engine.down('mouse', ev.x(), ev.y(), time.monotonic())
+            self.after_input()
+
+    def mouseMoveEvent(self, ev):
+        if ev.source() == Qt.MouseEventNotSynthesized:
+            self.engine.move('mouse', ev.x(), ev.y(), time.monotonic())
+
+    def mouseReleaseEvent(self, ev):
+        if ev.source() == Qt.MouseEventNotSynthesized and ev.button() == Qt.LeftButton:
+            self.engine.up('mouse', ev.x(), ev.y(), time.monotonic())
+            self.after_input()
+
+    def after_input(self):
+        if self.engine.presses and not self.ticker.isActive():
+            self.ticker.start()
+        if self.test:
+            now = time.monotonic()
+            if now - self.last_active_check > 1.0:
+                self.last_active_check = now
+                if self.x11.active_window() == self.wid:
+                    self.log('PROBLEM: the keyboard window has the focus (keys would go to itself)')
+
+    def on_tick(self):
+        if not self.engine.tick(time.monotonic()) and not self.engine.presses:
+            self.ticker.stop()
+
+    # painting ---------------------------------------------------------------------------------------------------
+    def paintEvent(self, ev):
+        e, st = self.engine, self.st
+        qp = QPainter(self)
+        qp.setRenderHint(QPainter.Antialiasing)
+        qp.fillRect(self.rect(), st.bg)
+        pressed = {id(p.key) for p in e.presses.values() if p.mode == 'key' or (p.mode == 'stick' and not p.live)}
+        gap = max(round(e.w * 0.004), 2)
+        if e.use_bar:
+            qp.fillRect(QRectF(0, 0, e.w, e.bar_h), st.bar)
+        grid = QRectF(gap, e.bar_h + gap, e.w - 2 * gap, e.row_h * 3 - 2 * gap)
+        if e.page == 'emoji':                       # the emoji grid is one panel, as on Windows 10 Mobile
+            qp.fillRect(grid, st.key)
+        for k in e.keys():
+            kx, ky, kw, kh = k.rect
+            r = QRectF(kx + gap, ky + gap, kw - 2 * gap, kh - 2 * gap)
+            if not r.intersects(QRectF(ev.rect())):
+                continue
+            on = (id(k) in pressed or (k.kind in ('ctrl', 'alt') and e.mods[k.kind])
+                  or (k.kind == 'shift' and e.shift == 'caps'))
+            if k.kind != 'emoji' or on:
+                fill = st.accent if on else st.bar if k.bar else st.key if k.kind in ('char', 'space') else st.fn
+                qp.fillRect(r, fill)
+            self.draw_label(qp, k, r, st.on_accent if on else st.text)
+        if e.page == 'emoji':
+            self.draw_emoji_extras(qp, grid)
+        self.draw_stick(qp)
+
+    def draw_emoji_extras(self, qp, grid):
+        """Where in the group the grid is (a thin accent line along its bottom), or a note when it is empty."""
+        e, st = self.engine, self.st
+        ents = e.emoji.groups[e.emoji_cat][2]
+        if not ents:
+            qp.setPen(st.dim)
+            qp.setFont(self.font_mid)
+            note = ('Emoji you use show here' if e.emoji_cat == 0 and e.emoji.count else
+                    'No emoji list on this system (extras/README.md)')
+            qp.drawText(grid, Qt.AlignCenter, note)
+            return
+        n = e.emoji_npages(e.emoji_cat)
+        if n > 1:
+            h = max(e.row_h * 0.03, 3.0)
+            qp.fillRect(QRectF(grid.left() + grid.width() * e.emoji_pg / n, grid.bottom() - h, grid.width() / n, h),
+                        st.accent)
+
+    STICK_ARM = 0.45                # chevron tip distance from the dot, in row heights
+    STICK_CHEV = 0.10               # chevron arm length
+
+    def stick_square(self):
+        """The dot's square, all that changes while the stick is used (for a partial repaint)."""
+        cx, cy = self.engine.stick_c
+        r = self.engine.row_h * (self.STICK_ARM + self.STICK_CHEV + 0.08)
+        return QRect(int(cx - r), int(cy - r), int(2 * r) + 2, int(2 * r) + 2)
+
+    def draw_stick(self, qp):
+        """The cursor stick: an accent dot in a ring of the gap colour, where four keys meet. While it moves the
+        caret: right-angled chevrons on its four sides, and the side it moves to as an accent arrow from the dot to
+        that chevron (only the four directions, as on Windows 10 Mobile)."""
+        e, st = self.engine, self.st
+        if not e.stick_on_page():
+            return
+        cx, cy = e.stick_c
+        rh = e.row_h
+        live = e.stick_press()
+        c = QPointF(cx, cy)
+        qp.setPen(Qt.NoPen)
+        qp.setBrush(st.bg)
+        qp.drawEllipse(c, rh * 0.15, rh * 0.15)
+        qp.setBrush(st.accent)
+        r = rh * (0.085 if live else 0.065)
+        qp.drawEllipse(c, r, r)
+        qp.setBrush(Qt.NoBrush)
+        if live is None:
+            return
+        d, s = rh * self.STICK_ARM, rh * self.STICK_CHEV
+        dirs = {'right': (1, 0), 'left': (-1, 0), 'down': (0, 1), 'up': (0, -1)}
+        on = dirs.get(live.sdir)
+        if on is not None:
+            pen = QPen(st.accent, max(rh * 0.035, 3.0))
+            pen.setCapStyle(Qt.FlatCap)
+            qp.setPen(pen)
+            qp.drawLine(c, QPointF(cx + on[0] * (d - s * 0.2), cy + on[1] * (d - s * 0.2)))
+        for ax, ay in dirs.values():
+            pen = QPen(st.accent if (ax, ay) == on else st.text,
+                       max(rh * (0.035 if (ax, ay) == on else 0.025), 2.0))
+            pen.setJoinStyle(Qt.MiterJoin)
+            pen.setCapStyle(Qt.SquareCap)
+            qp.setPen(pen)
+            tx, ty = cx + ax * d, cy + ay * d
+            px, py = -ay, ax
+            path = QPainterPath()
+            path.moveTo(tx - ax * s + px * s, ty - ay * s + py * s)
+            path.lineTo(tx, ty)
+            path.lineTo(tx - ax * s - px * s, ty - ay * s - py * s)
+            qp.drawPath(path)
+
+    def draw_label(self, qp, k, r, fg):
+        e, st = self.engine, self.st
+        cx, cy = r.center().x(), r.center().y()
+        s = min(r.width(), r.height()) * 0.42
+        pen = QPen(fg, max(s * 0.07, 1.5))
+        pen.setJoinStyle(Qt.MiterJoin)
+        qp.setPen(pen)
+        if k.kind == 'char':
+            qp.setFont(self.font_key)
+            qp.drawText(r, Qt.AlignCenter, e.label(k))
+        elif k.kind == 'space':
+            qp.setPen(st.dim if fg == st.text else fg)
+            qp.setFont(self.font_small)
+            qp.drawText(r, Qt.AlignCenter, 'English')
+        elif k.kind == 'emoji':
+            if k.lower:
+                qp.setFont(self.font_emoji)
+                qp.drawText(r, Qt.AlignCenter, k.lower)
+        elif k.kind == 'group':
+            qp.setFont(self.font_emoji_tab)
+            qp.drawText(r, Qt.AlignCenter, e.emoji.groups[k.arg][1])
+            if k.arg == e.emoji_cat:                # the group shown: an accent bar under its icon
+                h = max(r.height() * 0.06, 3.0)
+                qp.fillRect(QRectF(r.left() + r.width() * 0.2, r.bottom() - h, r.width() * 0.6, h), st.accent)
+        elif k.kind == 'page' and k.arg == 'emoji':
+            qp.drawPath(icon_path('emoji', cx, cy, s))
+        elif k.kind == 'page':
+            qp.setFont(self.font_mid)
+            label = PAGE_LABEL[k.arg] if e.page == 'alpha' or k.arg == 'alpha' else ('1/2' if e.page == 'sym1'
+                                                                                     else '2/2')
+            qp.drawText(r, Qt.AlignCenter, label)
+        elif k.kind in ('esc', 'tab', 'ctrl', 'alt'):
+            qp.setFont(self.font_mid)
+            qp.drawText(r, Qt.AlignCenter, {'esc': 'Esc', 'tab': 'Tab', 'ctrl': 'Ctrl', 'alt': 'Alt'}[k.kind])
+        else:
+            path = icon_path(k.kind, cx, cy, s * (0.8 if k.bar else 1.0))
+            if k.kind == 'shift' and e.shift != 'off':
+                qp.fillPath(path, fg)
+                if e.shift == 'caps':
+                    qp.fillRect(QRectF(cx - s * 0.2, cy + s * 0.55, s * 0.4, s * 0.09), fg)
+            qp.drawPath(path)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Auto-show: the keyboard shows itself when a text field or terminal takes the focus after a touch (not after a mouse
+# click, and not while a hardware keyboard is attached).
+
+KEY_Q, KEY_ENTER, KEY_A, KEY_Z, KEY_SPACE = 16, 28, 30, 44, 57
+
+
+def hardware_keyboards(text=None):
+    """Names of the attached keyboards that can type (letters, space and enter), from /proc/bus/input/devices. The
+    phone's own buttons (power, volume) and the touchscreen have no letter keys."""
+    if text is None:
+        try:
+            with open('/proc/bus/input/devices') as f:
+                text = f.read()
+        except OSError:
+            return []
+    bits = ctypes.sizeof(ctypes.c_long) * 8         # the kernel prints the bitmap in longs, highest first
+    found = []
+    for block in text.split('\n\n'):
+        name, words = '', None
+        for line in block.splitlines():
+            if line.startswith('N: Name='):
+                name = line[8:].strip().strip('"')
+            elif line.startswith('B: KEY='):
+                try:
+                    words = [int(w, 16) for w in reversed(line[7:].split())]
+                except ValueError:
+                    words = None
+        if not words:
+            continue
+
+        def has(code):
+            i, b = divmod(code, bits)
+            return i < len(words) and (words[i] >> b) & 1
+
+        if all(has(c) for c in (KEY_Q, KEY_A, KEY_Z, KEY_SPACE, KEY_ENTER)):
+            found.append(name)
+    return found
+
+
+def autoshow_decision(keyboards, xi_ok, last_kind, age):
+    """(show, why) for a text field that just took the focus."""
+    if keyboards:
+        return False, 'a hardware keyboard is attached (%s)' % keyboards[0]
+    if not xi_ok:
+        return True, 'XInput 2 not available, so touch and mouse cannot be told apart'
+    if last_kind == 'touch' and age <= AUTOSHOW_TOUCH_S:
+        return True, 'after a touch'
+    if last_kind == 'mouse':
+        return False, 'after a mouse click'
+    return False, 'no touch in the last %d s' % AUTOSHOW_TOUCH_S
+
+
+class XGenericEventCookie(ctypes.Structure):
+    _fields_ = [('type', ctypes.c_int), ('serial', ctypes.c_ulong), ('send_event', ctypes.c_int),
+                ('display', ctypes.c_void_p), ('extension', ctypes.c_int), ('evtype', ctypes.c_int),
+                ('cookie', ctypes.c_uint), ('data', ctypes.c_void_p)]
+
+
+class XIRawEvent(ctypes.Structure):                 # the start of it: what we read
+    _fields_ = [('type', ctypes.c_int), ('serial', ctypes.c_ulong), ('send_event', ctypes.c_int),
+                ('display', ctypes.c_void_p), ('extension', ctypes.c_int), ('evtype', ctypes.c_int),
+                ('time', ctypes.c_ulong), ('deviceid', ctypes.c_int), ('sourceid', ctypes.c_int),
+                ('detail', ctypes.c_int), ('flags', ctypes.c_int)]
+
+
+class XIEventMask(ctypes.Structure):
+    _fields_ = [('deviceid', ctypes.c_int), ('mask_len', ctypes.c_int), ('mask', ctypes.POINTER(ctypes.c_ubyte))]
+
+
+class XIAnyClassInfo(ctypes.Structure):
+    _fields_ = [('type', ctypes.c_int), ('sourceid', ctypes.c_int)]
+
+
+class XITouchClassInfo(ctypes.Structure):
+    _fields_ = [('type', ctypes.c_int), ('sourceid', ctypes.c_int), ('mode', ctypes.c_int),
+                ('num_touches', ctypes.c_int)]
+
+
+class XIDeviceInfo(ctypes.Structure):
+    _fields_ = [('deviceid', ctypes.c_int), ('name', ctypes.c_char_p), ('use', ctypes.c_int),
+                ('attachment', ctypes.c_int), ('enabled', ctypes.c_int), ('num_classes', ctypes.c_int),
+                ('classes', ctypes.POINTER(ctypes.POINTER(XIAnyClassInfo)))]
+
+
+GENERIC_EVENT = 35
+XI_HIERARCHY_CHANGED, XI_RAW_BUTTON_PRESS, XI_RAW_TOUCH_BEGIN = 11, 15, 22
+XI_TOUCH_CLASS, XI_DIRECT_TOUCH = 8, 1
+XI_MASTER_POINTER, XI_MASTER_KEYBOARD = 1, 2
+
+
+class InputWatch:
+    """Whether the last press came from a touchscreen or a mouse: XInput 2 raw events (button press, touch begin) on
+    lumia-osk's own X connection, from every device; each device is looked up once (a direct-touch device = touch;
+    XTEST devices, which lumia-touch's right-click and our own keys use, are left out)."""
+
+    def __init__(self, x11, log, test):
+        self.x11, self.log, self.test = x11, log, test
+        self.ok = False
+        self.fd = -1
+        self.kind, self.t = None, 0.0
+        self.devices = {}               # device id -> (kind, name)
+        try:
+            self._setup()
+        except (OSError, AttributeError) as e:
+            log('input watch: not available (%s): auto-show cannot tell touch from mouse' % e)
+
+    def _setup(self):
+        c = ctypes
+        P = c.POINTER
+        x = self.x11.x
+        self.xi = xi = c.CDLL('libXi.so.6')
+        x.XQueryExtension.argtypes = [c.c_void_p, c.c_char_p, P(c.c_int), P(c.c_int), P(c.c_int)]
+        x.XConnectionNumber.argtypes = [c.c_void_p]
+        x.XPending.argtypes = [c.c_void_p]
+        x.XNextEvent.argtypes = [c.c_void_p, c.c_void_p]
+        x.XGetEventData.argtypes = [c.c_void_p, c.c_void_p]
+        x.XFreeEventData.argtypes = [c.c_void_p, c.c_void_p]
+        xi.XIQueryVersion.argtypes = [c.c_void_p, P(c.c_int), P(c.c_int)]
+        xi.XISelectEvents.argtypes = [c.c_void_p, c.c_ulong, P(XIEventMask), c.c_int]
+        xi.XIQueryDevice.restype = P(XIDeviceInfo)
+        xi.XIQueryDevice.argtypes = [c.c_void_p, c.c_int, P(c.c_int)]
+        xi.XIFreeDeviceInfo.argtypes = [P(XIDeviceInfo)]
+        dpy = self.x11.dpy
+        op, ev, err = c.c_int(), c.c_int(), c.c_int()
+        if not x.XQueryExtension(dpy, b'XInputExtension', c.byref(op), c.byref(ev), c.byref(err)):
+            raise OSError('X has no XInput extension')
+        self.opcode = op.value
+        major, minor = c.c_int(2), c.c_int(2)
+        if xi.XIQueryVersion(dpy, c.byref(major), c.byref(minor)) != 0 or (major.value, minor.value) < (2, 2):
+            raise OSError('XInput %d.%d, 2.2 needed' % (major.value, minor.value))
+        bits = (c.c_ubyte * 4)()
+        for b in (XI_HIERARCHY_CHANGED, XI_RAW_BUTTON_PRESS, XI_RAW_TOUCH_BEGIN):
+            bits[b // 8] |= 1 << (b % 8)
+        mask = XIEventMask(0, 4, c.cast(bits, P(c.c_ubyte)))       # 0 = XIAllDevices
+        xi.XISelectEvents(dpy, self.x11.root, c.byref(mask), 1)
+        err = self.x11.take_errors()
+        if err:
+            raise OSError('XISelectEvents: X errors %s' % err)
+        self.ev = (c.c_long * 24)()                 # an XEvent
+        self.cookie = XGenericEventCookie.from_buffer(self.ev)
+        self.fd = x.XConnectionNumber(dpy)
+        self.ok = True
+        self.log('input watch: XInput %d.%d raw events (touch or mouse, for auto-show)' % (major.value, minor.value))
+
+    def classify(self, dev):
+        c = ctypes
+        n = c.c_int()
+        info = self.xi.XIQueryDevice(self.x11.dpy, dev, c.byref(n))
+        if not info:
+            self.x11.take_errors()
+            return 'gone', '?'
+        try:
+            if n.value < 1:
+                return 'gone', '?'
+            d = info[0]
+            name = (d.name or b'').decode('utf-8', 'replace')
+            if d.use in (XI_MASTER_POINTER, XI_MASTER_KEYBOARD):
+                return 'master', name
+            if 'XTEST' in name:
+                return 'xtest', name
+            for i in range(d.num_classes):
+                ci = d.classes[i]
+                if ci.contents.type == XI_TOUCH_CLASS:
+                    if c.cast(ci, c.POINTER(XITouchClassInfo)).contents.mode == XI_DIRECT_TOUCH:
+                        return 'touch', name
+            return 'mouse', name
+        finally:
+            self.xi.XIFreeDeviceInfo(info)
+
+    def drain(self):
+        """Read every event waiting on our X connection (also those Xlib queued during our other requests)."""
+        if not self.ok:
+            return
+        x, dpy = self.x11.x, self.x11.dpy
+        cp = ctypes.byref(self.cookie)
+        while x.XPending(dpy):
+            x.XNextEvent(dpy, self.ev)
+            if self.cookie.type != GENERIC_EVENT or self.cookie.extension != self.opcode:
+                continue
+            if not x.XGetEventData(dpy, cp):
+                continue
+            try:
+                if self.cookie.evtype == XI_HIERARCHY_CHANGED:
+                    self.devices.clear()            # plugged or unplugged: ids may be reused
+                elif self.cookie.evtype in (XI_RAW_BUTTON_PRESS, XI_RAW_TOUCH_BEGIN):
+                    r = ctypes.cast(self.cookie.data, ctypes.POINTER(XIRawEvent)).contents
+                    self.press(r.sourceid or r.deviceid)
+            finally:
+                x.XFreeEventData(dpy, cp)
+
+    def press(self, dev):
+        hit = self.devices.get(dev)
+        if hit is None:
+            hit = self.devices[dev] = self.classify(dev)
+            if self.test:
+                self.log('input watch: device %d "%s" is %s' % (dev, hit[1], hit[0]))
+        kind = hit[0]
+        if kind in ('touch', 'mouse'):
+            if self.test and kind != self.kind:
+                self.log('input watch: now %s' % kind)
+            self.kind, self.t = kind, time.monotonic()
+
+
+class AutoShow:
+    """AT-SPI focus events: a text field or terminal took the focus -> show (if autoshow_decision agrees); something
+    else took it -> hide, if we were the ones who showed the keyboard. Both happen only once the focus has stayed put
+    for AUTOSHOW_SETTLE_S, and the last focus change wins: on test boot 5 the focus passed through a text field on its
+    way elsewhere three times (System Settings, Firefox), and the keyboard flashed up for 0.1 s each time."""
+
+    def __init__(self, kb, watch, log, test, timer=None):
+        self.kb, self.watch, self.log, self.test = kb, watch, log, test
+        self.listener = None
+        self.keyboards = hardware_keyboards
+        self.pending = None                         # ('show' | 'hide', why): what the last focus change asks for
+        if timer is None:
+            timer = QTimer()
+            timer.setSingleShot(True)
+            timer.setInterval(int(AUTOSHOW_SETTLE_S * 1000))
+        self.timer = timer
+        timer.timeout.connect(self.apply)
+
+    def start(self, qt_reports):
+        try:
+            import gi
+            gi.require_version('Atspi', '2.0')
+            from gi.repository import Atspi, Gio, GLib
+        except Exception as e:
+            self.log('autoshow: AT-SPI not available (%s)' % e)
+            return False
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            bus.call_sync('org.a11y.Bus', '/org/a11y/bus', 'org.freedesktop.DBus.Properties', 'Set',
+                          GLib.Variant('(ssv)', ('org.a11y.Status', 'IsEnabled', GLib.Variant('b', True))),
+                          None, Gio.DBusCallFlags.NONE, 3000, None)
+            Atspi.init()
+            self.Atspi = Atspi
+            try:            # an app that does not answer must not stall the keyboard; by default an app gets no time
+                Atspi.set_timeout(ATSPI_TIMEOUT_MS, -1)     # limit for its first 15 s (D-Bus then waits 25 s)
+            except Exception as e:
+                self.log('autoshow: could not set the AT-SPI timeout (%s)' % e)
+            self.text_roles = {getattr(Atspi.Role, n) for n in ('TERMINAL', 'ENTRY', 'PASSWORD_TEXT', 'EDITBAR')
+                               if hasattr(Atspi.Role, n)}
+            self.listener = Atspi.EventListener.new(self.on_event)
+            self.listener.register('object:state-changed:focused')
+        except Exception as e:
+            self.log('autoshow: could not start (%s)' % e)
+            return False
+        self.log('autoshow: on (accessibility bus enabled; Qt apps report focus: %s)'
+                 % ('yes, QT_LINUX_ACCESSIBILITY_ALWAYS_ON is set in the session' if qt_reports else
+                    'NO, QT_LINUX_ACCESSIBILITY_ALWAYS_ON is not set in the session (only GTK apps and Firefox)'))
+        return True
+
+    def is_text(self, acc):
+        A = self.Atspi
+        states = acc.get_state_set()
+        if states.contains(A.StateType.EDITABLE):
+            ro = getattr(A.StateType, 'READ_ONLY', None)
+            return ro is None or not states.contains(ro)
+        return acc.get_role() in self.text_roles
+
+    def on_event(self, ev):
+        try:
+            if not ev.detail1:
+                return
+            acc = ev.source
+            text = self.is_text(acc)
+            what = None
+            if self.test:                           # role and app only: shows what a field that should count is
+                try:
+                    what = '%s in %s' % (acc.get_role_name(), acc.get_application().get_name())
+                except Exception:
+                    what = 'text' if text else 'something'
+            self.focus(text, what)
+        except Exception as e:
+            self.log('autoshow: event error %s' % e)
+
+    def focus(self, text, what=None):
+        """A focus change: note what it asks for, and (re)start the settle timer; apply() acts on it."""
+        if text and self.kb.isVisible():
+            want = ('show', None)                   # stays shown (and a hide still pending is off)
+        elif text:
+            self.watch.drain()
+            show, why = autoshow_decision(self.keyboards(), self.watch.ok, self.watch.kind,
+                                          time.monotonic() - self.watch.t)
+            if self.test:
+                self.log('autoshow: %s took the focus: %s (%s)' % (what, 'show' if show else 'stay hidden', why))
+            want = ('show', 'a text field took the focus %s' % why) if show else None
+        else:
+            if self.test:
+                self.log('autoshow: %s took the focus (not text)' % what)
+            want = ('hide', 'the focus left the text field')
+        if self.test and self.pending and self.pending[0] == 'show' and not self.kb.isVisible() \
+                and (want is None or want[0] != 'show'):
+            self.log('autoshow: show called off: the focus moved on within %.2f s' % AUTOSHOW_SETTLE_S)
+        self.pending = want
+        self.timer.start()
+
+    def apply(self):
+        want, self.pending = self.pending, None
+        if want is None:
+            return
+        if want[0] == 'show':
+            if not self.kb.isVisible():
+                self.kb.show_kb(want[1], auto=True)
+        elif self.kb.auto_shown and self.kb.isVisible():
+            self.kb.hide_kb(want[1])
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+
+def make_logger(test):
+    import syslog
+    syslog.openlog('lumia-osk', syslog.LOG_PID, syslog.LOG_USER)
+
+    def log(msg):
+        syslog.syslog(syslog.LOG_INFO, msg)
+        if sys.stderr.isatty():         # not under the session: there stderr goes to the journal too (twice)
+            sys.stderr.write('lumia-osk: %s\n' % msg)
+    return log
+
+
+def log_errors(log):
+    """Python errors into our log, where the test log finds them. Without this, an error in a Qt callback (a paint, an
+    event) makes PyQt5 abort the whole keyboard with the traceback only on stderr: test boot 3 lost the keyboard that
+    way. With a hook set, PyQt5 calls it instead and the keyboard carries on. The same error is logged in full once,
+    then counted."""
+    seen = {}
+
+    def hook(t, v, tb):
+        frames = traceback.extract_tb(tb)
+        where = (t.__name__, frames[-1].lineno if frames else 0)
+        seen[where] = n = seen.get(where, 0) + 1
+        if n == 1:
+            for line in ''.join(traceback.format_exception(t, v, tb)).rstrip().splitlines():
+                log('error: ' + line)
+        elif n in (10, 100, 1000) or n % 10000 == 0:
+            log('error: %s at line %d again (%d times)' % (where[0], where[1], n))
+    sys.excepthook = hook
+
+
+def read_mode():
+    try:
+        with open(MODE_FILE) as f:
+            return f.read().strip()
+    except OSError:
+        return 'normal'
+
+
+def pid_file():
+    d = os.environ.get('XDG_RUNTIME_DIR') or '/tmp'
+    return os.path.join(d, 'lumia-osk-%d.pid' % os.getuid() if d == '/tmp' else 'lumia-osk.pid')
+
+
+def running_pid():
+    try:
+        with open(pid_file()) as f:
+            pid = int(f.read().strip())
+        with open('/proc/%d/cmdline' % pid, 'rb') as f:
+            if b'lumia-osk' in f.read() and pid != os.getpid():
+                return pid
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def load_config():
+    cp = configparser.ConfigParser()
+    cp.read(os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'lumia-osk.conf'))
+    if not cp.has_section('keyboard'):
+        cp.add_section('keyboard')
+    return cp['keyboard']
+
+
+def run(argv):
+    mode = read_mode()
+    test = mode == 'test'
+    log = make_logger(test)
+    log_errors(log)
+    cmd = argv[0] if argv else 'run'
+    pid = running_pid()
+    if pid:
+        if cmd in ('toggle', 'show'):
+            os.kill(pid, signal.SIGUSR1 if cmd == 'toggle' else signal.SIGUSR2)
+        elif cmd == 'hide':
+            os.kill(pid, signal.SIGHUP)
+        return 0
+    if cmd == 'hide':
+        return 0
+    if mode == 'off':
+        log('off for this boot (D:\\linux\\noosk.flag)')
+        return 0
+    if not os.environ.get('DISPLAY'):
+        log('no X display: not started')
+        return 3
+    with open(pid_file(), 'w') as f:
+        f.write('%d\n' % os.getpid())
+
+    # Our own pixel sizes: the session scales Qt apps 2x (QT_SCALE_FACTOR=2); the keyboard sizes itself to the screen.
+    # The session's accessibility switch (lumia-osk.sh) is for the apps; the keyboard itself has nothing to report.
+    qt_reports = os.environ.pop('QT_LINUX_ACCESSIBILITY_ALWAYS_ON', '') == '1'
+    os.environ['QT_SCALE_FACTOR'] = '1'
+    os.environ['QT_AUTO_SCREEN_SCALE_FACTOR'] = '0'
+    os.environ.pop('QT_SCREEN_SCALE_FACTORS', None)
+    os.environ['QT_QPA_PLATFORM'] = 'xcb'
+    app = QApplication([sys.argv[0]])
+    app.setQuitOnLastWindowClosed(False)
+    app.setApplicationName('lumia-osk')
+    app.setDesktopFileName('lumia-osk')
+    cfg = load_config()
+    log('lumia-osk %s start (pid %d%s), DISPLAY=%s' % (VERSION, os.getpid(), ', test mode' if test else '',
+                                                       os.environ.get('DISPLAY')))
+    try:
+        x11 = X11(log)
+    except OSError as e:
+        log('X: %s: not started' % e)
+        return 3
+    kb = Keyboard(x11, cfg, log, test)
+
+    # signals: SIGUSR1 toggle, SIGUSR2 show, SIGHUP hide, SIGTERM / SIGINT quit; through a socket so Qt wakes up
+    rsock, wsock = socket.socketpair()
+    rsock.setblocking(False)
+    wsock.setblocking(False)
+    signal.set_wakeup_fd(wsock.fileno())
+    for s in (signal.SIGUSR1, signal.SIGUSR2, signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, lambda *a: None)
+    notifier = QSocketNotifier(rsock.fileno(), QSocketNotifier.Read)
+
+    def on_signal():
+        try:
+            data = rsock.recv(64)
+        except OSError:
+            return
+        for b in data:
+            if b == signal.SIGUSR1:
+                kb.toggle('lumia-osk toggle')
+            elif b == signal.SIGUSR2:
+                kb.show_kb('lumia-osk show')
+            elif b == signal.SIGHUP:
+                kb.hide_kb('lumia-osk hide')
+            elif b in (signal.SIGTERM, signal.SIGINT):
+                app.quit()
+    notifier.activated.connect(on_signal)
+
+    tray_state = {'tray': None, 'tries': 0}
+
+    def make_tray():
+        if not QSystemTrayIcon.isSystemTrayAvailable() and tray_state['tries'] < 30:
+            tray_state['tries'] += 1
+            QTimer.singleShot(2000, make_tray)
+            return
+        icon = QIcon.fromTheme('input-keyboard-virtual', QIcon.fromTheme('input-keyboard', keyboard_icon_pixmap()))
+        tray = QSystemTrayIcon(icon, app)
+        tray.setToolTip('On-screen keyboard')
+        menu = QMenu()
+        act = QAction('Show or hide the keyboard', menu)
+        act.triggered.connect(lambda: kb.toggle('tray menu'))
+        menu.addAction(act)
+        tray.setContextMenu(menu)
+        tray.activated.connect(lambda reason: kb.toggle('tray icon') if reason in (
+            QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick) else None)
+        tray.show()
+        tray_state['tray'], tray_state['menu'] = tray, menu
+        log('tray icon %s (system tray available: %s)' % ('shown' if tray.isVisible() else 'NOT shown',
+                                                         QSystemTrayIcon.isSystemTrayAvailable()))
+    make_tray()
+
+    auto = watch_notifier = None
+    if cfg.getboolean('autoshow', True):
+        watch = InputWatch(x11, log, test)
+        if watch.ok:
+            watch_notifier = QSocketNotifier(watch.fd, QSocketNotifier.Read)
+            watch_notifier.activated.connect(lambda *a: watch.drain())
+        kbds = hardware_keyboards()
+        if kbds:
+            log('autoshow: hardware keyboard attached (%s): the keyboard will not show itself' % ', '.join(kbds))
+        auto = AutoShow(kb, watch, log, test)
+        auto.start(qt_reports)
+    if cmd in ('show', 'toggle') or cfg.get('start', 'hidden') == 'shown':   # test mode too: auto-show is tested
+        kb.show_kb('start')
+    rc = app.exec_()
+    kb.unpublish()
+    kb.inj.restore()
+    try:
+        os.unlink(pid_file())
+    except OSError:
+        pass
+    log('stopped (rc=%d)' % rc)
+    return rc
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Self-test of the key logic (no Qt, no X): lumia-osk --selftest
+
+def selftest():
+    typed = []
+
+    class Out:
+        def char(self, ch, mods=()):
+            typed.append(('+'.join(mods) + '+' if mods else '') + ch)
+
+        def key(self, name, mods=()):
+            typed.append('<%s%s>' % ('+'.join(mods) + '+' if mods else '', name))
+
+        def text(self, s, mods=()):
+            typed.append(s)
+
+    class UI:
+        def __init__(self):
+            self.picks = []
+
+        def redraw(self):
+            pass
+
+        def redraw_stick(self):
+            pass
+
+        def callout(self, k):
+            pass
+
+        def picker(self, p):
+            self.picks.append(None if p is None else p.pick)
+
+        def hide_keyboard(self):
+            typed.append('<hidden>')
+
+    ui = UI()
+    e = Engine(Out(), ui, lambda m: None, test=False)
+    e.layout(1440, 835, 104)
+    fails = []
+
+    def center(kind, lower=None, page=None):
+        for k in e.pages[page or e.page] + e.bar_keys:
+            if k.kind == kind and (lower is None or k.lower == lower):
+                x, y, w, h = k.rect
+                return x + w / 2, y + h / 2
+        raise KeyError((kind, lower))
+
+    def tap(kind, lower=None, t=0.0, tid=1):
+        x, y = center(kind, lower)
+        e.down(tid, x, y, t)
+        e.up(tid, x, y, t + 0.08)
+
+    def check(name, want):
+        got = ''.join(typed)
+        if got != want:
+            fails.append('%s: typed %r, want %r' % (name, got, want))
+        del typed[:]
+
+    # every key of every page is hit at its own centre, and the pages tile their rows
+    for page, keys in e.pages.items():
+        e.page = page
+        for k in keys:
+            x, y, w, h = k.rect
+            if e.hit(x + w / 2, y + h / 2) is not k:
+                fails.append('%s: %s not hit at its centre' % (page, k))
+        for t, b in ROWS:
+            row = sorted((k for k in keys if k.t == t), key=lambda k: k.l)
+            for a, c in zip(row, row[1:]):
+                if abs(a.r - c.l) > 1e-9:
+                    fails.append('%s row %.2f: gap or overlap at %.3f' % (page, t, a.r))
+    e.page = 'alpha'
+    for c in 'hello':
+        tap('char', c)
+    check('letters', 'hello')
+    tap('shift')
+    for c in 'ab':
+        tap('char', c)
+    check('shift once', 'Ab')
+    tap('shift', t=1.0)
+    tap('shift', t=1.2)
+    for c in 'ab':
+        tap('char', c)
+    check('caps lock', 'AB')
+    tap('shift', t=3.0)
+    tap('char', 'a')
+    check('caps off', 'a')
+    tap('shift', t=5.0)
+    tap('shift', t=6.0)
+    tap('char', 'a')
+    check('slow second tap = off', 'a')
+    # long press e: accent strip, slide to the second choice (é), lift
+    x, y = center('char', 'e')
+    e.down(1, x, y, 10.0)
+    e.tick(10.2)
+    if e.picker_cells is not None:
+        fails.append('picker opened too early')
+    e.tick(10.5)
+    if e.picker_cells is None:
+        fails.append('picker did not open')
+    else:
+        left, top, cw, ch, n = e.picker_cells
+        e.move(1, left + cw * 1.5, top + ch / 2, 10.6)
+        e.up(1, left + cw * 1.5, top + ch / 2, 10.7)
+    check('accent', 'é')
+    # long press, lift far below: nothing
+    e.down(1, x, y, 20.0)
+    e.tick(20.5)
+    e.up(1, x, y + 5 * e.row_h, 20.7)
+    check('accent cancelled', '')
+    # roll-over: second finger types the first key at once
+    xa, ya = center('char', 'a')
+    xs, ys = center('char', 's')
+    e.down(1, xa, ya, 30.0)
+    e.down(2, xs, ys, 30.05)
+    e.up(1, xa, ya, 30.1)
+    e.up(2, xs, ys, 30.15)
+    check('rollover', 'as')
+    # slide from q to w types w
+    xq, yq = center('char', 'q')
+    xw, yw = center('char', 'w')
+    e.down(1, xq, yq, 40.0)
+    e.move(1, xw, yw, 40.05)
+    e.up(1, xw, yw, 40.1)
+    check('slide', 'w')
+    # backspace repeats
+    xb, yb = center('back')
+    e.down(1, xb, yb, 50.0)
+    t = 50.0
+    while t < 50.0 + REPEAT_DELAY_S + 3 * REPEAT_EVERY_S + 0.01:
+        t += 0.03
+        e.tick(t)
+    e.up(1, xb, yb, t)
+    if typed.count('<back>') < 4:
+        fails.append('backspace repeat: %r' % typed)
+    del typed[:]
+    # space caret mode
+    xsp, ysp = center('space')
+    e.down(1, xsp, ysp, 60.0)
+    e.move(1, xsp + e.w * 0.13, ysp, 60.1)
+    e.up(1, xsp + e.w * 0.13, ysp, 60.2)
+    check('caret', '<right><right><right>')
+    tap('space')
+    check('space', ' ')
+    # pages
+    tap('page')
+    tap('char', '$')
+    tap('page')                 # the 1/2 key on sym1 goes to sym2
+    tap('char', '€')
+    tap('char', '1')
+    check('symbols', '$€1')
+    for k in e.pages[e.page]:
+        if k.kind == 'page' and k.arg == 'alpha':
+            x, y, w, h = k.rect
+            e.down(1, x + w / 2, y + h / 2, 70.0)
+            e.up(1, x + w / 2, y + h / 2, 70.1)
+    if e.page != 'alpha':
+        fails.append('abc did not return to letters (page %s)' % e.page)
+    # Ctrl from the bar applies once
+    tap('ctrl')
+    tap('char', 'c')
+    tap('char', 'c')
+    check('ctrl once', 'ctrl+cc')
+    tap('enter')
+    tap('hide')
+    check('enter, hide', '<enter><hidden>')
+    # cursor stick: a tap on the dot types the key under the finger (z, up and left of the dot's centre)
+    cx, cy = e.stick_c
+    e.down(1, cx - 5, cy - 5, 80.0)
+    e.up(1, cx - 5, cy - 5, 80.08)
+    check('stick tap = the key under it', 'z')
+    e.down(1, cx, cy, 90.0)
+    e.move(1, cx + e.row_h * 0.2, cy, 90.02)
+    check('stick dead zone', '')
+    e.move(1, cx + e.row_h * 0.5, cy, 90.05)
+    check('stick: first step at once', '<right>')
+    e.tick(90.05 + STICK_DELAY_S - 0.05)
+    check('stick: waits before repeating', '')
+    e.tick(90.05 + STICK_DELAY_S + 0.01)
+    check('stick: repeats', '<right>')
+    t = 90.4
+    e.move(1, cx + e.row_h * 2.3, cy, t)
+    t0 = t
+    while t < t0 + 1.0:
+        t += 0.03
+        e.tick(t)
+    fast = typed.count('<right>')
+    if fast < 20 or len(typed) != fast:
+        fails.append('stick far: %d right in 1 s, typed %r' % (fast, typed[:5]))
+    del typed[:]
+    e.move(1, cx + 3, cy + 2, t + 0.01)
+    e.tick(t + 0.5)
+    check('stick: stops in the dead zone', '')
+    e.move(1, cx + 4, cy - e.row_h * 0.6, t + 0.6)
+    check('stick: up', '<up>')
+    e.up(1, cx + 4, cy - e.row_h * 0.6, t + 0.7)
+    e.tick(t + 1.5)
+    check('stick: released', '')
+    e.down(1, cx, cy, 100.0)                                # a second finger types an armed dot's key at once
+    xk, yk = center('char', 'k')
+    e.down(2, xk, yk, 100.05)
+    e.up(2, xk, yk, 100.1)
+    e.move(1, cx + e.row_h, cy, 100.15)
+    e.up(1, cx + e.row_h, cy, 100.2)
+    check('stick + second finger', 'zk')
+    # auto-show: hardware keyboards and the decision
+    usb = ('I: Bus=0003 Vendor=046d Product=c31c Version=0110\nN: Name="Logitech USB Keyboard"\n'
+           'H: Handlers=sysrq kbd event5\nB: EV=120013\nB: KEY=1000000000007 ff9f207ac14057ff febeffdfffefffff '
+           'fffffffffffffffe\n')
+    buttons = ('I: Bus=0019 Vendor=0001 Product=0001 Version=0100\nN: Name="gpio-keys"\nH: Handlers=kbd event1\n'
+               'B: KEY=c000000000000 0\n')
+    touch = 'N: Name="Synaptics S3708AR"\nB: KEY=400 0 0 0 0 0\n'
+    if ctypes.sizeof(ctypes.c_long) == 8:
+        if hardware_keyboards('\n\n'.join((buttons, touch))) != []:
+            fails.append('hardware_keyboards: the phone buttons counted as a keyboard')
+        if hardware_keyboards('\n\n'.join((buttons, usb, touch))) != ['Logitech USB Keyboard']:
+            fails.append('hardware_keyboards: USB keyboard not found')
+    for args, want in ((([], True, 'touch', 1.0), True), ((['USB'], True, 'touch', 1.0), False),
+                       (([], True, 'mouse', 1.0), False), (([], True, 'touch', 30.0), False),
+                       (([], True, None, 1e9), False), (([], False, None, 1e9), True)):
+        if autoshow_decision(*args)[0] != want:
+            fails.append('autoshow_decision%r: want %s' % (args, want))
+
+    # auto-show waits for the focus to settle; the last focus change wins (test boot 5's flicker)
+    class FakeKb:
+        def __init__(self):
+            self.shown, self.auto_shown, self.calls = False, False, []
+
+        def isVisible(self):
+            return self.shown
+
+        def show_kb(self, why, auto=False):
+            self.shown, self.auto_shown = True, auto
+            self.calls.append('show')
+
+        def hide_kb(self, why):
+            self.shown, self.auto_shown = False, False
+            self.calls.append('hide')
+
+    class FakeTimer:
+        def __init__(self):
+            self.timeout = type('Signal', (), {'connect': lambda _self, f: None})()
+            self.starts = 0
+
+        def start(self):
+            self.starts += 1
+
+    class FakeWatch:
+        ok, kind = True, 'touch'
+
+        def __init__(self):
+            self.t = time.monotonic()
+
+        def drain(self):
+            pass
+
+    def settle(steps, shown=False):
+        fk = FakeKb()
+        fk.shown = fk.auto_shown = shown
+        a = AutoShow(fk, FakeWatch(), lambda s: None, False, timer=FakeTimer())
+        a.keyboards = lambda: []
+        for st in steps:
+            if st == 'apply':
+                a.apply()
+            else:
+                a.focus(st == 'text')
+        return fk.calls
+
+    for steps, shown, want in ((['text', 'apply'], False, ['show']),
+                               (['text', 'other', 'apply'], False, []),         # System Settings: text, then filler
+                               (['other', 'text', 'other', 'apply'], False, []),  # Firefox: panel, entry, document
+                               (['other', 'apply'], True, ['hide']),
+                               (['other', 'text', 'apply'], True, []),           # back into a text field: stays
+                               (['text', 'apply', 'other', 'apply'], False, ['show', 'hide'])):
+        got = settle(steps, shown)
+        if got != want:
+            fails.append('autoshow settle %r (shown %s): %r, want %r' % (steps, shown, got, want))
+    # emoji: the table, the page, a tap, swipes across pages and into the next group, a skin tone, recent
+    smileys = [chr(0x1F600 + i) for i in range(30)]
+    table = ('# test\n@Smileys & Emotion\n' + '\n'.join(smileys) + '\n@People & Body\n'
+             '\U0001F44B \U0001F44B\U0001F3FB \U0001F44B\U0001F3FC\n\U0001F468\u200d\U0001F469\u200d\U0001F467\n')
+    if parse_emoji_table('# c\n@Symbols\n#\ufe0f\u20e3\n*\ufe0f\u20e3\n') != [('Symbols', [('#\ufe0f\u20e3', []),
+                                                                            ('*\ufe0f\u20e3', [])])]:
+        fails.append('parse_emoji_table drops the keycap #')
+    groups = parse_emoji_table(table)
+    if [(g, len(ents)) for g, ents in groups] != [('Smileys & Emotion', 30), ('People & Body', 2)] \
+            or groups[1][1][0][1] != ['\U0001F44B\U0001F3FB', '\U0001F44B\U0001F3FC']:
+        fails.append('parse_emoji_table: %r' % [(g, len(ents)) for g, ents in groups])
+    m = Engine(Out(), ui, lambda s: None, emoji=EmojiSet(groups))
+    m.layout(1440, 835, 104)
+    if m.cols != 8 or m.emoji_cat != 1:
+        fails.append('emoji: %d columns, group %d (want 8 and 1: recent is empty)' % (m.cols, m.emoji_cat))
+    for k in m.pages['alpha']:
+        if k.kind == 'page' and k.arg == 'emoji':
+            x, y, w, h = k.rect
+            m.down(1, x + w / 2, y + h / 2, 0.0)
+            m.up(1, x + w / 2, y + h / 2, 0.05)
+    if m.page != 'emoji':
+        fails.append('the emoji key did not open the emoji page')
+
+    def cell(i):
+        k = [q for q in m.pages['emoji'] if q.kind == 'emoji'][i]
+        x, y, w, h = k.rect
+        return x + w / 2, y + h / 2
+
+    x, y = cell(0)
+    m.down(1, x, y, 1.0)
+    m.up(1, x, y, 1.05)
+    check('emoji tap', smileys[0])
+    m.down(1, x, y, 2.0)
+    m.move(1, x - m.cell_w * 0.6, y, 2.05)
+    m.up(1, x - m.cell_w * 0.6, y, 2.1)
+    if m.emoji_pg != 1 or [q for q in m.pages['emoji'] if q.kind == 'emoji'][0].lower != smileys[24]:
+        fails.append('emoji swipe: page %d' % m.emoji_pg)
+    check('a swipe types nothing', '')
+    m.down(1, x, y, 3.0)
+    m.move(1, x - m.cell_w * 0.6, y, 3.05)
+    m.up(1, x - m.cell_w * 0.6, y, 3.1)
+    if (m.emoji_cat, m.emoji_pg) != (2, 0):
+        fails.append('emoji swipe past the end: group %d page %d, want 2 0' % (m.emoji_cat, m.emoji_pg))
+    m.down(1, x, y, 4.0)                    # hold the waving hand: its skin tones, slide to the first tone
+    m.tick(4.5)
+    if m.picker_cells is None:
+        fails.append('emoji: no skin-tone strip')
+    else:
+        left, top, cw, ch, n = m.picker_cells
+        m.move(1, left + cw * 1.5, top + ch / 2, 4.6)
+        m.up(1, left + cw * 1.5, top + ch / 2, 4.7)
+    check('emoji skin tone', '\U0001F44B\U0001F3FB')
+    x2, y2 = cell(1)
+    m.down(1, x2, y2, 5.0)
+    m.up(1, x2, y2, 5.05)
+    check('emoji ZWJ sequence', '\U0001F468\u200d\U0001F469\u200d\U0001F467')
+    for k in m.pages['emoji']:
+        if k.kind == 'group' and k.arg == 0:
+            gx, gy, gw, gh = k.rect
+            m.down(1, gx + gw / 2, gy + gh / 2, 6.0)
+            m.up(1, gx + gw / 2, gy + gh / 2, 6.05)
+    if m.emoji_cat != 0 or [q.lower for q in m.pages['emoji'] if q.kind == 'emoji'][:3] != [
+            '\U0001F468\u200d\U0001F469\u200d\U0001F467', '\U0001F44B\U0001F3FB', smileys[0]]:
+        fails.append('emoji recent: %r' % [q.lower for q in m.pages['emoji'] if q.kind == 'emoji'][:3])
+    m.down(1, m.stick_c[0], m.stick_c[1], 7.0)       # no cursor stick on the emoji page
+    if any(p.mode == 'stick' for p in m.presses.values()):
+        fails.append('cursor stick on the emoji page')
+    m.cancel_all()
+    m.layout(2560, 563, 59)                          # landscape: more columns, the same page of the same group
+    if m.cols != 16:
+        fails.append('emoji landscape: %d columns' % m.cols)
+    del typed[:]
+    if upper_of('ß') != 'ß' or upper_of('µ') != 'µ' or upper_of('é') != 'É':
+        fails.append('upper_of')
+    lines, hook0 = [], sys.excepthook                # Python errors go to the log: in full once, then counted
+    log_errors(lines.append)
+    for _ in range(10):
+        try:
+            {}['x']
+        except KeyError:
+            sys.excepthook(*sys.exc_info())
+    sys.excepthook = hook0
+    if not (lines and lines[0].startswith('error: Traceback') and lines[-1].startswith('error: KeyError at line')
+            and lines[-1].endswith('again (10 times)') and sum(1 for x in lines if 'Traceback' in x) == 1):
+        fails.append('log_errors: %r' % lines)
+    print('selftest: %d checks failed' % len(fails))
+    for f in fails:
+        print('  ' + f)
+    return 1 if fails else 0
+
+
+if __name__ == '__main__':
+    if '--selftest' in sys.argv:
+        sys.exit(selftest())
+    sys.exit(run(sys.argv[1:]))

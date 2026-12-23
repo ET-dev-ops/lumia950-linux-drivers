@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=On-Screen Keyboard
+GenericName=Show or hide the keyboard
+Comment=Show or hide the on-screen keyboard
+Exec=/usr/local/bin/lumia-osk toggle
+Icon=input-keyboard-virtual
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=keyboard;osk;touch;

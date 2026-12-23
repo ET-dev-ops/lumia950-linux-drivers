@@ -49,6 +49,16 @@ ls usr/lib
 
 # Overlay: config + units + scripts, with Linux permissions and enabled units.
 cp -r $SRC/scripts/firstboot/overlay/. $W/overlay/
+# On-screen keyboard (extras/README.md; 2026-12-23): lumia-osk in the desktop session (XDG autostart; tray icon) and
+# lumia-osk-boot.service for D:\linux\noosk.flag and osk.flag. Our own code only; no Microsoft file is copied.
+K=$SRC/extras/keyboard
+install -D -m 644 $K/lumia-osk                   $W/overlay/usr/local/bin/lumia-osk
+install -D -m 644 $K/lumia-osk-boot              $W/overlay/usr/local/sbin/lumia-osk-boot
+install -D -m 644 $K/lumia-osk-log               $W/overlay/usr/local/sbin/lumia-osk-log
+install -D -m 644 $K/lumia-osk-boot.service      $W/overlay/etc/systemd/system/lumia-osk-boot.service
+install -D -m 644 $K/lumia-osk-autostart.desktop $W/overlay/etc/xdg/autostart/lumia-osk.desktop
+install -D -m 644 $K/lumia-osk.desktop           $W/overlay/usr/local/share/applications/lumia-osk.desktop
+install -D -m 644 $K/lumia-osk-env.sh            $W/overlay/etc/xdg/plasma-workspace/env/lumia-osk.sh   # Qt apps report focus (auto-show)
 cd $W/overlay
 find . -type f -exec sed -i 's/\r$//' {} +
 find . -type d -exec chmod 755 {} +
@@ -72,6 +82,26 @@ ln -sf /etc/systemd/system/lumia-kmstest.service   etc/systemd/system/multi-user
 ln -sf /etc/systemd/system/lumia-display.service   etc/systemd/system/multi-user.target.wants/
 ln -sf /etc/systemd/system/lumia-battery.service   etc/systemd/system/multi-user.target.wants/
 ln -sf /etc/systemd/system/lumia-wifi.service      etc/systemd/system/multi-user.target.wants/
+ln -sf /etc/systemd/system/lumia-osk-boot.service  etc/systemd/system/multi-user.target.wants/
+chmod 755 usr/local/bin/lumia-osk
+python3 usr/local/bin/lumia-osk --selftest      # the key logic (no Qt here); also a syntax check
+python3 -I $SRC/extras/tools/qt-names-check.py usr/local/bin/lumia-osk $(echo $M/usr/lib/python3*/site-packages/PyQt5)   # its Qt names, against the image's PyQt5
+# Emoji for lumia-osk (2026-12-23; the user approved both downloads): Noto Color Emoji 2.051 from Ubuntu's
+# fonts-noto-color-emoji (OFL; for every app, too), and the emoji list made from emoji-test.txt in Ubuntu's
+# unicode-data 16.0.0 (Emoji 15.1). Both packages are cached in WSL's /root/lumia-cache/emoji. These lines come
+# after the CR strip above, because the font is binary.
+E=/root/lumia-cache/emoji
+EF=$E/fonts-noto-color-emoji/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf
+ET=$E/unicode-data/usr/share/unicode/emoji/emoji-test.txt
+if [ -f $EF ] && [ -f $ET ]; then
+    install -D -m 644 $EF usr/local/share/fonts/noto-emoji/NotoColorEmoji.ttf
+    install -D -m 644 $E/fonts-noto-color-emoji/usr/share/doc/fonts-noto-color-emoji/copyright \
+        usr/local/share/doc/noto-emoji/copyright
+    mkdir -p usr/local/share/lumia-osk
+    python3 -I $SRC/extras/tools/emoji-table.py $ET usr/local/share/lumia-osk/emoji.txt
+else
+    echo "WARNING: no emoji font or list in $E (extras/README.md): the keyboard's emoji page stays empty"
+fi
 # Display bring-up modules, kept out of the module tree so nothing autoloads them; lumia-kmstest loads them.
 mkdir -p usr/local/lib/lumia
 for k in mmcc-msm8994.ko panel-lumia-talkman.ko ubwc_config.ko msm.ko; do

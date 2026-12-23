@@ -1,0 +1,14 @@
+[Unit]
+Description=Lumia on-screen keyboard: boot switches (noosk.flag, osk.flag)
+# lumia-osk (extras/keyboard) runs in the desktop session (/etc/xdg/autostart/lumia-osk.desktop) and reads
+# /run/lumia-osk/mode, which this writes. Enabled by build-firstboot.sh. Without it (or if the boot partition is not
+# mounted) lumia-osk runs as normal.
+RequiresMountsFor=/mnt/lumiaboot
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/lumia-osk-boot
+
+[Install]
+WantedBy=multi-user.target

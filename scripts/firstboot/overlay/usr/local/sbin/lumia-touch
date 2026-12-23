@@ -30,6 +30,10 @@ How it works:
   The screen's state is the display connector's DPMS state in sysfs, read once at each first finger down. A touch
   that started while the screen was on is passed on to its end even if the screen goes off meanwhile. --touch-wakes
   turns this off (touches wake the screen, as before).
+- Touches that start on the on-screen keyboard (lumia-osk, extras/keyboard; 2026-12-23) are passed on at once, with
+  no hold-back and no right-click: the keyboard times its own presses (accents on a long press). lumia-osk keeps its
+  window id and area in the root window's _LUMIA_OSK_RECT while it is shown; the area counts only while that window
+  is mapped. Any error reading it counts as "not on the keyboard".
 - If it stops for any reason, the kernel ends the grab and removes the virtual device, and X gets the real
   touchscreen back. The real touchscreen's X device is never disabled. systemd restarts it after a failure (at most
   5 starts in 5 minutes) and kills it if the main loop stops answering the watchdog for 20 s.
@@ -398,6 +402,20 @@ XITouchClass, XIDirectTouch, XIAllDevices = 8, 1, 0
 USES = {1: 'master pointer', 2: 'master keyboard', 3: 'pointer', 4: 'keyboard', 5: 'floating'}
 
 
+class XWindowAttributes(ctypes.Structure):
+    _fields_ = [('x', ctypes.c_int), ('y', ctypes.c_int), ('width', ctypes.c_int), ('height', ctypes.c_int),
+                ('border_width', ctypes.c_int), ('depth', ctypes.c_int), ('visual', ctypes.c_void_p),
+                ('root', ctypes.c_ulong), ('c_class', ctypes.c_int), ('bit_gravity', ctypes.c_int),
+                ('win_gravity', ctypes.c_int), ('backing_store', ctypes.c_int), ('backing_planes', ctypes.c_ulong),
+                ('backing_pixel', ctypes.c_ulong), ('save_under', ctypes.c_int), ('colormap', ctypes.c_ulong),
+                ('map_installed', ctypes.c_int), ('map_state', ctypes.c_int), ('all_event_masks', ctypes.c_long),
+                ('your_event_mask', ctypes.c_long), ('do_not_propagate_mask', ctypes.c_long),
+                ('override_redirect', ctypes.c_int), ('screen', ctypes.c_void_p)]
+
+
+IS_VIEWABLE, XA_CARDINAL = 2, 6
+
+
 class XConn:
     """X through libX11, libXi (XInput 2.2: devices, touch classes, device properties) and libXtst (the click)."""
     def __init__(self, display, xauth, log):
@@ -438,6 +456,11 @@ class XConn:
         xi.XIChangeProperty.restype = None
         xi.XIChangeProperty.argtypes = [c.c_void_p, c.c_int, c.c_ulong, c.c_ulong, c.c_int, c.c_int,
                                         P(c.c_ubyte), c.c_int]
+        x11.XGetWindowProperty.restype = c.c_int
+        x11.XGetWindowProperty.argtypes = [c.c_void_p, c.c_ulong, c.c_ulong, c.c_long, c.c_long, c.c_int, c.c_ulong,
+                                           P(c.c_ulong), P(c.c_int), P(c.c_ulong), P(c.c_ulong), P(c.c_void_p)]
+        x11.XGetWindowAttributes.restype = c.c_int
+        x11.XGetWindowAttributes.argtypes = [c.c_void_p, c.c_ulong, P(XWindowAttributes)]
         xtst.XTestQueryExtension.restype = c.c_int
         xtst.XTestQueryExtension.argtypes = [c.c_void_p, P(c.c_int), P(c.c_int), P(c.c_int), P(c.c_int)]
         xtst.XTestFakeMotionEvent.argtypes = [c.c_void_p, c.c_int, c.c_int, c.c_int, c.c_ulong]
@@ -470,6 +493,7 @@ class XConn:
         self.float_atom = x11.XInternAtom(self.dpy, b'FLOAT', 0)
         self.atoms = {'transformation': x11.XInternAtom(self.dpy, b'Coordinate Transformation Matrix', 1),
                       'libinput calibration': x11.XInternAtom(self.dpy, b'libinput Calibration Matrix', 1)}
+        self.osk_atom = x11.XInternAtom(self.dpy, b'_LUMIA_OSK_RECT', 0)
         self.real_id = self.virt_id = None
         self.current = {}
 
@@ -565,6 +589,36 @@ class XConn:
         self.x11.XFlush(self.dpy)
         return sx, sy, w, h
 
+    def osk_rect(self):
+        """The on-screen keyboard's area in screen pixels (x, y, w, h) while its window is mapped, else None."""
+        c = ctypes
+        t, f, n, after, data = c.c_ulong(), c.c_int(), c.c_ulong(), c.c_ulong(), c.c_void_p()
+        st = self.x11.XGetWindowProperty(self.dpy, self.root, self.osk_atom, 0, 5, 0, XA_CARDINAL, c.byref(t),
+                                         c.byref(f), c.byref(n), c.byref(after), c.byref(data))
+        try:
+            if st != 0 or not data.value or f.value != 32 or n.value != 5:
+                return None
+            v = c.cast(data, c.POINTER(c.c_ulong))     # format 32 arrives as C longs
+            wid, x, y, w, h = [v[i] for i in range(5)]
+        finally:
+            if data.value:
+                self.x11.XFree(data)
+        attrs = XWindowAttributes()
+        ok = self.x11.XGetWindowAttributes(self.dpy, wid, c.byref(attrs))
+        if self.take_errors() or not ok or attrs.map_state != IS_VIEWABLE:
+            return None
+        return x, y, w, h
+
+    def on_keyboard(self, src, x, y):
+        """Whether touchscreen point (x, y) lands on the on-screen keyboard."""
+        r = self.osk_rect()
+        if r is None:
+            return False
+        w, h = self.root_size()
+        sx, sy = screen_point(src.absinfo[src.xcode], src.absinfo[src.ycode], x, y,
+                              self.current.get('libinput calibration'), self.current.get('transformation'), w, h)
+        return r[0] <= sx < r[0] + r[2] and r[1] <= sy < r[1] + r[3]
+
     def report(self):
         out = ['X %s, XInput %s, root window %dx%d' % (os.environ.get('DISPLAY', '?'), self.version, *self.root_size())]
         for d in self.devices():
@@ -637,7 +691,9 @@ class Processor:
         self.held = False
         self.multi = False
         self.counts = {'tap': 0, 'drag': 0, 'multi-finger': 0, 'long press': 0, 'held, then dragged': 0,
-                       'held, then more fingers': 0, 'dropped, screen off': 0}
+                       'held, then more fingers': 0, 'dropped, screen off': 0, 'on the keyboard': 0}
+        self.osk = False                # this touch started on the on-screen keyboard
+        self.osk_errors = 0
         self.dropping = False
         self.dropped = 0
 
@@ -675,7 +731,10 @@ class Processor:
                 self.mode = DARK                # nothing reaches X until the last finger lifts
                 return
             self.begin(now, n)
-            if n == 1:
+            if n == 1 and self.on_keyboard(self.real.point()):
+                self.mode, self.osk = PASS, True    # the keyboard times its own presses: no hold-back
+                self.virt.sync_to(self.real)
+            elif n == 1:
                 self.mode = PENDING
                 self.t0 = now
                 self.start = self.real.point()
@@ -710,10 +769,21 @@ class Processor:
                 self.multi = True
             self.virt.sync_to(self.real)
             if n == 0:
-                if self.held:
+                if self.osk:
+                    self.end(now, 'on the keyboard')
+                elif self.held:
                     self.end(now, 'held, then more fingers' if self.multi else 'held, then dragged')
                 else:
                     self.end(now, 'multi-finger' if self.multi else 'drag')
+
+    def on_keyboard(self, point):
+        try:
+            return self.xc.on_keyboard(self.src, *point)
+        except Exception as e:                  # the touch is then handled as before
+            self.osk_errors += 1
+            if self.osk_errors <= 3:
+                self.log('on-screen keyboard area not read: %s' % e)
+            return False
 
     def flush(self):
         for st in self.pending:
@@ -724,7 +794,7 @@ class Processor:
         self.seq += 1
         self.seq_t0 = now
         self.seq_max = n
-        self.held = self.multi = False
+        self.held = self.multi = self.osk = False
         self.click = None
         if not mirror:
             return
