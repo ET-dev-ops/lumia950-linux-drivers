@@ -23,6 +23,7 @@
 # A way in when the network path stalls; on the PC: scripts\usb-serial.ps1. If the serial function cannot be added,
 # only that is logged: the network comes up as before.
 # D:\linux\nousbserial.flag (stays until removed): network only, no serial port (as before overlay 33).
+# D:\linux\usbcprobe.flag (one boot; deleted first): starts the read-only USB-C probe, lumia-usbc-probe.
 set -eu
 B=/mnt/lumiaboot/linux
 K=/usr/local/lib/lumia/lumia-usb-hsphy.ko
@@ -43,6 +44,13 @@ SERIAL=1
 if [ -f $B/nousbserial.flag ]; then
     SERIAL=0
     echo "USB serial off: $B/nousbserial.flag"
+fi
+# D:\linux\usbcprobe.flag (one boot; deleted first): the read-only USB-C probe (UC120 CDONE, the PMI8994 GPIOs of the
+# USB-C parts), lumia-usbc-probe as a transient unit beside this one; log D:\linux\logs\usbcprobe-*.txt.
+if [ -f $B/usbcprobe.flag ]; then
+    rm -f $B/usbcprobe.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B || true
+    systemd-run --unit=lumia-usbc-probe --no-block /usr/local/sbin/lumia-usbc-probe $B/logs ||
+        echo "USB-C probe NOT started: systemd-run failed"
 fi
 load_phy() {
     local s

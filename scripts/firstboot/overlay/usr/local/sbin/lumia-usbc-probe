@@ -1,0 +1,91 @@
+#!/bin/bash
+# USB-C probe, one boot (USB plan step 3; armed by D:\linux\usbcprobe.flag, lumia-usbnet starts it as a transient
+# unit). Read-only: nothing is written to any register, and no GPIO is requested.
+# The question: has the UC120 (USB-C / PD controller, an iCE40 FPGA on BLSP2 SPI 4) been configured before Linux?
+# - Part 0, no hardware access: the boot DT's UC120 node, the SPI bus and whether anything binds the UC120, the
+#   USB charger state, and the regulator framework's view of every regulator (sysfs).
+# - lumia-usbcprobe.ko, loaded once per part and unloaded again, the log synced before and after each part, so a
+#   read that hangs the phone still leaves everything read before it on disk:
+#     pmic  PMI8994 GPIO 1-10 registers (the ones the kernel's pinctrl-spmi-gpio driver reads on every boot): the
+#           UC120 reset (4), VBUS (5), HDDP (7), the HD3SS460 mux (8-10)
+#     tlmm  TLMM 95 (the UC120's CDONE per the boot DT) and TLMM 22: direction and level, through the GPIO driver
+# Usage: lumia-usbc-probe DIR
+set -u
+DIR=$1
+OUT=$DIR/usbcprobe-$(date +%Y%m%d-%H%M%S).txt
+exec > >(tee -a "$OUT") 2>&1
+K=/usr/local/lib/lumia/lumia-usbcprobe.ko
+up() { cut -d' ' -f1 /proc/uptime; }
+flush() { sync "$OUT"; }
+dt() { [ -e "$1" ] && tr '\0' ' ' < "$1" || echo '-'; }
+dthex() { [ -e "$1" ] && od -An -tx1 -v "$1" | tr -s ' \n' ' ' || echo '-'; }
+echo "lumia-usbc-probe $(date +%T), uptime $(up) s, kernel $(uname -r)"
+flush
+# After the desktop has started.
+while [ "$(cut -d. -f1 /proc/uptime)" -lt 60 ]; do sleep 1; done
+
+echo "== part 0 (no hardware access) at $(up) s"
+U=$(grep -l -s 'lattice,ice40-fpga-mgr' /proc/device-tree/soc@0/spi@*/*/compatible | head -n 1)
+U=${U%/compatible}
+if [ -n "$U" ]; then
+    echo "UC120 node: ${U#/proc/device-tree}"
+    echo "  compatible: $(dt $U/compatible)"
+    echo "  status: $(dt $U/status)"
+    echo "  cdone-gpios: $(dthex $U/cdone-gpios)  reset-gpios: $(dthex $U/reset-gpios)"
+    S=${U%/*}
+    echo "  SPI bus node ${S#/proc/device-tree}: status $(dt $S/status)"
+else
+    echo "no lattice,ice40-fpga-mgr node in the boot DT"
+fi
+for d in /sys/bus/platform/devices/*.spi; do
+    [ -e "$d" ] || continue
+    drv=$(readlink $d/driver 2>/dev/null); echo "SPI controller ${d##*/}: driver ${drv##*/}"
+done
+for d in /sys/bus/spi/devices/*; do
+    [ -e "$d" ] || continue
+    drv=$(readlink $d/driver 2>/dev/null)
+    echo "SPI device ${d##*/}: modalias $(cat $d/modalias 2>/dev/null), driver ${drv##*/}, of_node $(readlink -f $d/of_node 2>/dev/null | sed 's#.*/device-tree##')"
+done
+ls /sys/bus/spi/devices 2>/dev/null | grep -q . || echo "no SPI devices registered"
+echo "ice40 FPGA manager driver: $(ls -d /sys/bus/spi/drivers/ice40-fpga-mgr 2>/dev/null || echo 'not present')"
+echo "FPGA managers: $(ls /sys/class/fpga_manager 2>/dev/null | tr '\n' ' ')"
+echo "typec ports: $(ls /sys/class/typec 2>/dev/null | tr '\n' ' ')"
+echo "usb supply: $(grep -h -E '^POWER_SUPPLY_(ONLINE|USB_TYPE|VOLTAGE_NOW|CURRENT_MAX)=' /sys/class/power_supply/usb/uevent 2>/dev/null | tr '\n' ' ')"
+echo "regulators (name, state, uV, users):"
+for r in /sys/class/regulator/regulator.*; do
+    printf '  %-28s %-9s %-9s %s\n' "$(cat $r/name 2>/dev/null)" "$(cat $r/state 2>/dev/null)" \
+        "$(cat $r/microvolts 2>/dev/null)" "$(cat $r/num_users 2>/dev/null)"
+done
+flush
+
+if [ ! -e $K ]; then
+    echo "RESULT: NOT RUN ($K is not in this overlay)"
+    flush
+    exit 0
+fi
+for p in pmic tlmm; do
+    echo "== part $p at $(up) s"
+    flush
+    n=$(dmesg | wc -l)
+    if insmod $K part=$p; then
+        dmesg | tail -n +$((n + 1)) | grep 'lumia-usbcprobe:' | sed 's/^\[[ 0-9.]*\] lumia-usbcprobe: /  /'
+        rmmod lumia_usbcprobe || echo "  rmmod failed"
+    else
+        echo "  insmod failed"
+        dmesg | tail -n +$((n + 1)) | tail -n 10 | sed 's/^/  /'
+    fi
+    flush
+done
+
+echo "== result at $(up) s"
+c=$(grep -o 'gpio95 ([^)]*): direction [a-z?]*, level [-0-9 ]*' "$OUT" | tail -n 1)
+r=$(grep -A1 'gpio4  0x' "$OUT" | tail -n 1)
+echo "TLMM 95: ${c:-not read}"
+echo "PMI8994 GPIO 4 (UC120 reset, active low): ${r:-not read}"
+lv=$(echo "$c" | sed -n 's/.*level \([-0-9]*\) .*/\1/p')
+case "$lv" in
+    1) echo "RESULT: TLMM 95 HIGH: if it is CDONE, the UC120 was configured before Linux (by the UEFI)";;
+    0) echo "RESULT: TLMM 95 LOW: the UC120 is not configured, or unpowered, or TLMM 95 is not CDONE (see the reset line and the regulators)";;
+    *) echo "RESULT: TLMM 95 NOT READ";;
+esac
+flush

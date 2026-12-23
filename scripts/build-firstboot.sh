@@ -119,6 +119,9 @@ install -m 644 $OUT/lumia-pmi8994-battery.ko usr/local/lib/lumia/lumia-pmi8994-b
 # Read-only CPU probe (scripts/build-cpuprobe.sh; CPU frequency scaling step 0): lumia-cpu-probe loads it on a
 # cpuprobe.flag boot. Optional: without it the probe only measures the clocks and reads the PMIC.
 [ -f $OUT/lumia-cpuprobe.ko ] && install -m 644 $OUT/lumia-cpuprobe.ko usr/local/lib/lumia/lumia-cpuprobe.ko
+# Read-only USB-C probe (scripts/build-usbcprobe.sh; USB plan step 3): lumia-usbc-probe loads it on a usbcprobe.flag
+# boot (lumia-usbnet starts it). Optional: without it the probe logs part 0 and "RESULT: NOT RUN".
+[ -f $OUT/lumia-usbcprobe.ko ] && install -m 644 $OUT/lumia-usbcprobe.ko usr/local/lib/lumia/lumia-usbcprobe.ko
 # CPU cluster clocks (scripts/build-cpufreq.sh; CPU frequency scaling steps 1-2): lumia-display loads it on the GPU
 # desktop (talkman-cpufreq.dtb, the default), lumia-cpufreq-test on the CPU frequency test boot. Optional: without
 # it the CPU clocks stay at the UEFI's (and that test stops before any switch).
