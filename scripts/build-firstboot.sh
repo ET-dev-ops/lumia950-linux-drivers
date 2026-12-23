@@ -225,6 +225,15 @@ fi
 $XCC -O2 -s -Wall -Wextra -Werror -pthread -o usr/local/bin/lumia-membench \
     $SRC/scripts/cputest/lumia-membench.c
 chmod 644 usr/local/share/lumia/authorized_keys
+# Remote deploy over ssh (HANDOFF.md "Remote deploy over ssh", 2026-12-23): lumia may run only lumia-deploy as root
+# without a password. A sudoers file sudo cannot parse would stop sudo for everything, so the build stops on one
+# (visudo.ws is classic sudo's visudo, as on the phone; Ubuntu's plain visudo may be sudo-rs').
+chmod 440 etc/sudoers.d/50-lumia-deploy
+$(command -v visudo.ws || command -v visudo) -cf etc/sudoers.d/50-lumia-deploy
+# lumia-deploy's flag allow-list: every *.flag name in the GRUB menu, the initramfs and the overlay's text files.
+grep -rhoIE '\b[a-z0-9][a-z0-9_-]{0,40}\.flag\b' $SRC/boot/grub.cfg $SRC/scripts/firstboot/init . \
+    | sort -u > usr/local/share/lumia/deploy-flags
+[ "$(wc -l < usr/local/share/lumia/deploy-flags)" -ge 40 ] || { echo "deploy-flags: too few flag names" >&2; exit 1; }
 ln -sf /etc/systemd/system/lumia-bootlog.timer     etc/systemd/system/timers.target.wants/
 # Masks: the image's sfdisk-running resize.service and oem cleanup; and all sleep states (suspend on this
 # kernel stops the boot, and resume breaks the RPM regulators / journald watchdog).

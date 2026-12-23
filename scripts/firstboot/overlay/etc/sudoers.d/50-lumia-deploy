@@ -1,0 +1,5 @@
+# Remote deploy over ssh (HANDOFF.md "Remote deploy over ssh", user-approved 2026-12-23): user lumia may run only
+# lumia-deploy as root without a password. It checks every argument and upload itself. Everything else still needs
+# the password. The build sets this file to 0440 and checks it with visudo; lumia-deploy refuses an overlay whose
+# copy of it visudo rejects (a sudoers file sudo cannot parse stops sudo for everything).
+lumia ALL=(root) NOPASSWD: /usr/local/sbin/lumia-deploy

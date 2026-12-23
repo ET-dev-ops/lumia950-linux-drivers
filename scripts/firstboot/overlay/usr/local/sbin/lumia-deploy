@@ -1,0 +1,279 @@
+#!/usr/bin/bash
+# lumia-deploy: remote deploy over ssh (HANDOFF.md "Remote deploy over ssh"; the PC side is scripts\deploy-ssh.ps1).
+# User lumia runs it as root without a password (/etc/sudoers.d/50-lumia-deploy, nothing else), so it trusts none
+# of its arguments or uploads.
+#
+#   lumia-deploy status                    state of MainOS, the payload and the flags (read-only)
+#   lumia-deploy stage                     put the upload in /home/lumia/deploy-in on MainOS (below)
+#   lumia-deploy flag set NAME [WORDS...]  one D:\linux\NAME (an allow-listed *.flag); words default to 1
+#   lumia-deploy flag clear NAME
+#   lumia-deploy flag list
+#   lumia-deploy reboot | poweroff         sync, then systemctl reboot/poweroff 3 s later (the ssh call returns)
+#   lumia-deploy kmsg                      the kernel log (read-only)
+#
+# stage writes what stage-payload.ps1 writes by default, to the same places, with the same checks: linux/initramfs-
+# lumia.img, linux/payload/overlay.tar and linux/payload/overlay.version on MainOS, after checking that
+# /mnt/lumiaboot is MainOS (partition a76b8ce2-...) on the phone's disk (ae420040-...). Never DTBs, GRUB, EFIESP or
+# modules.tar: those stay on stage-payload.ps1 in mass storage. The upload is MANIFEST (sha256sum lines naming
+# initramfs-lumia.img, payload/overlay.tar, payload/overlay.version) plus those files by their last name. Each file
+# is read as lumia (never with root's rights) into /var/lib/lumia-deploy, hashed and checked there, written to MainOS
+# as X.new, synced, hashed, renamed over X, synced and hashed again as read back from the disk. overlay.version goes
+# last: the initramfs applies an overlay only when the version differs, so a stage stopped halfway leaves the old
+# overlay in force. A new overlay must still carry this helper and its sudoers file (checked with visudo).
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/bin LC_ALL=C
+umask 022
+HELPER_VERSION=1
+B=/mnt/lumiaboot
+L=$B/linux
+IN=/home/lumia/deploy-in
+W=/var/lib/lumia-deploy
+FLAGS=/usr/local/share/lumia/deploy-flags
+PARTUUID=a76b8ce2-0187-4c13-8fca-8651c9b0620a   # MainOS: stage-payload.ps1's $MainOsGuid
+DISKGUID=ae420040-13dd-41f2-ae7f-0dc35854c8d7   # the phone's eMMC: stage-payload.ps1's $DiskGuid
+SUDOERS=./etc/sudoers.d/50-lumia-deploy
+LOG=
+
+say() { echo "$*"; [ -n "$LOG" ] && echo "$(date '+%F %T') $*" >> "$LOG"; return 0; }
+die() {
+    say "ERROR: $*"
+    logger -t lumia-deploy -p user.err "ERROR: $*" 2>/dev/null
+    say "RESULT: FAILED"
+    exit 1
+}
+[ "$(id -u)" = 0 ] || { echo "ERROR: run it through sudo" >&2; exit 1; }
+
+lock() {
+    exec 9>/run/lock/lumia-deploy.lock || die "cannot open the lock"
+    flock -n 9 || die "another lumia-deploy is running"
+}
+
+# Is /mnt/lumiaboot the phone's MainOS, mounted read-write? (stage-payload.ps1's disk and partition GUID checks.)
+check_mainos() {
+    mountpoint -q $B || die "$B is not mounted"
+    local src fs opts dev ptuuid
+    read -r src fs opts < <(findmnt -rno SOURCE,FSTYPE,OPTIONS --mountpoint $B | tail -n 1)
+    [ "${fs:-}" = vfat ] || die "$B is ${fs:-unknown}, not vfat"
+    case ",${opts:-}," in *,rw,*) ;; *) die "$B is not mounted read-write (${opts:-})" ;; esac
+    dev=$(readlink -f /dev/disk/by-partuuid/$PARTUUID)
+    [ -b "$dev" ] || die "no partition with PARTUUID $PARTUUID (MainOS)"
+    [ "$(readlink -f "$src")" = "$dev" ] || die "$B is $src, not MainOS ($dev)"
+    ptuuid=$(lsblk -dno PTUUID "$dev" | tr -d ' ' | tr A-F a-f)
+    [ "$ptuuid" = $DISKGUID ] || die "MainOS $dev is on disk ${ptuuid:-unknown}, not the phone's ($DISKGUID)"
+    [ -d $L ] && [ -d $L/payload ] || die "$L/payload is missing"
+    MAINOS_DEV=$dev
+}
+
+# The deploy log on D:\linux\logs (one per day) and the journal.
+open_log() {
+    [ -d $L/logs ] && LOG=$L/logs/deploy-$(date +%Y%m%d).txt
+    say "---- lumia-deploy $* (helper $HELPER_VERSION, by ${SUDO_USER:-root}, boot $(cat /proc/sys/kernel/random/boot_id), uptime $(cut -d' ' -f1 /proc/uptime) s)"
+    logger -t lumia-deploy "$* (by ${SUDO_USER:-root})" 2>/dev/null
+}
+sync_log() { [ -n "$LOG" ] && sync "$LOG" 2>/dev/null; return 0; }
+
+sha() { sha256sum < "$1" | cut -c1-64; }
+up() { echo "$1" | tr a-f A-F; }
+
+# Read one upload as lumia (never with root's rights) into $W/in. $1 = name in $IN, $2 = most bytes.
+fetch() {
+    local o=$W/in/$1 n
+    setpriv --reuid=lumia --regid=lumia --clear-groups -- head -c $(($2 + 1)) -- "$IN/$1" > "$o" 2>/dev/null \
+        || die "cannot read $IN/$1 as lumia"
+    n=$(stat -c %s "$o")
+    [ "$n" -gt 0 ] || die "$1 is empty"
+    [ "$n" -le "$2" ] || die "$1 is larger than $2 bytes"
+}
+
+# Write one checked file to MainOS. $1 = staged file, $2 = path under linux/, $3 = its sha256.
+put() {
+    local d=$L/$2 got
+    rm -f -- "$d.new"
+    cp -- "$1" "$d.new" || { rm -f -- "$d.new"; die "cannot write $d.new"; }
+    sync -- "$d.new" || die "sync $d.new failed"
+    got=$(sha "$d.new")
+    [ "$got" = "$3" ] || { rm -f -- "$d.new"; die "$2: the written copy has $(up "$got"), want $(up "$3"); $2 left as it was"; }
+    mv -f -- "$d.new" "$d" || die "cannot rename $d.new to $d"
+    sync -f "$d" || die "sync of MainOS failed"
+    dd if="$d" iflag=nocache count=0 status=none 2>/dev/null   # drop its cached pages: the next read is from disk
+    got=$(sha "$d")
+    if [ "$got" != "$3" ]; then
+        say "$(printf '%-28s %s  %s' "$2" MISMATCH "$(up "$got")")"
+        die "$2 on MainOS reads back wrong after the rename. Do not reboot: stage again, or restore in mass storage"
+    fi
+    say "$(printf '%-28s %s  %s' "$2" MATCH "$(up "$got")")"
+}
+
+cmd_stage() {
+    lock
+    check_mainos
+    open_log stage
+    [ -d "$IN" ] && [ ! -L "$IN" ] || die "no upload directory $IN"
+    rm -rf $W/in && install -d -m 700 $W $W/in || die "cannot make $W/in"
+    trap 'rm -rf $W/in' EXIT
+
+    fetch MANIFEST 4096
+    declare -A want
+    local sum name extra n=0
+    while read -r sum name extra; do
+        [ -n "${sum:-}" ] || continue
+        [ -z "${extra:-}" ] || die "MANIFEST: a line has more than a hash and a name"
+        [[ $sum =~ ^[0-9a-fA-F]{64}$ ]] || die "MANIFEST: bad hash '$sum'"
+        name=${name#\*}
+        case "$name" in
+            initramfs-lumia.img|payload/overlay.tar|payload/overlay.version) ;;
+            *) die "MANIFEST names '$name': only initramfs-lumia.img, payload/overlay.tar and payload/overlay.version are staged over ssh (DTBs, GRUB and modules.tar: stage-payload.ps1 in mass storage)" ;;
+        esac
+        [ -z "${want[$name]:-}" ] || die "MANIFEST names $name twice"
+        want[$name]=$(echo "$sum" | tr A-F a-f)
+        n=$((n + 1))
+    done < <(tr -d '\r' < $W/in/MANIFEST)
+    [ $n -gt 0 ] || die "MANIFEST names no file"
+    [ -n "${want[payload/overlay.tar]:-}" ] && [ -z "${want[payload/overlay.version]:-}" ] \
+        && die "overlay.tar without overlay.version: the initramfs would not apply it"
+
+    # Read and check every file before writing any.
+    local f base size total=0 ver=
+    for f in initramfs-lumia.img payload/overlay.tar payload/overlay.version; do
+        [ -n "${want[$f]:-}" ] || continue
+        base=${f##*/}
+        case $base in
+            initramfs-lumia.img) size=$((64 << 20)) ;;
+            overlay.tar)         size=$((768 << 20)) ;;
+            overlay.version)     size=64 ;;
+        esac
+        fetch "$base" $size
+        [ "$(sha $W/in/$base)" = "${want[$f]}" ] || die "$base: hash differs from the MANIFEST (upload damaged?)"
+        total=$((total + $(stat -c %s $W/in/$base)))
+    done
+    if [ -n "${want[payload/overlay.version]:-}" ]; then
+        ver=$(cat $W/in/overlay.version)
+        [[ $ver =~ ^[0-9]{8}-[0-9]{6}$ ]] && [ "$(stat -c %s $W/in/overlay.version)" -le 17 ] \
+            || die "overlay.version is not one YYYYMMDD-HHMMSS line"
+        [ "$ver" != "$(cat /var/lib/lumia/overlay.version 2>/dev/null)" ] \
+            || die "overlay.version $ver is the one already applied: the initramfs would not apply it again"
+    fi
+    if [ -n "${want[payload/overlay.tar]:-}" ]; then
+        local t=$W/in/overlay.tar mode
+        tar --numeric-owner -tvf $t > $W/in/list 2>/dev/null || die "overlay.tar does not list"
+        tar -tf $t 2>/dev/null | grep -qE '^/|(^|/)\.\.(/|$)' && die "overlay.tar has an absolute or .. path"
+        mode=$(awk '$NF == "./usr/local/sbin/lumia-deploy" {print $1, $2}' $W/in/list)
+        [ "$mode" = "-rwxr-xr-x 0/0" ] || die "overlay.tar must carry usr/local/sbin/lumia-deploy as root 755 (has: ${mode:-none}); without it remote deploy would stop working"
+        mode=$(awk -v p=$SUDOERS '$NF == p {print $1, $2}' $W/in/list)
+        [ "$mode" = "-r--r----- 0/0" ] || die "overlay.tar must carry etc/sudoers.d/50-lumia-deploy as root 0440 (has: ${mode:-none})"
+        tar -xOf $t $SUDOERS > $W/in/sudoers 2>/dev/null && chmod 440 $W/in/sudoers || die "cannot read the sudoers file in overlay.tar"
+        visudo -cqf $W/in/sudoers >/dev/null 2>&1 || die "visudo rejects overlay.tar's sudoers file: it would stop sudo"
+        tar -xOf $t ./usr/local/sbin/lumia-deploy > $W/in/helper 2>/dev/null && bash -n $W/in/helper \
+            || die "overlay.tar's lumia-deploy has a syntax error"
+    fi
+    if [ -n "${want[initramfs-lumia.img]:-}" ]; then
+        gzip -t $W/in/initramfs-lumia.img 2>/dev/null || die "initramfs-lumia.img is not a whole gzip file"
+        bsdtar -tf $W/in/initramfs-lumia.img 2>/dev/null | grep -qxE '(\./)?init' || die "initramfs-lumia.img has no init"
+    fi
+    local avail
+    avail=$(df -B1 --output=avail $L | tail -n 1 | tr -d ' ')
+    [ "$avail" -gt $((total + (16 << 20))) ] || die "MainOS has $avail bytes free, the upload needs $total plus room"
+
+    say "MainOS: $MAINOS_DEV (PARTUUID $PARTUUID, disk $DISKGUID), $((avail >> 20)) MiB free"
+    say "on MainOS before: overlay.version $(cat $L/payload/overlay.version 2>/dev/null || echo none)"
+    for f in initramfs-lumia.img payload/overlay.tar payload/overlay.version; do
+        [ -n "${want[$f]:-}" ] && [ -f $L/$f ] && say "  was $(printf '%-24s' $f) $(up "$(sha $L/$f)")"
+    done
+    sync_log
+    # Write: initramfs, overlay.tar, then overlay.version last.
+    for f in initramfs-lumia.img payload/overlay.tar payload/overlay.version; do
+        [ -n "${want[$f]:-}" ] || continue
+        put $W/in/${f##*/} $f "${want[$f]}"
+        sync_log
+    done
+    [ -n "$ver" ] && say "staged overlay.version=$ver (applied at the next boot; now applied: $(cat /var/lib/lumia/overlay.version 2>/dev/null || echo none))"
+    say "RESULT: OK"
+    sync_log
+}
+
+check_flag_name() {
+    [[ ${1:-} =~ ^[a-z0-9][a-z0-9_-]{0,40}\.flag$ ]] || die "'${1:-}' is not a flag name (a-z 0-9 _ -, then .flag)"
+    [ -f $FLAGS ] && grep -qxF -- "$1" $FLAGS || die "$1 is not on the allow-list ($FLAGS: the flags the boot files and the overlay use)"
+}
+
+cmd_flag() {
+    local sub=${1:-} name=${2:-} words re='^[A-Za-z0-9 ._,=:+-]{1,200}$'
+    case "$sub" in
+        list)
+            check_mainos
+            for f in $L/*.flag; do
+                [ -f "$f" ] && printf '%s\t%s\n' "${f##*/}" "$(head -c 200 "$f" | tr -s '\r\n\t' '   ')"
+            done
+            return 0 ;;
+        set)
+            check_flag_name "$name"
+            shift 2
+            words="$*"
+            [ -n "$words" ] || words=1
+            [[ $words =~ $re ]] || die "flag words: at most 200 of A-Z a-z 0-9 space . _ , = : + -"
+            lock; check_mainos; open_log flag set "$name" "$words"
+            printf '%s\n' "$words" > "$L/$name.new" && sync -- "$L/$name.new" && mv -f -- "$L/$name.new" "$L/$name" \
+                && sync -f "$L/$name" || { rm -f -- "$L/$name.new"; die "cannot write $L/$name"; }
+            [ "$(cat "$L/$name")" = "$words" ] || die "$name reads back wrong"
+            say "flag $name set: $words"
+            say "RESULT: OK"; sync_log ;;
+        clear)
+            check_flag_name "$name"
+            lock; check_mainos; open_log flag clear "$name"
+            if [ -e "$L/$name" ]; then
+                rm -f -- "$L/$name" && sync -f $L || die "cannot remove $L/$name"
+                say "flag $name cleared"
+            else
+                say "flag $name was not set"
+            fi
+            say "RESULT: OK"; sync_log ;;
+        *) die "flag set NAME [WORDS] | flag clear NAME | flag list" ;;
+    esac
+}
+
+cmd_status() {
+    local m f
+    echo "helper_version=$HELPER_VERSION"
+    echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"
+    echo "uptime_s=$(cut -d' ' -f1 /proc/uptime)"
+    echo "clock=$(date '+%F %T %Z')"
+    echo "overlay_applied=$(cat /var/lib/lumia/overlay.version 2>/dev/null)"
+    if m=$(check_mainos 2>&1); then
+        echo "mainos=ok $(readlink -f /dev/disk/by-partuuid/$PARTUUID) vfat rw"
+        echo "mainos_free_mib=$(( $(df -B1 --output=avail $L | tail -n 1 | tr -d ' ') >> 20 ))"
+        echo "overlay_staged=$(cat $L/payload/overlay.version 2>/dev/null)"
+        for f in initramfs-lumia.img payload/overlay.tar payload/overlay.version; do
+            [ -f $L/$f ] && echo "sha256 $f=$(up "$(sha $L/$f)") $(stat -c %s $L/$f)"
+        done
+        for f in $L/*.flag; do
+            [ -f "$f" ] && echo "flag ${f##*/}=$(head -c 200 "$f" | tr -s '\r\n\t' '   ')"
+        done
+    else
+        echo "mainos=FAILED $(echo "$m" | grep ERROR | head -n 1)"
+    fi
+    for f in /sys/class/net/*; do
+        f=${f##*/}
+        case $f in wl*|usb*) echo "ipv4 $f=$(ip -4 -o addr show dev "$f" 2>/dev/null | awk '{print $4}' | tr '\n' ' ')" ;; esac
+    done
+    echo "RESULT: OK"
+}
+
+cmd_power() {
+    lock
+    if mountpoint -q $B && (check_mainos) >/dev/null 2>&1; then open_log "$1"; else logger -t lumia-deploy "$1"; fi
+    say "$1 in 3 s"
+    sync_log
+    sync
+    systemd-run --quiet --unit=lumia-deploy-$1-$(date +%s) --on-active=3 /usr/bin/systemctl "$1" || die "systemd-run failed"
+    say "RESULT: OK"
+}
+
+case "${1:-}" in
+    status)          cmd_status ;;
+    stage)           cmd_stage ;;
+    flag)            shift; cmd_flag "$@" ;;
+    reboot|poweroff) cmd_power "$1" ;;
+    kmsg)            dmesg ;;
+    *) echo "usage: lumia-deploy status | stage | flag set NAME [WORDS] | flag clear NAME | flag list | reboot | poweroff | kmsg" >&2
+       exit 2 ;;
+esac
