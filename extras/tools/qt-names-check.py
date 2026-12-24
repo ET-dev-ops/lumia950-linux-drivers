@@ -40,8 +40,9 @@ def main(argv):
         return body + ''.join(members(b.split('.')[-1], seen + (name,)) for b in bases)
 
     imported = set()
-    for m in re.finditer(r'from PyQt5\.\w+ import ([^\n]+)', src):
-        imported |= {n.strip() for n in m.group(1).split(',')}
+    for m in re.finditer(r'from PyQt5\.\w+ import (\([^)]*\)|[^\n]+)', src):    # one line, or (...) over lines
+        names = re.sub(r'#[^\n]*', '', m.group(1)).strip('()')
+        imported |= {n.strip() for n in names.split(',') if n.strip()}
     used = sorted({(c, n) for c, n in re.findall(r'\b(Q\w+|Qt)\.([A-Za-z_]\w*)', src) if c in imported})
     bodies, missing = {}, []
     for c, n in used:

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Browser
+GenericName=Web Browser
+Comment=Browse the web, laid out like the phone's browser on Windows 10 Mobile (Qt WebEngine)
+Exec=/usr/local/bin/lumia-browser %u
+Icon=internet-web-browser
+Terminal=false
+Categories=Network;WebBrowser;Qt;
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+StartupWMClass=lumia-browser
+Keywords=web;internet;edge;

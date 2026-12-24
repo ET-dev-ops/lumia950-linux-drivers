@@ -1,0 +1,42 @@
+#!/bin/bash
+# Test log of the Lumia apps (D:\linux\apps.flag boot; lumia-apps-boot starts it): every 10 s copies what the test
+# run wrote to /run/lumia-apps/test (logs, screenshots, the runner's log) to DIR/apps-HHMMSS/, with the apps' journal
+# lines and the memory in use, each batch synced to the boot partition so that a hang or a hard power-off loses
+# nothing. Stops when the run is done (all.done), or after SECONDS.
+# Usage: lumia-apps-log DIR [SECONDS]
+set -u
+DIR=$1; SECS=${2:-1500}
+OUT=$DIR/apps-$(date +%H%M%S)
+T=/run/lumia-apps/test
+CUR=/run/lumia-apps/journal.cursor
+mkdir -p "$OUT"
+{
+    echo "lumia apps test log: boot $(cat /proc/sys/kernel/random/boot_id), $(date), for $SECS s"
+    echo "mode: $(cat /run/lumia-apps/mode 2>/dev/null)"
+} > "$OUT/journal.txt"
+sync "$OUT/journal.txt"
+END=$(( $(date +%s) + SECS ))
+N=0
+while :; do
+    DONE=0; [ -e $T/all.done ] && DONE=1
+    for f in $T/*; do
+        [ -f "$f" ] || continue
+        b=$(basename "$f")
+        [ "$b" = runner.started ] && continue
+        cmp -s "$f" "$OUT/$b" || cp -f "$f" "$OUT/$b" 2>/dev/null
+    done
+    journalctl -b -o short-monotonic --no-pager --cursor-file=$CUR _UID=1000 \
+        | grep -E 'lumia-(browser|phone|messaging|apps)|QtWebEngine|qml|python3' >> "$OUT/journal.txt" 2>/dev/null
+    if [ $((N % 6)) = 0 ]; then
+        echo "-- $(cut -d' ' -f1 /proc/uptime) s: $(free -m | awk '/^Mem/ {print $3 " MB used, " $7 " MB available"}');" \
+             "$(pgrep -fa 'lumia-(browser|phone|messaging)|QtWebEngineProcess' | cut -c1-80 | paste -sd'|' -)" \
+             >> "$OUT/journal.txt"
+    fi
+    sync "$OUT"/*
+    [ $DONE = 1 ] && break
+    [ "$(date +%s)" -ge $END ] && break
+    N=$((N + 1))
+    sleep 10
+done
+echo "-- end of the test log ($([ $DONE = 1 ] && echo 'run done' || echo 'time up'))" >> "$OUT/journal.txt"
+sync "$OUT"/*

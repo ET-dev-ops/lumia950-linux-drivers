@@ -1,0 +1,392 @@
+#!/usr/bin/python3
+"""lumia-messaging: text messages, laid out like Windows 10 Mobile's Messaging (extras/apps; our own code).
+
+From the phone's own app (Comms.Apps.Messaging in the FFU, read with extras/tools/pri.py and xbf.py):
+- CONVERSATIONS: one row per conversation with a person picture, the name, the last message and its time; the
+  command bar New, Select, Search (ConversationPage);
+- a conversation: the name at the top, bubbles with a tail (incoming in grey on the left, sent in the accent
+  colour on the right; MessageList: IncomingTail, OutgoingTail), the time and Sent / Delivered / Not delivered
+  under them, and the reply box "Type a message" with the send button (ChatPage, ReplyBox);
+- New message with "To:" (ComposePage), "Search your conversations" (SearchPage);
+- the times: "3:42p" in the list (Timestamp_VeryShortTimestamp12HrFormat with a and p).
+Only SMS: no MMS, attachments or Skype.
+
+Texts go through ModemManager (modem.py). The Lumia 950's modem doesn't work under Linux yet, so today the app
+shows why and keeps what you write as unsent; --demo gives a pretend line. Messages live in
+~/.local/share/lumia-messaging/messages.db (SQLite); contacts are the desktop's vCards.
+
+Usage: lumia-messaging [--demo] [NUMBER | sms:NUMBER]   (a second start hands NUMBER to the running app)
+       lumia-messaging --test-run | --selftest
+"""
+
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for d in ('/usr/local/lib/lumia-apps', os.path.join(HERE, '..')):
+    if os.path.isfile(os.path.join(d, 'lumia_apps.py')):
+        sys.path.insert(0, d)
+        break
+import lumia_apps                       # noqa: E402
+import modem                            # noqa: E402
+
+APP = 'lumia-messaging'
+QML = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'qml', 'main.qml')
+if not os.path.isfile(QML):
+    QML = '/usr/local/lib/lumia-apps/messaging/qml/main.qml'
+
+TEST_STEPS = [('list', 1500), ('menu', 1200), ('chat', 1500), ('typed', 1000), ('sent', 2500), ('received', 1500),
+              ('compose', 1500), ('search', 1500), ('main', 1000)]
+
+STATUS_TEXT = {'sending': 'Sending', 'sent': 'Sent', 'delivered': 'Delivered', 'failed': 'Not delivered',
+               'unsent': 'Not sent', 'received': ''}
+
+
+def thread_key(number):
+    """Conversations are per number; numbers written differently (+44 7700..., 07700...) share their last 9 digits."""
+    d = re.sub(r'\D', '', number or '')
+    return d[-9:] if len(d) >= 9 else (d or (number or '').strip().lower())
+
+
+def short_time(t, now=None):
+    """The list's times: 3:42p today, Mon within a week, 12/20 this year, 12/20/25 before."""
+    now = now or time.time()
+    lt, ln = time.localtime(t), time.localtime(now)
+    day = time.mktime((ln.tm_year, ln.tm_mon, ln.tm_mday, 0, 0, 0, 0, 0, -1))
+    if t >= day:
+        h = lt.tm_hour % 12 or 12
+        return '%d:%02d%s' % (h, lt.tm_min, 'a' if lt.tm_hour < 12 else 'p')
+    if t >= day - 6 * 86400:
+        return time.strftime('%a', lt)
+    if lt.tm_year == ln.tm_year:
+        return '%d/%d' % (lt.tm_mon, lt.tm_mday)
+    return '%d/%d/%02d' % (lt.tm_mon, lt.tm_mday, lt.tm_year % 100)
+
+
+def bubble_time(t, now=None):
+    """Under a bubble: 3:42 PM today, else Mon 3:42 PM within a week, else 12/20 3:42 PM."""
+    now = now or time.time()
+    lt, ln = time.localtime(t), time.localtime(now)
+    clock = time.strftime('%I:%M %p', lt).lstrip('0')
+    day = time.mktime((ln.tm_year, ln.tm_mon, ln.tm_mday, 0, 0, 0, 0, 0, -1))
+    if t >= day:
+        return clock
+    if t >= day - 6 * 86400:
+        return time.strftime('%a ', lt) + clock
+    return '%d/%d %s' % (lt.tm_mon, lt.tm_mday, clock)
+
+
+def sms_parts(text):
+    """(characters used in the last part, characters per part, parts): GSM 7-bit 160/153, else UCS-2 70/67."""
+    gsm = ('@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !"#¤%&\'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§'
+           '¿abcdefghijklmnopqrstuvwxyzäöñüà')
+    ext = '^{}\\[~]|€'
+    if all(c in gsm or c in ext for c in text):
+        n = sum(2 if c in ext else 1 for c in text)
+        single, multi = 160, 153
+    else:
+        n = sum(2 if ord(c) > 0xffff else 1 for c in text)
+        single, multi = 70, 67
+    if n <= single:
+        return n, single, 1
+    parts = -(-n // multi)
+    return n - (parts - 1) * multi, multi, parts
+
+
+class Store:
+    """messages(id, key, number, text, time, incoming, state, read)."""
+
+    def __init__(self, path):
+        self.db = sqlite3.connect(path)
+        self.db.execute('CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, key TEXT, number TEXT, '
+                        'text TEXT, time REAL, incoming INTEGER, state TEXT, read INTEGER)')
+        self.db.execute('CREATE INDEX IF NOT EXISTS by_key ON messages (key, time)')
+        self.db.commit()
+
+    def add(self, number, text, when, incoming, state, read):
+        c = self.db.execute('INSERT INTO messages (key, number, text, time, incoming, state, read) '
+                            'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                            (thread_key(number), number, text, when, 1 if incoming else 0, state, 1 if read else 0))
+        self.db.commit()
+        return c.lastrowid
+
+    def set_state(self, mid, state):
+        self.db.execute('UPDATE messages SET state = ? WHERE id = ?', (state, mid))
+        self.db.commit()
+
+    def threads(self):
+        rows = self.db.execute(
+            'SELECT m.key, m.number, m.text, m.time, m.incoming, m.state, '
+            '(SELECT COUNT(*) FROM messages u WHERE u.key = m.key AND u.read = 0) '
+            'FROM messages m WHERE m.id = (SELECT id FROM messages x WHERE x.key = m.key ORDER BY time DESC, id DESC '
+            'LIMIT 1) ORDER BY m.time DESC').fetchall()
+        return [{'key': r[0], 'number': r[1], 'text': r[2], 'time': r[3], 'incoming': bool(r[4]), 'state': r[5],
+                 'unread': r[6]} for r in rows]
+
+    def messages(self, key):
+        rows = self.db.execute('SELECT id, number, text, time, incoming, state FROM messages WHERE key = ? '
+                               'ORDER BY time, id', (key,)).fetchall()
+        return [{'id': r[0], 'number': r[1], 'text': r[2], 'time': r[3], 'incoming': bool(r[4]), 'state': r[5]}
+                for r in rows]
+
+    def mark_read(self, key):
+        self.db.execute('UPDATE messages SET read = 1 WHERE key = ? AND read = 0', (key,))
+        self.db.commit()
+
+    def delete_thread(self, key):
+        self.db.execute('DELETE FROM messages WHERE key = ?', (key,))
+        self.db.commit()
+
+    def delete(self, mid):
+        self.db.execute('DELETE FROM messages WHERE id = ?', (mid,))
+        self.db.commit()
+
+    def search(self, text, limit=100):
+        rows = self.db.execute('SELECT id, key, number, text, time, incoming FROM messages WHERE text LIKE ? '
+                               "ESCAPE '\\' ORDER BY time DESC LIMIT ?",
+                               ('%' + re.sub(r'([%_\\])', r'\\\1', text) + '%', limit)).fetchall()
+        return [{'id': r[0], 'key': r[1], 'number': r[2], 'text': r[3], 'time': r[4], 'incoming': bool(r[5])}
+                for r in rows]
+
+
+def selftest():
+    fails = []
+
+    def check(what, got, want):
+        if got != want:
+            fails.append('%s: got %r, want %r' % (what, got, want))
+    now = time.mktime((2026, 12, 24, 15, 0, 0, 0, 0, -1))
+    check('short today', short_time(now - 3600, now), '2:00p')
+    check('short morning', short_time(now - 6 * 3600, now), '9:00a')
+    check('short week', short_time(now - 2 * 86400, now), time.strftime('%a', time.localtime(now - 2 * 86400)))
+    check('short year', short_time(now - 40 * 86400, now), '11/14')
+    check('bubble', bubble_time(now - 60, now), '2:59 PM')
+    check('key', thread_key('+44 7700 900123'), thread_key('07700 900123'))
+    check('key short', thread_key('12345'), '12345')
+    check('gsm', sms_parts('hello'), (5, 160, 1))
+    check('gsm 161', sms_parts('a' * 161), (8, 153, 2))
+    check('ext', sms_parts('€'), (2, 160, 1))
+    check('ucs2', sms_parts('héllo ✓'), (7, 70, 1))
+    check('emoji', sms_parts('😀'), (2, 70, 1))
+    s = Store(':memory:')
+    a = s.add('+1 425 555 0100', 'hi', now - 100, True, 'received', False)
+    s.add('425-555-0100', 'hello back', now - 50, False, 'sent', True)
+    s.add('+1 206 555 0199', 'old', now - 9000, True, 'received', True)
+    th = s.threads()
+    check('threads', [(t['number'], t['text'], t['unread']) for t in th],
+          [('425-555-0100', 'hello back', 1), ('+1 206 555 0199', 'old', 0)])
+    s.mark_read(th[0]['key'])
+    check('read', s.threads()[0]['unread'], 0)
+    check('messages', [m['text'] for m in s.messages(th[0]['key'])], ['hi', 'hello back'])
+    check('search', [m['text'] for m in s.search('HEL')], ['hello back'])
+    check('search %', s.search('%'), [])
+    s.delete(a)
+    check('delete', len(s.messages(th[0]['key'])), 1)
+    for f in fails:
+        print('selftest FAIL ' + f)
+    print('selftest: %d checks failed' % len(fails))
+    return 1 if fails else 0
+
+
+def make_backends(lumia, log, args):
+    from PyQt5.QtCore import QObject, QTimer, pyqtProperty, pyqtSignal, pyqtSlot
+
+    def later(ms, fn):
+        QTimer.singleShot(ms, fn)
+
+    class Messaging(QObject):
+        changed = pyqtSignal()
+        threadsChanged = pyqtSignal()
+        messagesChanged = pyqtSignal(str)       # thread key
+        openRequested = pyqtSignal(str)         # a number from a second start or sms:
+
+        def __init__(self):
+            super().__init__()
+            d = lumia_apps.data_dir(APP)
+            path = ':memory:' if lumia.testRun else os.path.join(d, 'messages-demo.db' if lumia.demo else 'messages.db')
+            self.store = Store(path)
+            self.book = lumia_apps.ContactBook()
+            self.refs = {}                      # our ref (message id) -> True while sending
+            if lumia.demo:
+                self.line = modem.DemoLine(log, later)
+                self.demo_data()
+            else:
+                self.line = modem.ModemLine(log)
+            self.line.on_status = self.changed.emit
+            self.line.on_sms = self.on_sms
+            self.line.on_sms_state = self.on_sms_state
+            lumia.message.connect(self.on_message)
+            for a in args:
+                later(500, lambda a=a: self.openRequested.emit(lumia_apps.number_from_uri(a)))
+
+        def demo_data(self):
+            now = time.time()
+            self.demo_contacts = lumia_apps.parse_vcards(
+                'BEGIN:VCARD\nFN:Ann Lee\nTEL;TYPE=CELL:+1 425 555 0100\nEND:VCARD\n'
+                'BEGIN:VCARD\nFN:Ben Ortiz\nTEL;TYPE=CELL:+1 425 555 0142\nEND:VCARD\n')
+            if self.store.threads():
+                return
+            for num, text, ago, inc in [('+1 425 555 0100', 'Are we still on for lunch?', 3000, True),
+                                        ('+1 425 555 0100', 'Yes! 12:30 at the usual place', 2900, False),
+                                        ('+1 425 555 0100', 'Great, see you there 👍', 2800, True),
+                                        ('+1 425 555 0142', 'The package arrived', 90000, True),
+                                        ('+1 206 555 0199', 'Your code is 482913', 300000, True)]:
+                self.store.add(num, text, now - ago, inc, 'received' if inc else 'sent', not inc or ago > 2900)
+
+        def contacts(self):
+            return self.demo_contacts if lumia.demo else self.book.load()
+
+        def name_for(self, number):
+            for c in self.contacts():
+                for kind, n in c['numbers']:
+                    if lumia_apps.same_number(n, number):
+                        return c['name']
+            return ''
+
+        def on_message(self, text):
+            try:
+                args = json.loads(text)
+            except ValueError:
+                return
+            for a in args:
+                self.openRequested.emit(lumia_apps.number_from_uri(a))
+            if not args:
+                self.openRequested.emit('')
+
+        # ---- line
+        @pyqtProperty(str, notify=changed)
+        def status(self):
+            return self.line.status
+
+        @pyqtProperty(bool, notify=changed)
+        def ready(self):
+            return self.line.ready
+
+        def on_sms(self, number, text, when, received, ref):
+            self.store.add(number, text, when, True, 'received', False)
+            log('message received (%d characters)' % len(text))
+            self.threadsChanged.emit()
+            self.messagesChanged.emit(thread_key(number))
+
+        def on_sms_state(self, ref, state):
+            try:
+                mid = int(ref)
+            except ValueError:
+                return
+            self.store.set_state(mid, state)
+            row = self.store.db.execute('SELECT key FROM messages WHERE id = ?', (mid,)).fetchone()
+            if row:
+                self.messagesChanged.emit(row[0])
+                self.threadsChanged.emit()
+
+        @pyqtSlot(str)
+        def demoReceive(self, number):
+            if isinstance(self.line, modem.DemoLine):
+                self.line.receive(number, 'Sounds good. Talk soon!')
+
+        # ---- conversations
+        @pyqtProperty('QVariantList', notify=threadsChanged)
+        def threads(self):
+            out = []
+            for t in self.store.threads():
+                name = self.name_for(t['number'])
+                text = t['text']
+                if not t['incoming'] and t['state'] in ('failed', 'unsent'):
+                    text = 'Not sent: ' + text
+                out.append({'key': t['key'], 'number': t['number'], 'name': name, 'title': name or t['number'],
+                            'text': text.replace('\n', ' '), 'time': short_time(t['time']), 'unread': t['unread']})
+            return out
+
+        @pyqtSlot(str, result='QVariantList')
+        def messages(self, key):
+            out = []
+            for m in self.store.messages(key):
+                out.append({'id': m['id'], 'text': m['text'], 'incoming': m['incoming'],
+                            'time': bubble_time(m['time']), 'status': STATUS_TEXT.get(m['state'], ''),
+                            'failed': m['state'] in ('failed', 'unsent')})
+            return out
+
+        @pyqtSlot(str, result=str)
+        def keyFor(self, number):
+            return thread_key(number)
+
+        @pyqtSlot(str, result=str)
+        def nameFor(self, number):
+            return self.name_for(number)
+
+        @pyqtSlot(str)
+        def markRead(self, key):
+            self.store.mark_read(key)
+            self.threadsChanged.emit()
+
+        @pyqtSlot(str, str, result=str)
+        def send(self, number, text):
+            """Store and send; returns the conversation's key."""
+            text = text.rstrip()
+            number = number.strip()
+            if not text or not number:
+                return ''
+            state = 'sending' if self.line.ready else 'unsent'
+            mid = self.store.add(number, text, time.time(), False, state, True)
+            log('send: %d characters, %s' % (len(text), state))
+            if self.line.ready:
+                self.line.send_sms(number, text, str(mid))
+            self.threadsChanged.emit()
+            self.messagesChanged.emit(thread_key(number))
+            return thread_key(number)
+
+        @pyqtSlot(int, str, str)
+        def resend(self, mid, number, text):
+            self.store.delete(mid)
+            self.send(number, text)
+
+        @pyqtSlot(str)
+        def deleteThread(self, key):
+            self.store.delete_thread(key)
+            self.threadsChanged.emit()
+
+        @pyqtSlot(int, str)
+        def deleteMessage(self, mid, key):
+            self.store.delete(mid)
+            self.threadsChanged.emit()
+            self.messagesChanged.emit(key)
+
+        @pyqtSlot(str, result='QVariantList')
+        def search(self, text):
+            if not text.strip():
+                return []
+            out = []
+            for m in self.store.search(text.strip()):
+                name = self.name_for(m['number'])
+                out.append({'key': m['key'], 'number': m['number'], 'title': name or m['number'],
+                            'text': m['text'].replace('\n', ' '), 'time': short_time(m['time'])})
+            return out
+
+        @pyqtSlot(str, result='QVariantList')
+        def searchContacts(self, text):
+            out = []
+            for c in lumia_apps.search_contacts(self.contacts(), text):
+                for kind, n in c['numbers']:
+                    out.append({'name': c['name'], 'number': n, 'kind': kind})
+            return out[:30]
+
+        @pyqtSlot(str, result=str)
+        def counter(self, text):
+            used, per, parts = sms_parts(text)
+            return '%d/%d' % (used, per) + (' (%d)' % parts if parts > 1 else '')
+
+    return {'messaging': Messaging()}
+
+
+def main(argv):
+    if '--selftest' in argv:
+        return selftest()
+    return lumia_apps.run(APP, QML, make_backends, TEST_STEPS, argv, icon='dialog-messages')
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

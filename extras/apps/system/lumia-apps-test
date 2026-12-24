@@ -1,0 +1,25 @@
+#!/bin/bash
+# Test run of the Lumia apps on a D:\linux\apps.flag boot (lumia-apps-boot): started by the desktop session's
+# autostart (lumia-apps-test.desktop, whose TryExec is /run/lumia-apps/test-run, there only on that boot). Runs
+# each app with --test-run one after the other: it opens its pages with demo data (no calls or texts; the browser
+# shows a page of its own, no web site), saves a screenshot of each page and logs, then quits. Everything goes to
+# /run/lumia-apps/test, which lumia-apps-log copies to D:\linux\logs\apps-HHMMSS\.
+R=/run/lumia-apps
+T=$R/test
+[ "$(cat $R/mode 2>/dev/null)" = test ] || exit 0
+[ -e $T/runner.started ] && exit 0          # once per boot
+: > $T/runner.started || exit 0
+exec >> $T/runner.log 2>&1
+up() { cut -d' ' -f1 /proc/uptime; }
+echo "runner: $(date), uptime $(up) s, display $DISPLAY, session $XDG_SESSION_TYPE, user $(id -u)"
+sleep 45                                    # the desktop, the keyboard and Wi-Fi settle first
+for app in lumia-phone lumia-messaging lumia-browser; do
+    echo "== $app: start at $(up) s; memory: $(free -m | awk '/^Mem/ {print $3 " MB used, " $7 " MB available"}')"
+    START=$(date +%s)
+    timeout -k 10 300 /usr/local/bin/$app --test-run > $T/$app.stderr.txt 2>&1
+    RC=$?
+    echo "== $app: exit $RC after $(( $(date +%s) - START )) s; $(cat $T/$app.done 2>/dev/null || echo 'no done file')"
+    sleep 3
+done
+echo "runner: done at $(up) s"
+: > $T/all.done

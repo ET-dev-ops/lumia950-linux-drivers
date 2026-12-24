@@ -1,0 +1,10 @@
+module Metro
+Glyph 1.0 Glyph.qml
+AppBar 1.0 AppBar.qml
+AppBarButton 1.0 AppBarButton.qml
+PageHeader 1.0 PageHeader.qml
+Pivot 1.0 Pivot.qml
+PersonPicture 1.0 PersonPicture.qml
+EmptyText 1.0 EmptyText.qml
+TapArea 1.0 TapArea.qml
+Banner 1.0 Banner.qml

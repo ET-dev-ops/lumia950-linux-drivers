@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Messaging
+GenericName=Text Messages
+Comment=Text messages (SMS), laid out like Windows 10 Mobile's Messaging (needs a working modem)
+Exec=/usr/local/bin/lumia-messaging %u
+Icon=dialog-messages
+Terminal=false
+Categories=Network;Chat;Qt;
+MimeType=x-scheme-handler/sms;x-scheme-handler/smsto;
+StartupWMClass=lumia-messaging
+Keywords=sms;text;messages;

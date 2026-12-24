@@ -59,6 +59,24 @@ install -D -m 644 $K/lumia-osk-boot.service      $W/overlay/etc/systemd/system/l
 install -D -m 644 $K/lumia-osk-autostart.desktop $W/overlay/etc/xdg/autostart/lumia-osk.desktop
 install -D -m 644 $K/lumia-osk.desktop           $W/overlay/usr/local/share/applications/lumia-osk.desktop
 install -D -m 644 $K/lumia-osk-env.sh            $W/overlay/etc/xdg/plasma-workspace/env/lumia-osk.sh   # Qt apps report focus (auto-show)
+# Lumia apps (extras/README.md; 2026-12-24): lumia-browser, lumia-phone and lumia-messaging, our own Qt Quick apps laid
+# out like Windows 10 Mobile's Edge, Phone and Messaging (structure and labels read from the FFU), and
+# lumia-apps-boot.service for D:\linux\apps.flag (one test run). Our own code only; no Microsoft file is copied.
+A=$SRC/extras/apps
+AL=$W/overlay/usr/local/lib/lumia-apps
+install -D -m 644 $A/lumia_apps.py $AL/lumia_apps.py
+install -D -m 644 $A/modem.py      $AL/modem.py
+for f in $A/qml/Metro/*; do install -D -m 644 $f $AL/qml/Metro/$(basename $f); done
+for a in browser phone messaging; do
+    install -D -m 644 $A/$a/lumia-$a $AL/$a/lumia-$a
+    for f in $A/$a/qml/*.qml; do install -D -m 644 $f $AL/$a/qml/$(basename $f); done
+    install -D -m 644 $A/system/lumia-$a.desktop $W/overlay/usr/local/share/applications/lumia-$a.desktop
+done
+install -D -m 644 $A/system/lumia-apps-boot         $W/overlay/usr/local/sbin/lumia-apps-boot
+install -D -m 644 $A/system/lumia-apps-log          $W/overlay/usr/local/sbin/lumia-apps-log
+install -D -m 644 $A/system/lumia-apps-boot.service $W/overlay/etc/systemd/system/lumia-apps-boot.service
+install -D -m 644 $A/system/lumia-apps-test         $W/overlay/usr/local/bin/lumia-apps-test
+install -D -m 644 $A/system/lumia-apps-test.desktop $W/overlay/etc/xdg/autostart/lumia-apps-test.desktop
 cd $W/overlay
 find . -type f -exec sed -i 's/\r$//' {} +
 find . -type d -exec chmod 755 {} +
@@ -86,6 +104,17 @@ ln -sf /etc/systemd/system/lumia-osk-boot.service  etc/systemd/system/multi-user
 chmod 755 usr/local/bin/lumia-osk
 python3 usr/local/bin/lumia-osk --selftest      # the key logic (no Qt here); also a syntax check
 python3 -I $SRC/extras/tools/qt-names-check.py usr/local/bin/lumia-osk $(echo $M/usr/lib/python3*/site-packages/PyQt5)   # its Qt names, against the image's PyQt5
+ln -sf /etc/systemd/system/lumia-apps-boot.service etc/systemd/system/multi-user.target.wants/
+chmod 755 usr/local/bin/lumia-apps-test
+bash -n usr/local/bin/lumia-apps-test
+for a in browser phone messaging; do                # the Lumia apps: launchers, logic self-tests, Qt names
+    chmod 755 usr/local/lib/lumia-apps/$a/lumia-$a
+    ln -sf ../lib/lumia-apps/$a/lumia-$a usr/local/bin/lumia-$a
+    python3 -B usr/local/lib/lumia-apps/$a/lumia-$a --selftest | tee /dev/stderr | grep -q '^selftest: 0 checks failed'
+    python3 -I $SRC/extras/tools/qt-names-check.py usr/local/lib/lumia-apps/$a/lumia-$a $(echo $M/usr/lib/python3*/site-packages/PyQt5)
+done
+python3 -I $SRC/extras/tools/qt-names-check.py usr/local/lib/lumia-apps/lumia_apps.py $(echo $M/usr/lib/python3*/site-packages/PyQt5)
+[ -d $M/usr/lib/qt/qml/QtWebEngine ] || echo "WARNING: the image has no QtWebEngine QML module: lumia-browser will not start"
 # Emoji for lumia-osk (2026-12-23; the user approved both downloads): Noto Color Emoji 2.051 from Ubuntu's
 # fonts-noto-color-emoji (OFL; for every app, too), and the emoji list made from emoji-test.txt in Ubuntu's
 # unicode-data 16.0.0 (Emoji 15.1). Both packages are cached in WSL's /root/lumia-cache/emoji. These lines come

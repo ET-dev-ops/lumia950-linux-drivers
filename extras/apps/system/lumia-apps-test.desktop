@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Lumia apps test run
+Comment=On a D:\linux\apps.flag boot only: runs the Lumia apps' test run (extras/apps)
+Exec=/usr/local/bin/lumia-apps-test
+TryExec=/run/lumia-apps/test-run
+Terminal=false
+NoDisplay=true
+X-KDE-autostart-phase=2

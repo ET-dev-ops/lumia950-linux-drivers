@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Phone
+GenericName=Phone
+Comment=Calls, call history and speed dial, laid out like Windows 10 Mobile's Phone (needs a working modem)
+Exec=/usr/local/bin/lumia-phone %u
+Icon=internet-telephony
+Terminal=false
+Categories=Network;Telephony;Qt;
+MimeType=x-scheme-handler/tel;
+StartupWMClass=lumia-phone
+Keywords=call;dial;dialer;

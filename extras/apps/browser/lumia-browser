@@ -1,0 +1,547 @@
+#!/usr/bin/python3
+"""lumia-browser: a web browser laid out like Windows 10 Mobile's Microsoft Edge (extras/apps; our own code).
+
+From the phone's own Edge (MicrosoftEdge.appx in the FFU, read with extras/tools/pri.py and xbf.py; SmallScreenPage):
+- the address bar at the bottom: the tabs button with the number of tabs, the address box ("Search or enter web
+  address") with the page's progress along it and refresh / stop, and "..." (Back is the phone's back key there;
+  Linux has none, so the bar starts with a back button);
+- "...": the hub's four icons in a row (Favorites, Reading list, History, Downloads), then New tab, New InPrivate
+  tab, Forward, Find on page, Add to favorites, Add to reading list, Share, Settings;
+- the hub: FAVORITES, READING LIST, HISTORY, DOWNLOADS; the tabs page with New tab, New InPrivate tab and Close all
+  tabs; a new tab's "Where to next?" with top sites ("Browsing InPrivate" for an InPrivate tab); the find bar
+  ("Enter text to search"); Settings: Choose a theme, Website preference (Mobile version / Desktop version), Open
+  new tabs with (Top sites / A blank page), Search in the address bar with, Clear browsing data, About this app.
+The engine is Qt WebEngine (Chromium 87 in this image), not Edge's EdgeHTML; there is no reading view.
+
+Data: ~/.local/share/lumia-browser (history.db, favorites.json, reading.json, downloads.json, session.json,
+settings.json; profile/ is Chromium's cookies and site storage), ~/.cache/lumia-browser (its cache). InPrivate tabs
+use an off-the-record profile and leave nothing behind.
+
+Usage: lumia-browser [URL | words to search]     (a second start opens it in the running browser)
+       lumia-browser --test-run | --selftest
+"""
+
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import time
+from urllib.parse import quote_plus, urlsplit
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for d in ('/usr/local/lib/lumia-apps', os.path.join(HERE, '..')):
+    if os.path.isfile(os.path.join(d, 'lumia_apps.py')):
+        sys.path.insert(0, d)
+        break
+import lumia_apps                       # noqa: E402
+
+APP = 'lumia-browser'
+QML = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'qml', 'main.qml')
+if not os.path.isfile(QML):
+    QML = '/usr/local/lib/lumia-apps/browser/qml/main.qml'
+
+SEARCH = {'bing': 'https://www.bing.com/search?q=%s',
+          'google': 'https://www.google.com/search?q=%s',
+          'duckduckgo': 'https://duckduckgo.com/?q=%s'}
+SCHEMES = ('http', 'https', 'file', 'about', 'data', 'ftp', 'view-source', 'chrome', 'qrc', 'blob')
+# --touch-events=enabled: pages see a touch device ('ontouchstart', touch events). Without it the phone's first run
+# reported touch false and maxTouchPoints 0 to the page, though X lists the touchscreen as direct touch.
+CHROMIUM_FLAGS = '--enable-features=OverlayScrollbar --enable-smooth-scrolling --touch-events=enabled'
+HISTORY_MAX = 5000
+
+TEST_STEPS = [('newtab', 4000), ('page', 5000), ('menu', 1500), ('find', 2000), ('favorite', 1200),
+              ('address', 1500), ('tabs', 2500), ('private', 2500), ('hub-favorites', 1500),
+              ('hub-history', 1500), ('hub-downloads', 1200), ('settings', 1500), ('clear', 1200), ('main', 1500)]
+
+
+def url_for(text, engine='bing'):
+    """What the address box goes to: TEXT itself if it is an address, else a search for it."""
+    t = (text or '').strip()
+    if not t:
+        return ''
+    m = re.match(r'^([a-zA-Z][a-zA-Z0-9+.-]*):', t)
+    if m and m.group(1).lower() in SCHEMES:
+        return t
+    if ' ' not in t:
+        host = re.split(r'[/?#]', t, maxsplit=1)[0]
+        hostname = host.rsplit('@', 1)[-1]
+        name, _, port = hostname.rpartition(':') if re.search(r':\d+$', hostname) else (hostname, '', '')
+        if name.lower() == 'localhost' or re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}', name) or name.startswith('['):
+            return 'http://' + t
+        labels = name.split('.')
+        if len(labels) >= 2 and all(labels) and re.fullmatch(r'[a-zA-Z]{2,63}|xn--[a-zA-Z0-9-]+', labels[-1]) \
+                and all(re.fullmatch(r'[a-zA-Z0-9-]+', x) for x in labels):
+            return 'https://' + t
+    return SEARCH.get(engine, SEARCH['bing']) % quote_plus(t)
+
+
+def user_agent(default, desktop):
+    """Chromium's own user agent without the QtWebEngine token; for phones an Android one, so sites send their
+    mobile pages (as Edge on the phone said Windows Phone and Android)."""
+    chrome = re.search(r'Chrome/[\d.]+', default or '')
+    chrome = chrome.group(0) if chrome else 'Chrome/87.0.4280.144'
+    webkit = re.search(r'AppleWebKit/[\d.]+ \(KHTML, like Gecko\)', default or '')
+    webkit = webkit.group(0) if webkit else 'AppleWebKit/537.36 (KHTML, like Gecko)'
+    if desktop:
+        plat = re.search(r'\(([^)]*)\)', default or '')
+        plat = plat.group(1) if plat else 'X11; Linux aarch64'
+        return 'Mozilla/5.0 (%s) %s %s Safari/537.36' % (plat, webkit, chrome)
+    return 'Mozilla/5.0 (Linux; Android 10; Lumia 950) %s %s Mobile Safari/537.36' % (webkit, chrome)
+
+
+def host_of(url):
+    try:
+        h = urlsplit(url).hostname or ''
+    except ValueError:
+        h = ''
+    return h[4:] if h.startswith('www.') else h
+
+
+def display_url(url):
+    """The address box when not typing: the site's name (en.m.wikipedia.org), or the whole address for others."""
+    if not url or url == 'about:blank':
+        return ''
+    s = urlsplit(url)
+    if s.scheme in ('http', 'https') and s.hostname:
+        return host_of(url)
+    return url
+
+
+def day_label(t, now=None):
+    now = now or time.time()
+    ln = time.localtime(now)
+    day = time.mktime((ln.tm_year, ln.tm_mon, ln.tm_mday, 0, 0, 0, 0, 0, -1))
+    if t >= now - 3600:
+        return 'Last hour'
+    if t >= day:
+        return 'Today'
+    if t >= day - 86400:
+        return 'Yesterday'
+    if t >= day - 7 * 86400:
+        return 'Last week'
+    return 'Older'
+
+
+def unique_name(directory, name):
+    name = re.sub(r'[/\x00]', '_', name or '').strip().lstrip('.') or 'download'
+    base, ext = os.path.splitext(name)
+    out, n = name, 1
+    while os.path.exists(os.path.join(directory, out)) or os.path.exists(os.path.join(directory, out + '.part')):
+        out = '%s (%d)%s' % (base, n, ext)
+        n += 1
+    return out
+
+
+def download_dir():
+    d = os.path.expanduser('~/Downloads')
+    try:
+        with open(os.path.expanduser('~/.config/user-dirs.dirs'), encoding='utf-8') as f:
+            m = re.search(r'^XDG_DOWNLOAD_DIR="([^"]+)"', f.read(), re.M)
+        if m:
+            d = m.group(1).replace('$HOME', os.path.expanduser('~'))
+    except OSError:
+        pass
+    return d
+
+
+class History:
+    """visits(id, url, title, time): one row per visit; a reload within half an hour refreshes the last row."""
+
+    def __init__(self, path):
+        self.db = sqlite3.connect(path)
+        self.db.execute('CREATE TABLE IF NOT EXISTS visits (id INTEGER PRIMARY KEY, url TEXT, title TEXT, '
+                        'time REAL)')
+        self.db.execute('CREATE INDEX IF NOT EXISTS by_time ON visits (time)')
+        self.db.commit()
+
+    def visit(self, url, title, when=None):
+        when = when or time.time()
+        last = self.db.execute('SELECT id, url, time FROM visits ORDER BY time DESC, id DESC LIMIT 1').fetchone()
+        if last and last[1] == url and when - last[2] < 1800:
+            self.db.execute('UPDATE visits SET time = ?, title = COALESCE(NULLIF(?, \'\'), title) WHERE id = ?',
+                            (when, title, last[0]))
+        else:
+            self.db.execute('INSERT INTO visits (url, title, time) VALUES (?, ?, ?)', (url, title, when))
+            self.db.execute('DELETE FROM visits WHERE id IN (SELECT id FROM visits ORDER BY time DESC '
+                            'LIMIT -1 OFFSET ?)', (HISTORY_MAX,))
+        self.db.commit()
+
+    def set_title(self, url, title):
+        if title:
+            self.db.execute('UPDATE visits SET title = ? WHERE id = (SELECT id FROM visits WHERE url = ? '
+                            'ORDER BY time DESC LIMIT 1)', (title, url))
+            self.db.commit()
+
+    def rows(self, text='', limit=300, now=None):
+        q, args = 'SELECT id, url, title, time FROM visits', []
+        if text:
+            q += " WHERE url LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\'"
+            pat = '%' + re.sub(r'([%_\\])', r'\\\1', text) + '%'
+            args = [pat, pat]
+        q += ' ORDER BY time DESC, id DESC LIMIT ?'
+        out = []
+        for i, url, title, t in self.db.execute(q, args + [limit]).fetchall():
+            out.append({'id': i, 'url': url, 'title': title or display_url(url) or url, 'host': host_of(url),
+                        'day': day_label(t, now), 'time': time.strftime('%I:%M %p', time.localtime(t)).lstrip('0')})
+        return out
+
+    def top_sites(self, n=8, now=None):
+        now = now or time.time()
+        count, latest = {}, {}
+        for url, title, t in self.db.execute('SELECT url, title, time FROM visits WHERE time > ?',
+                                             (now - 30 * 86400,)).fetchall():
+            s = urlsplit(url)
+            if s.scheme not in ('http', 'https') or not s.hostname:
+                continue
+            h = host_of(url)
+            count[h] = count.get(h, 0) + 1
+            if h not in latest or t > latest[h][2]:
+                latest[h] = ('%s://%s/' % (s.scheme, s.hostname), title, t)
+        best = sorted(count, key=lambda h: (-count[h], -latest[h][2]))[:n]
+        return [{'url': latest[h][0], 'host': h, 'title': h} for h in best]
+
+    def delete(self, vid):
+        self.db.execute('DELETE FROM visits WHERE id = ?', (vid,))
+        self.db.commit()
+
+    def clear(self):
+        self.db.execute('DELETE FROM visits')
+        self.db.commit()
+
+
+def selftest():
+    fails = []
+
+    def check(what, got, want):
+        if got != want:
+            fails.append('%s: got %r, want %r' % (what, got, want))
+    check('url', url_for('example.com'), 'https://example.com')
+    check('url path', url_for('en.m.wikipedia.org/wiki/Lumia'), 'https://en.m.wikipedia.org/wiki/Lumia')
+    check('url scheme', url_for('http://a.b/c d'), 'http://a.b/c d')
+    check('localhost', url_for('localhost:8080/x'), 'http://localhost:8080/x')
+    check('ip', url_for('192.168.1.1'), 'http://192.168.1.1')
+    check('search', url_for('lumia 950'), 'https://www.bing.com/search?q=lumia+950')
+    check('search ddg', url_for('3.14', 'duckduckgo'), 'https://duckduckgo.com/?q=3.14')
+    check('search word', url_for('hello'), 'https://www.bing.com/search?q=hello')
+    check('search scheme-like', url_for('note: hi'), 'https://www.bing.com/search?q=note%3A+hi')
+    check('about', url_for('about:blank'), 'about:blank')
+    qt = ('Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) QtWebEngine/5.15.12 '
+          'Chrome/87.0.4280.144 Safari/537.36')
+    check('ua mobile', user_agent(qt, False), 'Mozilla/5.0 (Linux; Android 10; Lumia 950) AppleWebKit/537.36 '
+          '(KHTML, like Gecko) Chrome/87.0.4280.144 Mobile Safari/537.36')
+    check('ua desktop', user_agent(qt, True), 'Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 '
+          '(KHTML, like Gecko) Chrome/87.0.4280.144 Safari/537.36')
+    check('display', display_url('https://www.kde.org/x?y'), 'kde.org')
+    check('display file', display_url('file:///home/a.html'), 'file:///home/a.html')
+    check('display blank', display_url('about:blank'), '')
+    now = time.mktime((2026, 12, 24, 15, 0, 0, 0, 0, -1))
+    check('day hour', day_label(now - 60, now), 'Last hour')
+    check('day today', day_label(now - 5 * 3600, now), 'Today')
+    check('day yesterday', day_label(now - 20 * 3600, now), 'Yesterday')
+    check('day week', day_label(now - 4 * 86400, now), 'Last week')
+    check('day older', day_label(now - 40 * 86400, now), 'Older')
+    h = History(':memory:')
+    h.visit('https://www.kde.org/', 'KDE', now - 100)
+    h.visit('https://www.kde.org/', '', now - 50)
+    h.visit('https://en.wikipedia.org/wiki/A', 'A', now - 40)
+    h.visit('https://en.wikipedia.org/wiki/B', 'B', now - 30)
+    check('history', [(r['url'], r['title']) for r in h.rows(now=now)],
+          [('https://en.wikipedia.org/wiki/B', 'B'), ('https://en.wikipedia.org/wiki/A', 'A'),
+           ('https://www.kde.org/', 'KDE')])
+    check('history filter', [r['title'] for r in h.rows('wiki/a', now=now)], ['A'])
+    check('history filter %', h.rows('%', now=now), [])
+    check('top', [s['host'] for s in h.top_sites(now=now)], ['en.wikipedia.org', 'kde.org'])
+    h.set_title('https://en.wikipedia.org/wiki/B', 'Bee')
+    check('title', h.rows(now=now)[0]['title'], 'Bee')
+    check('unique', unique_name('/nonexistent-dir', 'a/b.txt'), 'a_b.txt')
+    check('unique dot', unique_name('/nonexistent-dir', '.bashrc'), 'bashrc')
+    for f in fails:
+        print('selftest FAIL ' + f)
+    print('selftest: %d checks failed' % len(fails))
+    return 1 if fails else 0
+
+
+def clear_site_data_if_asked(d):
+    """Clear browsing data's 'Cookies and saved website data' takes effect here, before Chromium opens them."""
+    mark = os.path.join(d, 'clear-site-data')
+    if os.path.exists(mark):
+        shutil.rmtree(os.path.join(d, 'profile'), ignore_errors=True)
+        try:
+            os.remove(mark)
+        except OSError:
+            pass
+        return True
+    return False
+
+
+def make_backends(lumia, log, args):
+    from PyQt5.QtCore import QObject, QTimer, pyqtProperty, pyqtSignal, pyqtSlot
+
+    class Browser(QObject):
+        favoritesChanged = pyqtSignal()
+        readingChanged = pyqtSignal()
+        historyChanged = pyqtSignal()
+        downloadsChanged = pyqtSignal()
+        openRequested = pyqtSignal(str)
+
+        def __init__(self):
+            super().__init__()
+            self.dir = lumia_apps.data_dir(APP)
+            test = lumia.testRun
+
+            def store(name, default):
+                return lumia_apps.JsonStore(None if test else os.path.join(self.dir, name), default)
+            self.hist = History(':memory:' if test else os.path.join(self.dir, 'history.db'))
+            self.fav = store('favorites.json', [])
+            self.reading = store('reading.json', [])
+            self.downloads_ = store('downloads.json', [])
+            self.session_ = store('session.json', {})
+            self.stamp = 0
+            self.next_dl = int(time.time())
+            if test:
+                now = time.time()
+                for url, title, ago in [('https://en.m.wikipedia.org/wiki/Microsoft_Lumia_950', 'Lumia 950', 7200),
+                                        ('https://en.m.wikipedia.org/wiki/Linux', 'Linux', 3000),
+                                        ('https://kde.org/', 'KDE Community', 90000),
+                                        ('https://duckduckgo.com/', 'DuckDuckGo', 200000)]:
+                    self.hist.visit(url, title, now - ago)
+                self.downloads_.data = [{'id': 1, 'name': 'manual.pdf', 'path': '/nonexistent/manual.pdf',
+                                         'url': 'https://example.org/manual.pdf', 'state': 'done',
+                                         'time': now - 4000, 'size': 1843200}]
+            lumia.message.connect(self.on_message)
+            for a in args:
+                QTimer.singleShot(0, lambda a=a: self.openRequested.emit(a))
+
+        def on_message(self, text):
+            import json
+            try:
+                got = json.loads(text)
+            except ValueError:
+                return
+            for a in got:
+                self.openRequested.emit(a)
+            if not got:
+                self.openRequested.emit('')
+
+        # ---- addresses
+        @pyqtSlot(str, str, result=str)
+        def urlFor(self, text, engine):
+            return url_for(text, engine)
+
+        @pyqtSlot(str, bool, result=str)
+        def userAgent(self, default, desktop):
+            return user_agent(default, desktop)
+
+        @pyqtSlot(str, result=str)
+        def displayUrl(self, url):
+            return display_url(url)
+
+        @pyqtSlot(str, result=str)
+        def hostOf(self, url):
+            return host_of(url)
+
+        @pyqtSlot(str, result=str)
+        def chromiumVersion(self, ua):
+            m = re.search(r'Chrome/([\d.]+)', ua)
+            return m.group(1) if m else ''
+
+        # ---- history
+        @pyqtProperty(int, notify=historyChanged)
+        def historyStamp(self):
+            return self.stamp
+
+        def _changed(self):
+            self.stamp += 1
+            self.historyChanged.emit()
+
+        @pyqtSlot(str, str)
+        def visit(self, url, title):
+            if urlsplit(url).scheme in ('http', 'https', 'file', 'ftp'):
+                self.hist.visit(url, title)
+                self._changed()
+
+        @pyqtSlot(str, str)
+        def setTitle(self, url, title):
+            self.hist.set_title(url, title)
+            self._changed()
+
+        @pyqtSlot(str, result='QVariantList')
+        def historyRows(self, text):
+            return self.hist.rows(text.strip())
+
+        @pyqtSlot(int)
+        def deleteVisit(self, vid):
+            self.hist.delete(vid)
+            self._changed()
+
+        @pyqtSlot(result='QVariantList')
+        def topSites(self):
+            return self.hist.top_sites()
+
+        @pyqtSlot(str, result='QVariantList')
+        def suggest(self, text):
+            t = text.strip().lower()
+            if not t:
+                return []
+            out, seen = [], set()
+            for f in self.fav.data:
+                if (t in f['url'].lower() or t in f['title'].lower()) and f['url'] not in seen:
+                    seen.add(f['url'])
+                    out.append({'url': f['url'], 'title': f['title'], 'kind': 'favorite'})
+            for r in self.hist.rows(t, 50):
+                if r['url'] not in seen:
+                    seen.add(r['url'])
+                    out.append({'url': r['url'], 'title': r['title'], 'kind': 'history'})
+            return out[:6]
+
+        # ---- favorites and reading list
+        @pyqtProperty('QVariantList', notify=favoritesChanged)
+        def favorites(self):
+            return list(self.fav.data)
+
+        @pyqtProperty('QVariantList', notify=readingChanged)
+        def readingList(self):
+            return list(self.reading.data)
+
+        @pyqtSlot(str, result=bool)
+        def isFavorite(self, url):
+            return any(f['url'] == url for f in self.fav.data)
+
+        @pyqtSlot(str, str)
+        def addFavorite(self, url, title):
+            if url and not self.isFavorite(url):
+                self.fav.data.insert(0, {'url': url, 'title': title or display_url(url), 'time': time.time()})
+                self.fav.save()
+                self.favoritesChanged.emit()
+
+        @pyqtSlot(str)
+        def removeFavorite(self, url):
+            self.fav.data = [f for f in self.fav.data if f['url'] != url]
+            self.fav.save()
+            self.favoritesChanged.emit()
+
+        @pyqtSlot(str, str)
+        def addReading(self, url, title):
+            if url and not any(r['url'] == url for r in self.reading.data):
+                self.reading.data.insert(0, {'url': url, 'title': title or display_url(url), 'time': time.time(),
+                                             'host': host_of(url)})
+                self.reading.save()
+                self.readingChanged.emit()
+
+        @pyqtSlot(str)
+        def removeReading(self, url):
+            self.reading.data = [r for r in self.reading.data if r['url'] != url]
+            self.reading.save()
+            self.readingChanged.emit()
+
+        # ---- downloads
+        @pyqtProperty('QVariantList', notify=downloadsChanged)
+        def downloads(self):
+            out = []
+            for d in self.downloads_.data:
+                d = dict(d)
+                d['when'] = day_label(d['time'])
+                size = d.get('size') or 0
+                d['sizeText'] = ('%.1f MB' % (size / 1048576.0)) if size >= 1048576 else \
+                    ('%d KB' % max(1, size // 1024)) if size else ''
+                out.append(d)
+            return out
+
+        @pyqtProperty(str, constant=True)
+        def downloadDir(self):
+            d = download_dir()
+            os.makedirs(d, exist_ok=True)
+            return d
+
+        @pyqtSlot(str, result=str)
+        def downloadName(self, name):
+            return unique_name(self.downloadDir, name)
+
+        @pyqtSlot(str, str, result=int)
+        def downloadStarted(self, path, url):
+            self.next_dl += 1
+            self.downloads_.data.insert(0, {'id': self.next_dl, 'name': os.path.basename(path), 'path': path,
+                                            'url': url, 'state': 'downloading', 'time': time.time(), 'size': 0})
+            del self.downloads_.data[200:]
+            self.downloads_.save()
+            self.downloadsChanged.emit()
+            log('download started')
+            return self.next_dl
+
+        @pyqtSlot(int, str, float)
+        def downloadFinished(self, did, state, size):
+            for d in self.downloads_.data:
+                if d['id'] == did:
+                    d['state'], d['size'] = state, int(size)
+            self.downloads_.save()
+            self.downloadsChanged.emit()
+            log('download %s (%d bytes)' % (state, size))
+
+        @pyqtSlot(int)
+        def removeDownload(self, did):
+            self.downloads_.data = [d for d in self.downloads_.data if d['id'] != did]
+            self.downloads_.save()
+            self.downloadsChanged.emit()
+
+        @pyqtSlot(str, result=bool)
+        def fileExists(self, path):
+            return os.path.isfile(path)
+
+        # ---- session and clearing
+        @pyqtProperty('QVariantMap', constant=True)
+        def session(self):
+            return dict(self.session_.data)
+
+        @pyqtSlot('QVariantList', int)
+        def saveSession(self, urls, current):
+            data = {'tabs': [u for u in urls if u], 'current': current}
+            if data != self.session_.data:
+                self.session_.data = data
+                self.session_.save()
+
+        @pyqtSlot(bool, bool, bool)
+        def clearData(self, history, site_data, downloads):
+            if history:
+                self.hist.clear()
+                self._changed()
+            if downloads:
+                self.downloads_.data = [d for d in self.downloads_.data if d['state'] == 'downloading']
+                self.downloads_.save()
+                self.downloadsChanged.emit()
+            if site_data and not lumia.testRun:
+                with open(os.path.join(self.dir, 'clear-site-data'), 'w') as f:
+                    f.write('asked %s\n' % time.ctime())
+            log('cleared: history %s, cookies and site data %s, download list %s' % (history, site_data, downloads))
+
+        @pyqtProperty(str, constant=True)
+        def profileDir(self):
+            return os.path.join(self.dir, 'profile')
+
+        @pyqtProperty(str, constant=True)
+        def cacheDir(self):
+            return os.path.expanduser('~/.cache/' + APP)
+
+    return {'browser': Browser()}
+
+
+def main(argv):
+    if '--selftest' in argv:
+        return selftest()
+    cfg = lumia_apps.config(APP)
+    os.environ.setdefault('QTWEBENGINE_CHROMIUM_FLAGS', cfg.get('chromium_flags', CHROMIUM_FLAGS))
+    try:            # Chromium's sandbox needs user namespaces (the kernel has them); without, run unsandboxed
+        with open('/proc/sys/user/max_user_namespaces') as f:
+            userns = int(f.read()) > 0
+    except (OSError, ValueError):
+        userns = False
+    if not userns or cfg.get('sandbox', 'on') == 'off':
+        os.environ['QTWEBENGINE_DISABLE_SANDBOX'] = '1'
+        print('%s: Chromium sandbox off (user namespaces: %s)' % (APP, userns), file=sys.stderr)
+    if '--test-run' not in argv and clear_site_data_if_asked(lumia_apps.data_dir(APP)):
+        print('%s: cookies and site data cleared' % APP, file=sys.stderr)
+    return lumia_apps.run(APP, QML, make_backends, TEST_STEPS, argv, webengine=True, icon='internet-web-browser')
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

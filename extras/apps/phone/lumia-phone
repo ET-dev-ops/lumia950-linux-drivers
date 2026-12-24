@@ -1,0 +1,382 @@
+#!/usr/bin/python3
+"""lumia-phone: the phone app, laid out like Windows 10 Mobile's Phone (extras/apps; our own code).
+
+From the phone's own app (Comms.Apps.Calls in the FFU, read with extras/tools/pri.py and xbf.py):
+- the main page: the app's name, then two tabs with icons, History and Speed dial (MainPage, TabPivotStyle);
+- the command bar: Dial pad, Phone book, Search; "..." for Select calls and Delete all;
+- History: a person picture, the name or number with a count when the same call repeats, and a line like
+  "Mobile, Outgoing, 3:42 PM" (IDS_CALLHISTORY_SUBITEMFORMAT_METHOD);
+- the dial pad (DialerPanel, Keypad): the number typed, backspace, contacts that match, 1-9 * 0 # with letters,
+  0 held for +, and the wide Call button (keys 64 px high, 72 on tall screens);
+- the short labels (History, Speed dial, Dial pad, Phone book, Missed call); longer hints are in our own words.
+The in-call screen is ours (it was a system component, not part of this app).
+
+Calls go through ModemManager (modem.py). The Lumia 950's modem and audio don't work under Linux yet, so today it
+shows why there is no line; --demo gives a pretend line to try the screens. Call history and speed dial live in
+~/.local/share/lumia-phone; contacts are the desktop's vCards (~/.local/share/kpeoplevcard).
+
+Usage: lumia-phone [--demo] [NUMBER | tel:NUMBER]   (a second start hands NUMBER to the running app)
+       lumia-phone --test-run    open every page, save screenshots, quit (D:\\linux\\apps.flag boot)
+       lumia-phone --selftest    the logic, without Qt
+"""
+
+import json
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for d in ('/usr/local/lib/lumia-apps', os.path.join(HERE, '..')):
+    if os.path.isfile(os.path.join(d, 'lumia_apps.py')):
+        sys.path.insert(0, d)
+        break
+import lumia_apps                       # noqa: E402
+import modem                            # noqa: E402
+
+APP = 'lumia-phone'
+QML = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'qml', 'main.qml')
+if not os.path.isfile(QML):
+    QML = '/usr/local/lib/lumia-apps/phone/qml/main.qml'
+HISTORY_MAX = 500
+SPEED_DIAL_MAX = 30
+
+TEST_STEPS = [('history', 1500), ('menu', 1200), ('speeddial', 1200), ('dialpad', 1500), ('dialpad-typed', 1200),
+              ('call', 4500), ('call-keypad', 1200), ('hangup', 1500), ('incoming', 1500), ('answer', 1500),
+              ('phonebook', 1500), ('search', 1500), ('details', 1500), ('main', 1000)]
+
+KEY_LETTERS = {'2': 'abc', '3': 'def', '4': 'ghi', '5': 'jkl', '6': 'mno', '7': 'pqrs', '8': 'tuv', '9': 'wxyz'}
+
+
+def when_text(t, now=None):
+    """3:42 PM today, Yesterday, a weekday within a week, else 12/20/2026 (the Phone app's short forms)."""
+    now = now or time.time()
+    lt, ln = time.localtime(t), time.localtime(now)
+    day = time.mktime((ln.tm_year, ln.tm_mon, ln.tm_mday, 0, 0, 0, 0, 0, -1))
+    if t >= day:
+        return time.strftime('%I:%M %p', lt).lstrip('0')
+    if t >= day - 86400:
+        return 'Yesterday'
+    if t >= day - 6 * 86400:
+        return time.strftime('%A', lt)
+    return '%d/%d/%d' % (lt.tm_mon, lt.tm_mday, lt.tm_year)
+
+
+def duration_text(s):
+    s = int(max(0, s))
+    return '%d:%02d:%02d' % (s // 3600, s // 60 % 60, s % 60) if s >= 3600 else '%d:%02d' % (s // 60, s % 60)
+
+
+def group_history(entries, name_for):
+    """Consecutive calls with the same number and the same kind become one row with a count."""
+    rows = []
+    for e in entries:
+        kind = 'missed' if e.get('missed') else 'incoming' if e.get('incoming') else 'outgoing'
+        if rows and rows[-1]['kind'] == kind and lumia_apps.same_number(rows[-1]['number'], e['number']):
+            rows[-1]['count'] += 1
+            rows[-1]['ids'].append(e['id'])
+            continue
+        name, ntype = name_for(e['number'])
+        label = {'missed': 'Missed call', 'incoming': 'Incoming', 'outgoing': 'Outgoing'}[kind]
+        detail = ', '.join(x for x in (ntype if name else '', label, when_text(e['start'])) if x)
+        rows.append({'number': e['number'], 'name': name, 'title': name or e['number'] or 'Unknown',
+                     'kind': kind, 'count': 1, 'detail': detail, 'ids': [e['id']], 'start': e['start'],
+                     'duration': duration_text(e.get('duration', 0))})
+    return rows
+
+
+T9 = {ch: k for k, letters in KEY_LETTERS.items() for ch in letters}
+
+
+def smart_matches(typed, contacts, limit=20):
+    """Contacts whose number contains the digits typed, or with a name word spelled by them on the keypad."""
+    d = ''.join(ch for ch in typed if ch.isdigit())
+    if not d:
+        return []
+    out = []
+    for c in contacts:
+        spelled = any(''.join(T9.get(ch, '') for ch in w).startswith(d) for w in c['name'].lower().split())
+        for kind, n in c['numbers']:
+            if spelled or d in ''.join(ch for ch in n if ch.isdigit()):
+                out.append({'name': c['name'], 'number': n, 'kind': kind})
+                break
+        if len(out) >= limit:
+            break
+    return out
+
+
+def selftest():
+    fails = []
+
+    def check(what, got, want):
+        if got != want:
+            fails.append('%s: got %r, want %r' % (what, got, want))
+    now = time.mktime((2026, 12, 24, 15, 0, 0, 0, 0, -1))
+    check('today', when_text(now - 3600, now), '2:00 PM')
+    check('yesterday', when_text(now - 86400, now), 'Yesterday')
+    check('older', when_text(now - 30 * 86400, now), '11/24/2026')
+    check('duration', duration_text(75), '1:15')
+    check('duration h', duration_text(3725), '1:02:05')
+    names = {'+15551234567': ('Ann Lee', 'Mobile')}
+
+    def name_for(n):
+        for k, v in names.items():
+            if lumia_apps.same_number(k, n):
+                return v
+        return '', ''
+    hist = [{'id': 1, 'number': '555-123-4567', 'incoming': False, 'start': now - 60},
+            {'id': 2, 'number': '+1 555 123 4567', 'incoming': False, 'start': now - 120},
+            {'id': 3, 'number': '0700111222', 'incoming': True, 'missed': True, 'start': now - 300}]
+    rows = group_history(hist, name_for)
+    check('grouped', [(r['title'], r['count'], r['kind']) for r in rows],
+          [('Ann Lee', 2, 'outgoing'), ('0700111222', 1, 'missed')])
+    check('detail', rows[0]['detail'], 'Mobile, Outgoing, 2:59 PM')
+    contacts = lumia_apps.parse_vcards('BEGIN:VCARD\nFN:Ann Lee\nTEL;TYPE=CELL:+1 555 123 4567\nEND:VCARD\n'
+                                       'BEGIN:VCARD\nN:Doe;John;;;\nTEL;TYPE=HOME:0700 111 222\nEND:VCARD\n')
+    check('vcards', [(c['name'], c['numbers']) for c in contacts],
+          [('Ann Lee', [('Mobile', '+1 555 123 4567')]), ('John Doe', [('Home', '0700 111 222')])])
+    check('t9 name', [m['name'] for m in smart_matches('266', contacts)], ['Ann Lee'])
+    check('t9 digits', [m['name'] for m in smart_matches('111', contacts)], ['John Doe'])
+    check('initials', lumia_apps.initials('Ann Lee'), 'AL')
+    check('initials number', lumia_apps.initials('+1 555'), '')
+    check('same number', lumia_apps.same_number('+44 7700 900123', '07700900123'), True)
+    check('tel uri', lumia_apps.number_from_uri('tel:+1%20425%20555%200100'), '+1 425 555 0100')
+    check('sms uri', lumia_apps.number_from_uri('smsto:0700111222?body=hi'), '0700111222')
+    check('plain', lumia_apps.number_from_uri(' 112 '), '112')
+    for f in fails:
+        print('selftest FAIL ' + f)
+    print('selftest: %d checks failed' % len(fails))
+    return 1 if fails else 0
+
+
+def make_backends(lumia, log, args):
+    from PyQt5.QtCore import QObject, QTimer, pyqtProperty, pyqtSignal, pyqtSlot
+
+    def later(ms, fn):
+        QTimer.singleShot(ms, fn)
+
+    class Phone(QObject):
+        changed = pyqtSignal()
+        historyChanged = pyqtSignal()
+        speedDialChanged = pyqtSignal()
+        callChanged = pyqtSignal()
+        dialRequested = pyqtSignal(str)
+
+        def __init__(self):
+            super().__init__()
+            d = lumia_apps.data_dir(APP)
+            self.book = lumia_apps.ContactBook()
+            demo = '-demo' if lumia.demo else ''         # a demo never touches the real lists
+            self.hist = lumia_apps.JsonStore(os.path.join(d, 'history%s.json' % demo), [])
+            self.speed = lumia_apps.JsonStore(os.path.join(d, 'speeddial%s.json' % demo), [])
+            if lumia.testRun:
+                self.hist.data, self.speed.data = [], []
+                self.hist.path = self.speed.path = None     # nothing saved in a test run
+            self._call = {}
+            self.tick = QTimer()
+            self.tick.setInterval(1000)
+            self.tick.timeout.connect(self.callChanged.emit)
+            if lumia.demo:
+                self.line = modem.DemoLine(log, later)
+                self.demo_data()
+            else:
+                self.line = modem.ModemLine(log)
+            self.line.on_status = self.changed.emit
+            self.line.on_call = self.on_call
+            lumia.message.connect(self.on_message)
+            for a in args:
+                later(500, lambda a=a: self.dialRequested.emit(lumia_apps.number_from_uri(a)))
+
+        def demo_data(self):
+            now = time.time()
+            if not self.hist.data:
+                self.hist.data = [
+                    {'id': 1, 'number': '+1 425 555 0100', 'incoming': True, 'start': now - 600, 'duration': 312},
+                    {'id': 2, 'number': '+1 425 555 0100', 'incoming': True, 'start': now - 1800, 'duration': 40},
+                    {'id': 3, 'number': '+1 206 555 0199', 'incoming': True, 'missed': True, 'start': now - 7200},
+                    {'id': 4, 'number': '+44 20 7946 0958', 'incoming': False, 'start': now - 90000,
+                     'duration': 65},
+                    {'id': 5, 'number': '+1 425 555 0142', 'incoming': False, 'start': now - 3 * 86400,
+                     'duration': 1260}]
+            self.demo_contacts = lumia_apps.parse_vcards(
+                'BEGIN:VCARD\nFN:Ann Lee\nTEL;TYPE=CELL:+1 425 555 0100\nEND:VCARD\n'
+                'BEGIN:VCARD\nFN:Ben Ortiz\nTEL;TYPE=WORK:+1 425 555 0142\nEND:VCARD\n'
+                'BEGIN:VCARD\nFN:Carla Mendes\nTEL;TYPE=CELL:+44 20 7946 0958\nEND:VCARD\n')
+            if not self.speed.data:
+                self.speed.data = [{'name': 'Ann Lee', 'number': '+1 425 555 0100', 'kind': 'Mobile'}]
+
+        def contacts(self):
+            if lumia.demo:
+                return self.demo_contacts
+            return self.book.load()
+
+        def name_for(self, number):
+            for c in self.contacts():
+                for kind, n in c['numbers']:
+                    if lumia_apps.same_number(n, number):
+                        return c['name'], kind
+            return '', ''
+
+        def on_message(self, text):
+            try:
+                args = json.loads(text)
+            except ValueError:
+                return
+            for a in args:
+                self.dialRequested.emit(lumia_apps.number_from_uri(a))
+            if not args:
+                self.dialRequested.emit('')
+
+        # ---- line
+        @pyqtProperty(str, notify=changed)
+        def status(self):
+            return self.line.status
+
+        @pyqtProperty(bool, notify=changed)
+        def ready(self):
+            return self.line.ready
+
+        @pyqtProperty(int, notify=changed)
+        def signal(self):
+            return self.line.signal
+
+        def on_call(self, c):
+            prev = self._call
+            self._call = c if c['state'] != 'terminated' else {}
+            if c['state'] == 'terminated':
+                self.tick.stop()
+                if prev.get('path') == c['path'] or not prev:
+                    self.record(c)
+            elif c['state'] == 'active':
+                self.tick.start()
+            self.callChanged.emit()
+
+        def record(self, c):
+            answered = c.get('answered')
+            e = {'id': int(time.time() * 1000), 'number': c.get('number', ''), 'incoming': c.get('incoming', False),
+                 'missed': bool(c.get('incoming') and not answered), 'start': c.get('start', time.time()),
+                 'duration': int(time.time() - answered) if answered else 0}
+            self.hist.data.insert(0, e)
+            del self.hist.data[HISTORY_MAX:]
+            self.hist.save()
+            self.historyChanged.emit()
+
+        @pyqtProperty('QVariantMap', notify=callChanged)
+        def call(self):
+            if not self._call:
+                return {}
+            c = dict(self._call)
+            name, kind = self.name_for(c.get('number', ''))
+            c['name'] = name
+            c['kind'] = kind
+            c['seconds'] = int(time.time() - c['answered']) if c.get('answered') else 0
+            c['time'] = duration_text(c['seconds'])
+            return c
+
+        @pyqtSlot(str, result=bool)
+        def dial(self, number):
+            number = number.strip()
+            if not number:
+                return False
+            log('dial (%d digits)' % len(lumia_apps.digits(number)))
+            if not self.line.ready:
+                return False
+            return bool(self.line.dial(number))
+
+        @pyqtSlot()
+        def answer(self):
+            if self._call:
+                self.line.answer(self._call['path'])
+
+        @pyqtSlot()
+        def hangup(self):
+            if self._call:
+                self.line.hangup(self._call['path'])
+
+        @pyqtSlot(str)
+        def dtmf(self, tone):
+            if self._call and self._call.get('state') == 'active':
+                self.line.dtmf(self._call['path'], tone)
+
+        @pyqtSlot(str)
+        def demoRing(self, number):
+            if isinstance(self.line, modem.DemoLine):
+                self.line.ring_in(number)
+
+        # ---- history and speed dial
+        @pyqtProperty('QVariantList', notify=historyChanged)
+        def history(self):
+            return group_history(self.hist.data, self.name_for)
+
+        @pyqtSlot('QVariantList')
+        def deleteHistory(self, ids):
+            ids = set(int(i) for i in ids)
+            self.hist.data = [e for e in self.hist.data if e['id'] not in ids]
+            self.hist.save()
+            self.historyChanged.emit()
+
+        @pyqtSlot()
+        def clearHistory(self):
+            self.hist.data = []
+            self.hist.save()
+            self.historyChanged.emit()
+
+        @pyqtProperty('QVariantList', notify=speedDialChanged)
+        def speedDial(self):
+            return list(self.speed.data)
+
+        @pyqtSlot(str, str, str, result=bool)
+        def addSpeedDial(self, name, number, kind):
+            if len(self.speed.data) >= SPEED_DIAL_MAX or any(
+                    lumia_apps.same_number(s['number'], number) for s in self.speed.data):
+                return False
+            self.speed.data.append({'name': name or number, 'number': number, 'kind': kind})
+            self.speed.save()
+            self.speedDialChanged.emit()
+            return True
+
+        @pyqtSlot(int)
+        def removeSpeedDial(self, i):
+            if 0 <= i < len(self.speed.data):
+                del self.speed.data[i]
+                self.speed.save()
+                self.speedDialChanged.emit()
+
+        # ---- contacts
+        @pyqtSlot(str, result='QVariantList')
+        def searchContacts(self, text):
+            out = []
+            for c in lumia_apps.search_contacts(self.contacts(), text):
+                for kind, n in c['numbers']:
+                    out.append({'name': c['name'], 'number': n, 'kind': kind})
+            return out
+
+        @pyqtSlot(str, result='QVariantList')
+        def smartDial(self, typed):
+            return smart_matches(typed, self.contacts())
+
+        @pyqtSlot(str, result=str)
+        def nameFor(self, number):
+            return self.name_for(number)[0]
+
+        @pyqtSlot(str, str, result=bool)
+        def saveContact(self, name, number):
+            if not name.strip() or not number.strip():
+                return False
+            if lumia.demo:
+                self.demo_contacts.append({'name': name.strip(), 'numbers': [('Mobile', number.strip())]})
+            else:
+                self.book.add(name.strip(), number.strip())
+            self.historyChanged.emit()
+            return True
+
+    return {'phone': Phone()}
+
+
+def main(argv):
+    if '--selftest' in argv:
+        return selftest()
+    return lumia_apps.run(APP, QML, make_backends, TEST_STEPS, argv, icon='internet-telephony')
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

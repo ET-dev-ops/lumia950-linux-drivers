@@ -1,0 +1,13 @@
+[Unit]
+Description=Lumia apps: boot switch (apps.flag test run)
+# The apps (extras/apps) read /run/lumia-apps/mode, which this writes. Enabled by build-firstboot.sh. Without it
+# (or if the boot partition is not mounted) the apps run as normal and no test runs.
+RequiresMountsFor=/mnt/lumiaboot
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/lumia-apps-boot
+
+[Install]
+WantedBy=multi-user.target
