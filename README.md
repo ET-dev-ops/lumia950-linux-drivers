@@ -24,7 +24,7 @@ every test.
 | Compass, pressure, light/proximity | | Detected |
 | Hall sensor (flip cover) | | Detected; it reads "closed" without a cover, so lid actions are off |
 | Bluetooth: QCA6174 over UART | | Firmware loads, setup completes |
-| Wi-Fi: QCA6174 over PCIe | `lumia-wifi-pcie` (PCIe host for the link the UEFI trained), stock `ath10k_pci` | In progress: on a test boot (`D:\linux\wifitest.flag` = `apq`) the card comes up and scans (networks show in Plasma); connecting not tested yet, and normal boots do not start it |
+| Wi-Fi: QCA6174 over PCIe | `lumia-wifi-pcie` (PCIe host for the link the UEFI trained), stock `ath10k_pci` | Works on every boot (since 2026-12-23): joins a saved WPA2/WPA3 network by itself about 104 s after power-on and reaches the internet; 2.4 and 5 GHz. `D:\linux\nowifi.flag` turns it off |
 | USB | `lumia-usb-hsphy` | Works: USB 2 networking to a PC on every boot (the phone is 169.254.42.1; ssh, about 40 MB/s) and a serial console beside it (a COM port with a login prompt; `scripts/usb-serial.ps1`); `D:\linux\nousbphy.flag` turns USB off, `D:\linux\nousbserial.flag` only the serial port. Not yet: USB 3, host mode / OTG, the USB-C mux |
 | NFC (PN544), FM radio (Si470x) | | Detected |
 | Audio: WCD9330 codec, TAS2552 amplifier | | Not working |

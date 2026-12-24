@@ -1,11 +1,16 @@
 #!/bin/bash
-# Wi-Fi one-boot tests (WIFI-DESIGN.md), started by lumia-wifi.service when one of these flags is on D:\linux:
-#   pcieprobe.flag  step 1: lumia-pcie-probe, read-only probe of PCIe0 and the QCA6174.
-#   wifitest.flag   step 2: lumia-wifi-test, ath10k over the UEFI-trained PCIe link. Words in the flag:
-#                   "apq" (INTx on GIC SPI 244/245/247/248 instead of the DSDT's 272-275), "noaspm" (ASPM off),
-#                   "rawbd" (the board file exactly as shipped, checksum not recomputed), "nol16" (no L16 vote).
-# Both flags are deleted (and the deletion synced) before anything runs, so the next boot is a normal one even if
-# this one hangs. With both flags, the probe runs first.
+# Wi-Fi (WIFI-DESIGN.md), started by lumia-wifi.service on every boot. Flags on D:\linux:
+#   (none)          every boot: lumia-wifi-test boot (take-over with INTx on SPI 244-248 and the L16 vote, board
+#                   data, ath10k_pci; log wifi-*.txt). NetworkManager joins saved networks itself.
+#   nowifi.flag     the off switch: no Wi-Fi on any boot while it is there (the user deletes it). One-boot flags
+#                   below still run: they are explicit requests.
+#   pcieprobe.flag  one boot, step 1: lumia-pcie-probe, read-only probe of PCIe0 and the QCA6174 (before the rest).
+#   wifitest.flag   one boot: lumia-wifi-test with the words in the flag instead of the every-boot run: "acpi"
+#                   (INTx on the DSDT's SPI 272-275, which never fire), "noaspm" (ASPM off), "rawbd" (the board
+#                   file exactly as shipped, checksum not recomputed), "nol16" (no L16 vote); log wifitest-*.txt
+#                   with an lspci dump and a scan.
+# The one-boot flags are deleted (and the deletion synced) before anything runs, so the next boot is a normal one
+# even if this one hangs. nowifi.flag is never deleted here.
 set -u
 B=/mnt/lumiaboot/linux
 L=$B/logs
@@ -30,5 +35,9 @@ fi
 if [ $TEST = 1 ]; then
     # shellcheck disable=SC2086
     /usr/local/sbin/lumia-wifi-test $L $WORDS
+elif [ -f $B/nowifi.flag ]; then
+    echo "lumia-wifi: Wi-Fi off on this boot (D:\\linux\\nowifi.flag)"
+else
+    /usr/local/sbin/lumia-wifi-test $L boot
 fi
 exit 0

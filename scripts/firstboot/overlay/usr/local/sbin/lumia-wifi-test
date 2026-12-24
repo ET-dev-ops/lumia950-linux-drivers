@@ -1,9 +1,13 @@
 #!/bin/bash
-# Wi-Fi step 2 (WIFI-DESIGN.md, option A), one boot (D:\linux\wifitest.flag; lumia-wifi starts it).
-# Words (from the flag): "apq" = INTx on GIC SPI 244/245/247/248 instead of the DSDT's 272-275; "noaspm" = ASPM
+# Wi-Fi bring-up (WIFI-DESIGN.md, option A). lumia-wifi starts it on every boot with the word "boot" (unless
+# D:\linux\nowifi.flag), or for one test boot with the words in D:\linux\wifitest.flag.
+# Words: "boot" = the every-boot bring-up: log wifi-*.txt, no lspci dump, no scan, then NetworkManager's state
+# (it connects to saved networks itself); "acpi" = INTx on the DSDT's GIC SPI 272-275, which never fire (step 2,
+# run 1); the default since step 3 is SPI 244/245/247/248 ("apq", still accepted); "noaspm" = ASPM
 # policy "performance" (ASPM off on the new link) before the take-over; "rawbd" = the board file exactly as shipped
 # (by default its checksum field is recomputed, see lumia-ath10k-board2); "nol16" = no L16 vote (by default the
 # module votes the RPM's L16, 2.7 V, on after the take-over, as Windows does for Wi-Fi; probe 1 found it off).
+# lumia-wifi-pcie.ko's own intx default is still "acpi" (the module is unchanged); this script always passes intx.
 # 1. lumia-wifi-pcie.ko: read-only checks (PCIe0 powered, link up, the UEFI's config window, the card a QCA6174);
 #    if they pass it adds the ECAM host node at run time and Linux enumerates the root port and the card. If they
 #    fail it refuses and nothing else happens.
@@ -13,31 +17,38 @@
 #    pointing at /run/lumia-wifi/fw. The firmware itself
 #    (firmware-6.bin) comes from the image; nothing under /usr/lib/firmware is changed.
 # 3. modprobe ath10k_pci (blacklisted for autoload by /etc/modprobe.d/lumia-no-ath10k-pci.conf), then the wlan
-#    interface, a scan (lists networks, connects to nothing), and the interrupt counts.
-# Wi-Fi stays loaded for the rest of the boot, so the user can try connecting from Plasma's network applet.
-# Usage: lumia-wifi-test DIR [apq] [noaspm] [rawbd] [nol16]
+#    interface, a scan (lists networks, connects to nothing; not with "boot"), and the interrupt counts.
+# Wi-Fi stays loaded for the rest of the boot; NetworkManager and Plasma's network applet take it from there.
+# Usage: lumia-wifi-test DIR [boot] [acpi|apq] [noaspm] [rawbd] [nol16]
 set -u
 DIR=$1
 shift
-OUT=$DIR/wifitest-$(date +%Y%m%d-%H%M%S).txt
-exec > >(tee -a "$OUT") 2>&1
 W=/usr/local/lib/lumia/wifi
 FW=/run/lumia-wifi/fw
 up() { cut -d' ' -f1 /proc/uptime; }
-flush() { sync "$OUT"; }
-INTX=acpi
+BOOT=0
+INTX=apq
 NOASPM=0
 FIXSUM=--fix-checksum
 L16=1
 for w in "$@"; do
     case "$w" in
+        boot) BOOT=1 ;;
+        acpi) INTX=acpi ;;
         apq) INTX=apq ;;
         noaspm) NOASPM=1 ;;
         rawbd) FIXSUM= ;;
         nol16) L16=0 ;;
     esac
 done
-echo "lumia-wifi-test $(date +%T), uptime $(up) s, kernel $(uname -r), intx=$INTX noaspm=$NOASPM board ${FIXSUM:-raw} l16=$L16"
+if [ $BOOT = 1 ]; then
+    OUT=$DIR/wifi-$(date +%Y%m%d-%H%M%S).txt
+else
+    OUT=$DIR/wifitest-$(date +%Y%m%d-%H%M%S).txt
+fi
+exec > >(tee -a "$OUT") 2>&1
+flush() { sync "$OUT"; }
+echo "lumia-wifi-test $(date +%T), uptime $(up) s, kernel $(uname -r), boot=$BOOT intx=$INTX noaspm=$NOASPM board ${FIXSUM:-raw} l16=$L16"
 echo "cmdline: $(cat /proc/cmdline)"
 flush
 while [ "$(cut -d. -f1 /proc/uptime)" -lt 90 ]; do sleep 1; done
@@ -90,7 +101,7 @@ for d in /sys/bus/pci/devices/*; do
     sed -n '1,3p' $d/resource | sed 's/^/      /'
     [ "$v:$dv" = 0x168c:0x003e ] && CARD=$d
 done
-command -v lspci >/dev/null && lspci -nn -vv 2>&1 | sed 's/^/  /' | head -n 120
+[ $BOOT = 0 ] && command -v lspci >/dev/null && lspci -nn -vv 2>&1 | sed 's/^/  /' | head -n 120
 flush
 if [ -z "$CARD" ]; then
     echo "RESULT: FAILED (no QCA6174 on the bus after the take-over)"
@@ -136,6 +147,22 @@ command -v iw >/dev/null && iw dev 2>&1 | sed 's/^/  /'
 ip addr show $WLAN 2>&1 | sed 's/^/  /'
 cat /sys/class/net/$WLAN/address 2>/dev/null | sed 's/^/  MAC: /'
 flush
+
+if [ $BOOT = 1 ]; then
+    # Every boot: no scan of our own. NetworkManager brings the interface up and joins a saved network by itself;
+    # log its state after 30 s (connected, or disconnected when no saved network is in range).
+    sleep 30
+    echo "== NetworkManager at $(up) s"
+    command -v nmcli >/dev/null && nmcli -f DEVICE,TYPE,STATE dev 2>&1 | sed 's/^/  /'
+    ip -4 -br addr show $WLAN 2>&1 | sed 's/^/  /'
+    echo "interrupts:"; irqs
+    dmesg | grep -E 'ath10k' | sed 's/^/  /' | tail -n 20
+    ST=$(nmcli -g GENERAL.STATE dev show $WLAN 2>/dev/null)
+    echo "RESULT: UP ($WLAN; NetworkManager: ${ST:-unknown}; intx=$INTX)"
+    echo "done at $(up) s; Wi-Fi stays loaded for this boot"
+    flush
+    exit 0
+fi
 
 echo "== scan at $(up) s (lists networks; connects to nothing)"
 flush

@@ -156,6 +156,8 @@ if [ -f $OUT/venus/SHA256SUMS ]; then
 fi
 # Wi-Fi (WIFI-DESIGN.md; scripts/build-wifi.sh -> out/wifi): the read-only PCIe probe (step 1, pcieprobe.flag) and the
 # PCIe take-over module (step 2, wifitest.flag), started by lumia-wifi.service only on a boot with one of those flags.
+# Since 2026-12-23 (step 4) lumia-wifi.service brings Wi-Fi up on every boot (lumia-wifi-test boot) unless
+# D:\linux\nowifi.flag is there; the one-boot flags still work.
 # Board data: the WOA package's bdwlan30.bin (Lumia 950 board file), copied unchanged (the source stays read-only;
 # sha256 checked here and by the scripts); lumia-wifi-test puts it in /run for that boot only.
 # Optional: without out/wifi/SHA256SUMS the modules and the board file are left out and both tests log "not run".
