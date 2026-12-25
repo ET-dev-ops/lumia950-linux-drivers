@@ -74,6 +74,12 @@ image:
 - 402 sampled blocks match the FFU's, apart from the GPT;
 - the compressed servicing XML files decompress fully and parse.
 
+The Photos, Music and Office apps are not in this FFU. They came from a second Windows 10 Mobile image, a VHDX that
+an FFU had been applied to (`ffu.py` reads those too, read-only; every command but `vhd` takes one). Their packages
+are unpacked to `H:\RM-1104-extracted\Apps\` (Microsoft.Windows.Photos, Microsoft.Music,
+Microsoft.Office.Word, .Excel and .PowerPoint). Only facts were taken from them: layouts, sizes, colours and short
+labels. None of their files is used.
+
 ## On-screen keyboard (`keyboard/`)
 
 The phone had no on-screen keyboard. `lumia-osk` is one built like the Windows 10 Mobile keyboard:
@@ -475,7 +481,7 @@ the battery). There is no Microsoft font, picture or code.
 | Messaging | MetroCount, Flip | Unread messages; on medium and wide tiles the newest one slides up now and then |
 | People | People | A mosaic of your contacts' initials, one changing every 3 s |
 | Calendar (KOrganizer, Kalendar, or the clock settings) | Calendar | Today's day and date |
-| Photos (Gwenview) | Cycle | The newest pictures in `~/Pictures`, one after another |
+| Photos (`lumia-photos`, or Gwenview) | Cycle | The newest pictures in `~/Pictures`, one after another |
 | Browser (`lumia-browser`) | Flip | The last page you visited (title and site) |
 | Desktop | | Shows the Plasma desktop |
 
@@ -483,8 +489,33 @@ the battery). There is no Microsoft font, picture or code.
   - Phone, Messaging, Terminal and Files small;
   - Calendar, Mail (or Glance), People medium;
   - Desktop wide, where Cortana was;
-  - Browser, Photos, Store (pamac), Music, Video (Firefox) and Settings medium;
-  - Calculator, Okular, Kate and Spectacle small.
+  - Browser, Photos (`lumia-photos`), Store (pamac), Music (`lumia-music`), Video (Firefox) and Settings medium;
+  - Calculator, Documents (`lumia-word`), Kate, Presentations (`lumia-powerpoint`) and Spreadsheets
+    (`lumia-excel`) small. Where these apps aren't installed, Okular and Spectacle take the Word and PowerPoint
+    places, as before.
+
+**Background and see-through tiles.** Hold an empty place on Start (the black space after the last tiles, not
+a tile) and choose "Start settings". The page is laid out like the phone's Settings > Personalization > Start,
+and its words are the phone's:
+- **Background:** None, Tile picture or Full screen picture.
+  - **Tile picture:** the picture shows through the tiles only, as one picture behind all of them that moves a
+    little more slowly than the tiles when you scroll.
+  - **Full screen picture:** the picture fills the screen behind Start. The tiles are the accent colour, and you can
+    see through them by the "Tile transparency" slider (0-100, default 60). The app list darkens over it (alpha
+    191 of 255, the value in the FFU's registry).
+- **Choose photo:** "My pictures" (the newest in `~/Pictures` and `~/DCIM`) or "Sample images" (the desktop's
+  wallpapers).
+  - The picture is copied to `~/.local/share/lumia-start/`: only the middle part Start shows (1440x2650, the
+    screen and the parallax's room), turned as its EXIF says, so the original can go. The copy is made in a
+    worker thread, with a spinner on the settings page: a 5120x2880 PNG wallpaper takes about 4.4 s on the phone,
+    and Start used to stand still for that long.
+  - The picker's thumbnails are made the same way, the first time a picture shows, and kept in
+    `~/.cache/lumia-start/thumbs` (the newest 800).
+  - `lumia-start background PICTURE` sets it from a terminal or another app (Photos' "Set as Start background").
+- From the FFU: PersonalizationSettingsHandlers.dll (the settings: BackgroundMode, the image picker, the
+  transparency slider, "Show more tiles"), the strings in Windows.UI.SettingsHandlers-nt.pri, ShellFrameRes.dll.mui
+  ("Choose a photo to set as your background"), and the SOFTWARE hive's `Shell\Start` values
+  (FullBleedBackgroundAlpha 102, AllAppsListBackgroundShadingAlpha 191).
 
 **All apps.**
 - A search box searches names, generic names, keywords and categories. Enter starts the first match.
@@ -578,3 +609,133 @@ the battery). There is no Microsoft font, picture or code.
 **Not yet:** choosing which quick actions are pinned, quick replies in toasts, the volume flyout (no sound card yet),
 pictures of the windows in the task switcher, a music tile, tile folders, and live counts for other apps'
 notifications.
+
+## Photos (`apps/photos/`)
+
+`lumia-photos` shows the pictures and videos in `~/Pictures` and `~/DCIM`, laid out like Windows 10 Mobile's Photos
+app. It is always dark, as the phone's was.
+
+**Pages.** A dark grey strip holds COLLECTION, ALBUMS and FOLDERS; swipe or tap to change.
+- **Collection:** every picture, newest first, by month, in justified rows. Each row is as wide as the screen, with
+  its pictures cropped to fill it, as the phone's "Riverflow" layout did. A tap on a month heading lists the months
+  to jump to. Select puts check boxes on the pictures; Delete then asks first ("These items will be deleted.").
+- **Albums:** each folder of pictures, as a stack of three rectangles under its cover, with its name and count.
+- **Folders:** the folders that hold pictures, with where they are; a tap shows that folder's pictures.
+
+**The viewer.** Swipe between pictures; pinch or double-tap to zoom; a tap shows or hides the bar.
+- The bar has Rotate, Delete and File info. "..." adds Slide show, Rotate left, Set as lock screen, Set as Start
+  background, and Open with.
+- File info shows the file name, date (taken, from EXIF), size, dimensions, device (camera make and model) and
+  location.
+- Slide show shows each picture for 4 s, with a 0.5 s cross-fade.
+
+**What happens to files.**
+- **Delete** moves the file to the desktop's wastebasket (the freedesktop Trash, so Dolphin can restore it).
+- **Rotate** on a JPEG changes only its EXIF orientation: 2 bytes are rewritten and the picture is not
+  recompressed. Other formats are turned and saved again.
+- **Set as lock screen** writes the picture into KDE's screen locker settings (`kscreenlockerrc`).
+- **Set as Start background** runs `lumia-start background`.
+- Videos open in the desktop's player (`xdg-open`).
+
+The scan runs in the background and is kept in `~/.local/share/lumia-photos/scan.json`. New files show up by
+themselves (a folder watch).
+
+**From the FFU:** the app's compiled XAML pages, read with `tools/xbf.py`, gave the pivot, the riverflow rows and
+their margins, the selection border and check box, the album stack's colours, the viewer's bar, the file info
+fields, the slide show's fade, the colours and the empty-state texts. Its strings came from `resources.pri`. Left out:
+OneDrive, editing, sharing, people tagging and the camera roll's cloud parts.
+
+## Music (`apps/music/`)
+
+`lumia-music` plays the songs in `~/Music` (MP3, FLAC, Ogg, Opus, M4A, WAV and more), laid out like Windows 10
+Mobile's Groove Music.
+
+**How it works.**
+- The tags are read with `ffprobe`, once per file, and kept in `~/.local/share/lumia-music/library.json`.
+- One `mpv` plays in the background, driven over its JSON socket. It tries PipeWire, then PulseAudio, then ALSA, and
+  falls back to no sound, so the app works before the phone has a sound card.
+- Album art: a `cover.jpg` or `folder.jpg` beside the songs, otherwise the picture inside the file (written out by
+  ffmpeg to `~/.cache/lumia-music/art/`).
+- The play queue, shuffle, repeat and the place in the song are kept for the next start.
+
+**Pages.**
+- **The menu** (top left) opens the navigation pane: Search, Albums, Artists, Songs, Now playing, and Settings.
+- **Albums, Artists and Songs:**
+  - the sort (A to Z, Date added, Artist, Album) shows under the title; a tap changes it;
+  - Shuffle all;
+  - A to Z lists have letter headings, and a tap on one shows the letters to jump to.
+- **An album:** its art, "by" the artist, Play, Shuffle, Add to Now playing, and its tracks. **An artist:** their
+  albums and songs.
+- **Now playing:** the album art filling the page, the title, the artist, the seek bar, and Previous, Play/Pause,
+  Next, Repeat (off, all, one) and Shuffle. The chevron slides up the play queue.
+- **The bar at the bottom**, while a song plays, shows its art, title and artist, Play/Pause and Next. A tap opens
+  Now playing.
+- **A long press** on a song: Play, Add to Now playing, See album, See artist.
+
+**From the FFU:** Music.UI's compiled XAML gave the pane's items and their order, the list rows, the jump grid, the
+Now playing page and its transport (sizes, colours, the "on" disc of Repeat and Shuffle), the bar's colours, the
+menus and the empty-state texts. Left out: Groove Music Pass, radio, OneDrive, playlists and Store links.
+
+## Documents, Spreadsheets and Presentations (`apps/office/`)
+
+`lumia-word`, `lumia-excel` and `lumia-powerpoint` open, edit and make Word, Excel and PowerPoint files (.docx,
+.xlsx and .pptx). They are laid out like Windows 10 Mobile's Office Mobile apps, and they are one program,
+`lumia-office`, which reads which app to be from its name. The files are read and written by `office_files.py`,
+with Python's own zip and XML modules; no LibreOffice is needed.
+
+**The start page.**
+- The app's colour band, then Recent (grouped Today, Yesterday, This Week, Last Week, Older; a long press removes a
+  file from the list), Browse (the files in Documents and Downloads) and New ("Blank document" and so on).
+- New files are named Document1, Book1, Presentation1 and so on, and are saved to `~/Documents`.
+
+**Editing.** The file's name is on top (a tap: Save as) with "(unsaved)" while it has changes. Back with changes asks
+"Want to save your changes to ...?". The bottom bar has Ribbon, the app's own commands and Save. Ribbon opens the
+phone's command sheet, with its tab chosen from a drop-down at its top.
+- **Documents:** the text wraps to the screen, as the phone's Mobile View did. Home has font size, Bold, Italic,
+  Underline, font colour, Bullets, Numbering, the indents, the alignments, and the styles (Normal, Heading 1-3).
+  View has the word count. The bar adds Undo and Redo.
+- **Spreadsheets:**
+  - the formula bar: fx, the cell's name, the entry, and Cancel and Enter while typing;
+  - the grid, with its column letters and row numbers;
+  - the sheet tabs, with Add Sheet (a long press renames a sheet);
+  - Home: AutoSum (Sum, Average, Count Numbers, Max, Min) and Clear; Formulas starts a function.
+  - Formulas are calculated here: about 50 functions, with Excel's operator order, ranges, other sheets and errors.
+- **Presentations:**
+  - the slide, "Slide 1 of 5", and the thumbnail strip with Add slide;
+  - a double tap edits a text ("Double tap to add title" on an empty placeholder);
+  - Home: New, Delete, Move Earlier and Move Later; Slide Show from the beginning or from this slide.
+  - The slide show turns the slides to fill the upright screen. Swipe or tap to go on.
+
+**What is kept when saving.** Changed parts are rewritten and everything else in the file is copied as it was.
+- **Documents:** pictures, tables, fields and the like show as grey lines ("[table] ...") and are written back as
+  they were. Paragraph and run formatting is written as the difference from the paragraph's style.
+- **Spreadsheets:** cell styles and everything else stay. Excel recalculates the workbook when it next opens it.
+- **Presentations:** shapes keep their places, layouts and masters. Charts and tables show as boxes and are kept.
+
+**From the FFU:**
+- the AppxManifest colours (Word #2B579A, Excel #217346, PowerPoint #D24726) and the light theme;
+- the labels, read from the Office string tables (their own compressed format, decoded read-only): the start page
+  (Recent, Browse, New, the date groups, "You have no recent documents."), the ribbon's tabs and commands, Excel's
+  formula bar and sheet tabs, PowerPoint's placeholders and slide show texts, and the save texts;
+- the pages' structure: the shared "docsui" and "Silhouette" XAML.
+
+Left out: OneDrive, sharing, comments, track changes, Draw and Design, charts and pictures as editable objects.
+The app names are plain words; the program names say which file types they open.
+
+**Files and tests.**
+
+| File | Goes to |
+|---|---|
+| `photos/lumia-photos`, `photos/photos_lib.py`, `photos/qml/` | `/usr/local/lib/lumia-apps/photos/`, with `/usr/local/bin/lumia-photos` |
+| `music/lumia-music`, `music/music_lib.py`, `music/qml/` | `/usr/local/lib/lumia-apps/music/`, with `/usr/local/bin/lumia-music` |
+| `office/lumia-office`, `office/office_files.py`, `office/qml/` | `/usr/local/lib/lumia-apps/office/`, with `lumia-word`, `lumia-excel` and `lumia-powerpoint` in `/usr/local/bin` |
+| `system/lumia-photos.desktop`, `lumia-music.desktop`, `lumia-word.desktop`, `lumia-excel.desktop`, `lumia-powerpoint.desktop` | `/usr/local/share/applications/` |
+
+- `--selftest` (each program) tests the logic without Qt, and the build runs it:
+  - Photos: EXIF dates and orientation, the 2-byte rotate, the justified rows, months, folders, the wastebasket;
+  - Music: tags from ffprobe's output, sorting, albums and artists, the queue with shuffle and repeat;
+  - Office: Word, Excel and PowerPoint files made, edited, saved and read back. That covers formulas, shared
+    formulas, a sheet rename that updates references, and lists and styles in Word.
+- `--test-run` goes through every page on made-up files in a temporary folder, saving a screenshot of each on an
+  `apps.flag` boot: pictures drawn with Qt; songs, which are 8-second tones made by ffmpeg and played silently; and a
+  .docx, .xlsx and .pptx. `--demo` opens the same files to try by hand.

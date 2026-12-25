@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Documents
+GenericName=WordProcessor
+Comment=Opens, edits and makes Word documents (.docx); laid out like Windows 10 Mobile's Word Mobile
+Exec=/usr/local/bin/lumia-word %f
+Icon=x-office-document
+Terminal=false
+Categories=Office;WordProcessor;Qt;
+MimeType=application/vnd.openxmlformats-officedocument.wordprocessingml.document;
+StartupWMClass=lumia-word
+Keywords=office;word;documents;docx;

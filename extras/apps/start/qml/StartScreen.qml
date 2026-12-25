@@ -1,8 +1,11 @@
 // Start: the status bar, then the tiles and, a swipe to the left, all apps (STARTPAGE and APPLICATIONSPAGE in
-// startmenu.dll). The Start window of shell.qml shows it, and main.qml in the test run.
+// startmenu.dll), over Start's background picture when it is "Full screen picture" (moved by the tiles' scrolling,
+// shaded behind All apps: AllAppsListBackgroundShadingAlpha), and Start's settings page on top when open. The
+// Start window of shell.qml shows it, and main.qml in the test run.
 import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtQuick.Controls.Universal 2.15
+import QtQuick.Window 2.15
 import Metro 1.0
 
 Item {
@@ -12,6 +15,7 @@ Item {
     property alias tilesPage: tilesPage
     property alias appList: appList
     property alias flyout: flyout
+    property alias settingsPage: settingsPage
     property var menuApp: null
 
     function launch(appId) {
@@ -22,6 +26,7 @@ Item {
     // The Start button: from an app, Start as it was left (on the tiles); in Start, the top of the tiles.
     function goHome(was) {
         flyout.close()
+        settingsPage.close()
         appList.closeJump()
         if (tilesPage.editing) {
             tilesPage.leaveEdit()
@@ -34,12 +39,15 @@ Item {
     }
     function openApps(withSearch) {
         flyout.close()
+        settingsPage.close()
         tilesPage.leaveEdit()
         pages.currentIndex = 1
         if (withSearch)
             appList.focusSearch()
     }
     function back() {
+        if (settingsPage.back())
+            return true
         if (flyout.visible) {
             flyout.close()
             return true
@@ -61,7 +69,8 @@ Item {
         flyout.open([{"text": pinned ? "Unpin from Start" : "Pin to Start", "key": pinned ? "unpin" : "pin"}], atY)
     }
     function startMenu(atY) {
-        flyout.open([{"text": shell.moreTiles ? "Show fewer tiles" : "Show more tiles", "key": "more"}], atY)
+        flyout.open([{"text": shell.moreTiles ? "Show fewer tiles" : "Show more tiles", "key": "more"},
+                     {"text": "Start settings", "key": "settings"}], atY)
     }
     function picked(key) {
         if (key === "pin" && menuApp) {
@@ -72,7 +81,14 @@ Item {
             tiles.unpinId(menuApp.id)
         } else if (key === "more") {
             shell.setMoreTiles(!shell.moreTiles)
+        } else if (key === "settings") {
+            openSettings()
         }
+    }
+    function openSettings() {
+        flyout.close()
+        tilesPage.leaveEdit()
+        settingsPage.open()
     }
 
     StatusBar {
@@ -82,6 +98,28 @@ Item {
         anchors.right: parent.right
         visible: screen.showStatus
         height: screen.showStatus ? 24 : 0
+    }
+
+    // Full screen picture: the picture behind the see-through tiles, and behind All apps with a shade over it.
+    Item {
+        anchors.fill: pages
+        clip: true
+        visible: shell.backgroundMode === "full"
+        Image {
+            y: -tilesPage.pictureShift
+            width: parent.width
+            height: parent.height + tilesPage.pictureExtra
+            source: parent.visible ? shell.backgroundImage : ""
+            sourceSize.width: Math.ceil(width * Screen.devicePixelRatio)
+            sourceSize.height: Math.ceil(height * Screen.devicePixelRatio)
+            fillMode: Image.PreserveAspectCrop
+            asynchronous: true
+        }
+        Rectangle {
+            anchors.fill: parent
+            color: Universal.background
+            opacity: shell.allAppsShading * Math.max(0, Math.min(1, pages.contentItem.contentX / Math.max(1, pages.width)))
+        }
     }
 
     SwipeView {
@@ -111,6 +149,11 @@ Item {
             onLaunch: screen.launch(appId)
             onMenu: screen.appMenu(item, atY)
         }
+    }
+
+    StartSettings {
+        id: settingsPage
+        anchors.fill: parent
     }
 
     // The Desktop tile while Plasma's desktop starts again (lumia-start stops it while the shell is in front).

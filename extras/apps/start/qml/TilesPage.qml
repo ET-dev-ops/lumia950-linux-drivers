@@ -1,6 +1,8 @@
 // Start's tiles: a grid 6 cells wide in portrait (8 with "Show more tiles"; more in landscape, the cells keep their
 // size), the tiles placed in order at the first free place (lumia-start's pack()), 5 px apart (20 px at 1440x2560:
 // the FFU's tile art is 147, 314 and 648 px for small, medium and wide), "All apps" at the end.
+// Start's background picture is the page's size and some (pictureExtra), and moves up by that much over the whole
+// scroll (parallax): pictureShift; Tile and StartScreen draw it.
 // Hold a tile to edit: tap another to select it, drag the selected one to move it, tap an empty place or Back to
 // finish. Hold an empty place for Start's menu.
 import QtQuick 2.15
@@ -24,6 +26,11 @@ Item {
         for (var i = 0; i < items.length; i++)
             r = Math.max(r, items[i].row + items[i].h)
         return r
+    }
+    readonly property real pictureExtra: Math.round(height * 0.15)
+    readonly property real pictureShift: {
+        var range = flick.contentHeight - flick.height
+        return range > 0 ? pictureExtra * Math.max(0, Math.min(1, flick.contentY / range)) : 0
     }
     signal launch(string appId)
     signal openApps()
@@ -126,6 +133,9 @@ Item {
                 delegate: Tile {
                     id: t
                     info: modelData
+                    pictureTop: flick.contentY - page.pictureShift - grid.y
+                    pictureW: page.width
+                    pictureH: page.height + page.pictureExtra
                     cell: page.cell
                     gap: page.gap
                     margin: page.margin

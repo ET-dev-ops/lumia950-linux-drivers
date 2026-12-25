@@ -63,6 +63,7 @@ Off switch: D:\\linux\\nostart.flag (lumia-apps-boot; stays until deleted): the 
 Data: ~/.local/share/lumia-start (tiles.json, apps-seen.json, settings.json, notifications.json, quick.json).
 
 Usage: lumia-start [show | desktop | search]   start the shell, or tell the running one
+       lumia-start background PICTURE           Start's background (Photos' "Set as Start background")
        lumia-start --session                    the desktop's autostart (only in the lumia-start session)
        lumia-start check                        test boot: the running shell logs its windows and saves screenshots
        lumia-start --test-run                   the pages in a window with demo data, screenshots (apps.flag boot)
@@ -71,6 +72,8 @@ Usage: lumia-start [show | desktop | search]   start the shell, or tell the runn
 
 import ctypes
 import faulthandler
+import hashlib
+import itertools
 import json
 import os
 import re
@@ -80,6 +83,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 
@@ -120,7 +124,8 @@ RECENT_DAYS = 14
 TEST_STEPS = [('tiles', 2500), ('scrolled', 1200), ('edit', 1500), ('resized', 1500), ('moretiles', 1500),
               ('apps', 1500), ('search', 1500), ('jumplist', 1500), ('menu', 1200), ('switcher', 1500),
               ('tiles-again', 1500), ('toast', 1500), ('quick', 1500), ('actioncenter', 1800), ('expanded', 1500),
-              ('closed', 1200)]
+              ('closed', 1200), ('startsettings', 1500), ('picker', 4000), ('fullscreen', 8000),
+              ('transparency', 1500), ('apps-picture', 1800), ('tilepicture', 2500), ('nopicture', 1500)]
 
 # The FFU's default layout (US, single SIM, 6 columns), in its order, with the apps that take each place here; the
 # first that is installed wins, a place with none is left out.
@@ -135,20 +140,21 @@ DEFAULT_LAYOUT = [
     ('medium', ['lumia-people']),                                   # People
     ('wide', [DESKTOP_TILE]),                                       # (Cortana): the Desktop tile
     ('medium', ['lumia-browser', 'firefox']),                       # Microsoft Edge
-    ('medium', ['org.kde.gwenview']),                               # Photos
+    ('medium', ['lumia-photos', 'org.kde.gwenview']),               # Photos
     ('medium', ['org.manjaro.pamac.manager', 'org.kde.discover']),  # Store
-    ('medium', ['org.kde.elisa', 'vlc']),                           # Music
+    ('medium', ['lumia-music', 'org.kde.elisa', 'vlc']),            # Music
     ('medium', ['firefox']),                                        # (Video)
     ('medium', ['systemsettings']),                                 # Settings (from the folder)
     ('small', ['org.kde.kcalc']),                                   # Calculator (from the folder)
-    ('small', ['org.kde.okular']),                                  # (Word)
+    ('small', ['lumia-word', 'org.kde.okular']),                    # Word
     ('small', ['org.kde.kate', 'org.kde.kwrite']),                  # (OneNote)
-    ('small', ['org.kde.spectacle']),                               # (PowerPoint)
+    ('small', ['lumia-powerpoint', 'org.kde.spectacle']),           # PowerPoint
+    ('small', ['lumia-excel']),                                     # Excel (in the FFU's Office folder)
 ]
 
 # Live tiles: which template an app's tile uses (TILETEMPLATE*: MetroCount, People, Calendar, Flip, Cycle).
 LIVE = {'lumia-phone': 'phone', 'lumia-messaging': 'messaging', 'lumia-people': 'people', 'lumia-browser': 'browser',
-        'org.kde.gwenview': 'photos', DESKTOP_TILE: 'desktop'}
+        'lumia-photos': 'photos', 'org.kde.gwenview': 'photos', DESKTOP_TILE: 'desktop'}
 LIVE.update({c: 'calendar' for c in CALENDARS})
 
 # One-colour glyphs (Breeze line art, first found wins) for the apps Windows 10 Mobile drew in white; other apps show
@@ -160,6 +166,11 @@ GLYPHS = {
     'lumia-browser': 'globe,internet-services,applications-internet',
     'lumia-glance': 'clock,chronometer,view-calendar-time-spent',
     'org.kde.gwenview': 'view-preview,image-x-generic,folder-pictures',
+    'lumia-photos': 'view-preview,image-x-generic,folder-pictures',
+    'lumia-music': 'headphones,audio-headphones,media-default-album,audio-x-generic',
+    'lumia-word': 'x-office-document,document-edit',
+    'lumia-excel': 'x-office-spreadsheet,table',
+    'lumia-powerpoint': 'x-office-presentation,view-presentation',
     'systemsettings': 'configure,settings-configure,preferences-system',
     'org.manjaro.pamac.manager': 'package,install,package-x-generic',     # Breeze's line art (actions, status)
     'org.kde.discover': 'package,install,package-x-generic',
@@ -431,6 +442,153 @@ def pack(tiles, cols):
                 used.add((r + dy, spot + dx))
         out.append({'col': spot, 'row': r, 'w': w, 'h': h})
     return out
+
+
+# Start's background (the phone's Settings > Personalization > Start; SystemSettings_Personalize_Background_* in
+# PersonalizationSettingsHandlers.dll, its words in Windows.UI.SettingsHandlers-nt.pri: None, Tile picture, Full
+# screen picture, My pictures, Sample images). The registry's HKLM\Software\Microsoft\Shell\Start holds the alphas:
+# FullBleedBackgroundAlpha 102 (the tiles over a full screen picture; the transparency slider changes it) and
+# AllAppsListBackgroundShadingAlpha 191 (the dark behind All apps over the picture).
+BACKGROUND_MODES = ('none', 'tile', 'full')
+FULL_BLEED_ALPHA = 102
+ALL_APPS_SHADING_ALPHA = 191
+PICTURE_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp')
+WALLPAPER_DIRS = ('/usr/share/wallpapers',)
+
+
+def default_transparency():
+    """The tile transparency in percent that gives FullBleedBackgroundAlpha: 60."""
+    return round(100 - FULL_BLEED_ALPHA * 100 / 255)
+
+
+def tile_alpha(transparency):
+    """The tiles' opacity (0-1) over a full screen picture for a transparency in percent."""
+    try:
+        t = int(transparency)
+    except (TypeError, ValueError):
+        t = default_transparency()
+    return (100 - max(0, min(100, t))) / 100
+
+
+def pick_wallpaper(names):
+    """Of one Plasma wallpaper's images (named WxH.ext), the one nearest the phone's 9:16; the largest of equals."""
+    best = score = None
+    for n in names:
+        if not n.lower().endswith(PICTURE_EXTS):
+            continue
+        m = re.match(r'(\d+)x(\d+)\.', n)
+        sc = (abs(int(m.group(1)) / max(1, int(m.group(2))) - 1440 / 2560), -int(m.group(1)) * int(m.group(2))) \
+            if m else (9.0, 0)
+        if score is None or sc < score:
+            best, score = n, sc
+    return best
+
+
+def sample_pictures(dirs=WALLPAPER_DIRS):
+    """"Sample images": one picture of each wallpaper the desktop has."""
+    out = []
+    for d in dirs:
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for n in names:
+            images = os.path.join(d, n, 'contents', 'images')
+            if os.path.isdir(images):
+                try:
+                    best = pick_wallpaper(os.listdir(images))
+                except OSError:
+                    best = None
+                if best:
+                    out.append(os.path.join(images, best))
+            elif n.lower().endswith(PICTURE_EXTS):
+                out.append(os.path.join(d, n))
+    return out
+
+
+def my_pictures(home, limit=300):
+    """"My pictures": the pictures under ~/Pictures and ~/DCIM (where Photos looks too), newest first."""
+    out = []
+    for dp, dn, fn in itertools.chain(*(os.walk(os.path.join(home, d)) for d in ('Pictures', 'DCIM'))):   # lazy
+        dn[:] = [x for x in dn if not x.startswith('.')]
+        for f in fn:
+            if f.lower().endswith(PICTURE_EXTS):
+                path = os.path.join(dp, f)
+                try:
+                    out.append((os.path.getmtime(path), path))
+                except OSError:
+                    pass
+    out.sort(reverse=True)
+    return [x for _, x in out[:limit]]
+
+
+THUMB_SIDE = 448            # a cell of the picture picker: a third of 360 less its margins, at 4 pixels a point
+THUMB_WORKERS = 2
+THUMB_KEEP = 800            # thumbnails kept in ~/.cache/lumia-start/thumbs; the oldest go
+
+
+def cover_box(w, h, tw=1440, th=2650):
+    """The middle part of a WxH picture in the shape of Start's TWxTH: (x, y, width, height). Start shows no more of
+    a picture than that (its window is upright; the parallax moves the picture only up and down)."""
+    if w <= 0 or h <= 0:
+        return (0, 0, max(0, w), max(0, h))
+    cw, ch = min(w, round(h * tw / th)), min(h, round(w * th / tw))
+    return ((w - cw) // 2, (h - ch) // 2, cw, ch)
+
+
+def thumb_name(path):
+    """The file name of PATH's thumbnail as PATH is now: a changed picture gets a new one."""
+    try:
+        st = os.stat(path)
+        stamp = '%d:%d' % (st.st_mtime_ns, st.st_size)
+    except OSError:
+        stamp = ''
+    return hashlib.sha1(('%s\0%s' % (path, stamp)).encode('utf-8', 'surrogateescape')).hexdigest() + '.jpg'
+
+
+def prune_files(folder, keep, prefix=''):
+    """Of FOLDER's files starting with PREFIX, all but the newest KEEP (a count) or all but the one named KEEP (a
+    path) go."""
+    try:
+        names = [n for n in os.listdir(folder) if n.startswith(prefix)]
+    except OSError:
+        return
+    if isinstance(keep, int):
+        def mtime(n):
+            try:
+                return os.path.getmtime(os.path.join(folder, n))
+            except OSError:
+                return 0
+        names = sorted(names, key=mtime, reverse=True)[keep:]
+    else:
+        names = [n for n in names if os.path.join(folder, n) != keep]
+    for n in names:
+        try:
+            os.remove(os.path.join(folder, n))
+        except OSError:
+            pass
+
+
+def cover_scale(w, h, tw=1440, th=2650):
+    """The factor (at most 1) that shrinks a WxH picture to the least that still covers TWxTH: Start's window at
+    1440x2560 with its picture's parallax room (2304 high and 15% more)."""
+    if w <= 0 or h <= 0:
+        return 1.0
+    return min(1.0, max(tw / w, th / h))
+
+
+def keep_background(data, path, version, convert=None, prune=True):
+    """A copy of PATH in DATA as background-VERSION.ext (a new name each time, so Qt loads it again; with PRUNE the
+    older copies go): CONVERT(path, dest) writes a smaller JPEG, else the file is copied. Returns the copy's path."""
+    if convert:
+        dest = os.path.join(data, 'background-%d.jpg' % version)
+        convert(path, dest)
+    else:
+        dest = os.path.join(data, 'background-%d%s' % (version, os.path.splitext(path)[1].lower() or '.jpg'))
+        shutil.copyfile(path, dest)
+    if prune:
+        prune_files(data, dest, 'background-')
+    return dest
 
 
 def columns_for(width, more=False):
@@ -1248,6 +1406,49 @@ def selftest():
     check('remove', (n.remove(2)['app'], n.remove(2), len(n.items)), ('KMail', None, 2))
     check('ago', (ago(100, 130), ago(100, 100 + 600)), ('now', '10 min'))
     # Quick actions
+    check('cover scale', (cover_scale(5120, 2880), round(cover_scale(1080, 1920), 3), cover_scale(0, 5)),
+          (2650 / 2880, 1.0, 1.0))
+    check('cover box', (cover_box(4711, 2650), cover_box(1490, 2650), cover_box(1440, 4000), cover_box(0, 3)),
+          ((1635, 0, 1440, 2650), (25, 0, 1440, 2650), (0, 675, 1440, 2650), (0, 0, 0, 3)))
+    check('transparency default', default_transparency(), 60)
+    check('tile alpha', (tile_alpha(60), tile_alpha(None), tile_alpha(0), tile_alpha(250)), (0.4, 0.4, 1.0, 0.0))
+    check('wallpaper 9:16', pick_wallpaper(['1920x1080.jpg', '1440x2560.png', '5120x2880.png', 'screenshot.png']),
+          '1440x2560.png')
+    check('wallpaper largest', pick_wallpaper(['1920x1080.jpg', '3840x2160.jpg', 'notes.txt']), '3840x2160.jpg')
+    check('wallpaper unnamed', pick_wallpaper(['a.png']), 'a.png')
+    with tempfile.TemporaryDirectory() as tmp:
+        wp = os.path.join(tmp, 'wallpapers')
+        os.makedirs(os.path.join(wp, 'Next', 'contents', 'images'))
+        for n in ('1920x1080.png', '1080x1920.png'):
+            open(os.path.join(wp, 'Next', 'contents', 'images', n), 'w').close()
+        open(os.path.join(wp, 'single.jpg'), 'w').close()
+        check('samples', [os.path.relpath(x, wp).replace(os.sep, '/') for x in sample_pictures((wp,))],
+              ['Next/contents/images/1080x1920.png', 'single.jpg'])
+        pics = os.path.join(tmp, 'Pictures', 'Camera')
+        os.makedirs(pics)
+        for i, n in enumerate(('old.jpg', 'new.PNG', 'notes.txt')):
+            open(os.path.join(pics, n), 'w').close()
+            os.utime(os.path.join(pics, n), (1000 + i, 1000 + i))
+        check('my pictures', [os.path.basename(x) for x in my_pictures(tmp)], ['new.PNG', 'old.jpg'])
+        d = os.path.join(tmp, 'data')
+        os.makedirs(d)
+        a = keep_background(d, os.path.join(pics, 'old.jpg'), 1)
+        b = keep_background(d, os.path.join(pics, 'new.PNG'), 2)
+        check('background copies', (os.path.basename(b), sorted(os.listdir(d))), ('background-2.png', ['background-2.png']))
+        c = keep_background(d, os.path.join(pics, 'old.jpg'), 3, prune=False)
+        check('background kept', sorted(os.listdir(d)), ['background-2.png', 'background-3.jpg'])
+        prune_files(d, c, 'background-')
+        check('background pruned', sorted(os.listdir(d)), ['background-3.jpg'])
+        t1 = thumb_name(os.path.join(pics, 'old.jpg'))
+        os.utime(os.path.join(pics, 'old.jpg'), (5000, 5000))
+        check('thumb names', (len(t1), t1.endswith('.jpg'), t1 == thumb_name(os.path.join(pics, 'old.jpg')),
+                              thumb_name(os.path.join(pics, 'old.jpg')) == thumb_name(os.path.join(pics, 'old.jpg'))),
+              (44, True, False, True))
+        for i in range(5):
+            open(os.path.join(d, 't%d.jpg' % i), 'w').close()
+            os.utime(os.path.join(d, 't%d.jpg' % i), (100 + i, 100 + i))
+        prune_files(d, 2, 't')
+        check('thumbs pruned', sorted(n for n in os.listdir(d) if n.startswith('t')), ['t3.jpg', 't4.jpg'])
     check('quick actions', [q[0] for q in QUICK_ACTIONS[:PINNED_QUICK]],
           ['settings', 'wifi', 'bluetooth', 'brightness'])
     check('brightness steps', [brightness_next(c_, 255) for c_ in (204, 255, 10, 64, 128)], [255, 64, 64, 128, 191])
@@ -1269,6 +1470,25 @@ def selftest():
 
 
 # ---------------------------------------------------------------- the Qt side
+
+def set_background(args):
+    """lumia-start background PICTURE: the running shell takes it; with none running, its settings do."""
+    if len(args) != 1 or not os.path.isfile(args[0]):
+        print('lumia-start background PICTURE: PICTURE must be a file', file=sys.stderr)
+        return 2
+    path = os.path.abspath(args[0])
+    if tell_running(['background', path], None, timeout=10):
+        return 0
+    data = lumia_apps.data_dir(APP)
+    st = lumia_apps.JsonStore(os.path.join(data, 'settings.json'), {})
+    v = int(st.data.get('backgroundVersion', 0)) + 1
+    st.data['backgroundImage'] = keep_background(data, path, v)
+    st.data['backgroundVersion'] = v
+    if st.data.get('background', 'none') == 'none':
+        st.data['background'] = 'full'
+    st.save()
+    return 0
+
 
 def make_backends_for(kind):
     """kind: 'shell' (the running shell) or 'test' (the test run's window, demo data, nothing launched)."""
@@ -2147,6 +2367,8 @@ def make_backends_for(kind):
             openApps = pyqtSignal()
             actionCenter = pyqtSignal(str)          # open the Action Center: "quick" or "full"; "" closes it
             desktopChanged = pyqtSignal()
+            pictureMade = pyqtSignal(int, str, str, float)  # a worker made a background copy: version, path, error, s
+            thumbReady = pyqtSignal(str, str)       # a worker made a picture picker thumbnail: picture, thumbnail URL
 
             def __init__(self, apps_, tiles_, live_, notes_, quick_):
                 super().__init__()
@@ -2161,6 +2383,16 @@ def make_backends_for(kind):
                 self.upright = None
                 self.x11 = None
                 self.settings = store('settings.json', {})
+                # Start's picture: made in a worker thread (a 5120x2880 PNG wallpaper takes seconds to read on the
+                # phone, and Start stood still that long); the test run makes its copies in a folder of its own.
+                self._bgWant = 0
+                self._bgBusy = False
+                self._bgLock = threading.Lock()
+                self._testDir = None
+                self.pictureMade.connect(self.picture_made)
+                self._thumbQ = []
+                self._thumbWorkers = 0
+                self._thumbLock = threading.Lock()
                 self.env = QProcessEnvironment()
                 for k, v in ORIG_ENV.items():
                     self.env.insert(k, v)
@@ -2209,6 +2441,214 @@ def make_backends_for(kind):
                 self.settings.save()
                 log('settings: more tiles %s' % on)
                 self.settingsChanged.emit()
+
+            # ---- Start's background (Settings > Personalization > Start on the phone)
+            @pyqtProperty(str, notify=settingsChanged)
+            def backgroundMode(self):
+                m = self.settings.data.get('background', 'none')
+                return m if m in BACKGROUND_MODES and self.backgroundImage else 'none'
+
+            @pyqtProperty(str, notify=settingsChanged)
+            def backgroundImage(self):
+                from PyQt5.QtCore import QUrl
+                p = self.settings.data.get('backgroundImage') or ''
+                return QUrl.fromLocalFile(p).toString() if p and os.path.isfile(p) else ''
+
+            @pyqtProperty(int, notify=settingsChanged)
+            def tileTransparency(self):
+                t = self.settings.data.get('tileTransparency')
+                return default_transparency() if t is None else int(t)
+
+            @pyqtProperty(float, notify=settingsChanged)
+            def tileAlpha(self):
+                return tile_alpha(self.tileTransparency)
+
+            @pyqtProperty(float, constant=True)
+            def allAppsShading(self):
+                return ALL_APPS_SHADING_ALPHA / 255
+
+            @pyqtSlot(str)
+            def setBackgroundMode(self, mode):
+                if mode in BACKGROUND_MODES:
+                    self.settings.data['background'] = mode
+                    self.settings.save()
+                    log('settings: background %s' % mode)
+                    self.settingsChanged.emit()
+
+            @pyqtProperty(bool, notify=settingsChanged)
+            def backgroundBusy(self):
+                """A picture is being made for Start's background."""
+                return self._bgBusy
+
+            def picture_dir(self, which):
+                """Where Start keeps its picture ('background': its data) and the picker's thumbnails ('thumbs':
+                ~/.cache/lumia-start/thumbs); a test run, a temporary folder."""
+                if test:
+                    if self._testDir is None:
+                        import tempfile
+                        self._testDir = tempfile.mkdtemp(prefix='lumia-start-test-')
+                    d = os.path.join(self._testDir, which)
+                elif which == 'background':
+                    d = data
+                else:
+                    d = os.path.join(ORIG_ENV.get('XDG_CACHE_HOME') or os.path.join(home, '.cache'), APP, which)
+                os.makedirs(d, exist_ok=True)
+                return d
+
+            @pyqtSlot(str)
+            def setBackgroundImage(self, path):
+                """A picture for Start's background (a copy of the part Start shows, made in a worker thread); with
+                no picture before, full screen."""
+                if path.startswith('file:'):
+                    from PyQt5.QtCore import QUrl
+                    path = QUrl(path).toLocalFile()
+                if not os.path.isfile(path):
+                    log('settings: background picture %s: not a file' % path)
+                    return
+                v = max(int(self.settings.data.get('backgroundVersion', 0)), self._bgWant) + 1
+                self._bgWant = v
+                self._bgBusy = True
+                self.settingsChanged.emit()
+                folder = self.picture_dir('background')
+
+                def work():
+                    t0 = time.monotonic()
+                    with self._bgLock:              # one at a time, in the order they were chosen
+                        try:
+                            dest, err = keep_background(folder, path, v, self.shrink_picture, prune=False), ''
+                        except Exception as e:      # an OSError, or Qt could not read the picture
+                            dest, err = '', '%s: %s' % (path, e)
+                    self.pictureMade.emit(v, dest, err, time.monotonic() - t0)
+
+                threading.Thread(target=work, name='background-%d' % v, daemon=True).start()
+
+            @pyqtSlot(int, str, str, float)
+            def picture_made(self, v, dest, err, secs):
+                if v != self._bgWant:               # another picture was chosen since
+                    if dest and dest != self.settings.data.get('backgroundImage'):
+                        try:
+                            os.remove(dest)
+                        except OSError:
+                            pass
+                    return
+                self._bgBusy = False
+                if err:
+                    log('settings: background picture not made: %s' % err)
+                    self.settingsChanged.emit()
+                    return
+                self.settings.data['backgroundVersion'] = v
+                self.settings.data['backgroundImage'] = dest
+                if self.settings.data.get('background', 'none') == 'none':
+                    self.settings.data['background'] = 'full'
+                self.settings.save()
+                prune_files(os.path.dirname(dest), dest, 'background-')
+                log('settings: background picture %s (%s), made in %.2f s'
+                    % (dest, self.settings.data['background'], secs))
+                self.settingsChanged.emit()
+
+            @staticmethod
+            def shrink_picture(src, dest):
+                """SRC as a JPEG of the part Start shows (cover_box) at no more than the size it needs (cover_scale),
+                turned upright as its camera says. A JPEG is read at the smaller size at once."""
+                from PyQt5.QtCore import QSize, Qt
+                from PyQt5.QtGui import QImageIOHandler, QImageReader
+                r = QImageReader(src)
+                r.setAutoTransform(True)
+                sz = r.size()
+                if sz.isValid() and sz.width() > 0 and sz.height() > 0:
+                    w, h = sz.width(), sz.height()      # as stored: the reader scales before it turns
+                    turned = bool(int(r.transformation()) & int(QImageIOHandler.TransformationRotate90))
+                    k = cover_scale(h, w) if turned else cover_scale(w, h)
+                    if k < 1:
+                        r.setScaledSize(QSize(max(1, round(w * k)), max(1, round(h * k))))
+                img = r.read()
+                if img.isNull():
+                    raise OSError(r.errorString())
+                k = cover_scale(img.width(), img.height())
+                if k < 1:                               # a reader that did not tell the size first
+                    img = img.scaled(max(1, round(img.width() * k)), max(1, round(img.height() * k)),
+                                     Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                x, y, cw, ch = cover_box(img.width(), img.height())
+                if (cw, ch) != (img.width(), img.height()):
+                    img = img.copy(x, y, cw, ch)
+                if not img.save(dest, 'JPG', 92):
+                    raise OSError('%s: not written' % dest)
+
+            @staticmethod
+            def make_thumb(src, dest):
+                """SRC's middle square, THUMB_SIDE pixels, as a JPEG (written whole or not at all)."""
+                from PyQt5.QtCore import QSize, Qt
+                from PyQt5.QtGui import QImageReader
+                r = QImageReader(src)
+                r.setAutoTransform(True)
+                sz = r.size()
+                if sz.isValid() and sz.width() > 0 and sz.height() > 0:
+                    k = max(THUMB_SIDE / sz.width(), THUMB_SIDE / sz.height())
+                    if k < 1:
+                        r.setScaledSize(QSize(max(1, round(sz.width() * k)), max(1, round(sz.height() * k))))
+                img = r.read()
+                if img.isNull():
+                    raise OSError(r.errorString())
+                side = min(img.width(), img.height())
+                img = img.copy((img.width() - side) // 2, (img.height() - side) // 2, side, side)
+                if side > THUMB_SIDE:
+                    img = img.scaled(THUMB_SIDE, THUMB_SIDE, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                part = dest + '.part'
+                if not img.save(part, 'JPG', 85):
+                    raise OSError('%s: not written' % part)
+                os.replace(part, dest)
+
+            @pyqtSlot(str)
+            def wantThumb(self, path):
+                """A picker cell shows PATH and its thumbnail is not made yet: the newest wish goes first."""
+                dest = os.path.join(self.picture_dir('thumbs'), thumb_name(path))
+                with self._thumbLock:
+                    self._thumbQ = [q for q in self._thumbQ if q[0] != path] + [(path, dest)]
+                    start = self._thumbWorkers < THUMB_WORKERS
+                    if start:
+                        self._thumbWorkers += 1
+                if start:
+                    threading.Thread(target=self.thumb_worker, name='thumbs', daemon=True).start()
+
+            def thumb_worker(self):
+                from PyQt5.QtCore import QUrl
+                made = 0
+                while True:
+                    with self._thumbLock:
+                        if not self._thumbQ:
+                            self._thumbWorkers -= 1
+                            last = self._thumbWorkers == 0
+                            break
+                        src, dest = self._thumbQ.pop()
+                    try:
+                        if not os.path.isfile(dest):
+                            self.make_thumb(src, dest)
+                            made += 1
+                    except Exception as e:          # an OSError, or Qt could not read the picture
+                        log('thumbnail of %s: %s' % (src, e))
+                        continue
+                    self.thumbReady.emit(src, QUrl.fromLocalFile(dest).toString())
+                if made and last:
+                    prune_files(self.picture_dir('thumbs'), THUMB_KEEP)
+
+            @pyqtSlot(int)
+            def setTileTransparency(self, t):
+                self.settings.data['tileTransparency'] = max(0, min(100, int(t)))
+                self.settings.save()
+                self.settingsChanged.emit()
+
+            @pyqtSlot(str, result='QVariantList')
+            def pictures(self, kind):
+                """"My pictures" or "Sample images" ("samples") for the picture picker: each picture with its
+                thumbnail's URL, '' while there is none yet (the cell asks for one: wantThumb)."""
+                from PyQt5.QtCore import QUrl
+                paths = sample_pictures() if kind == 'samples' else my_pictures(home)
+                folder = self.picture_dir('thumbs')
+                out = []
+                for x in paths:
+                    t = os.path.join(folder, thumb_name(x))
+                    out.append({'path': x, 'url': QUrl.fromLocalFile(t).toString() if os.path.isfile(t) else ''})
+                return out
 
             @pyqtProperty(int, constant=True)
             def navHeight(self):
@@ -2672,6 +3112,8 @@ def make_backends_for(kind):
                     self.searchPressed()
                 elif cmd == 'check':
                     self.check()
+                elif cmd == 'background' and len(words) > 1:
+                    self.setBackgroundImage(words[1])
                 else:
                     self.startPressed()
 
@@ -2771,6 +3213,8 @@ def main(argv):
         return session_main(argv)
     words = [a for a in argv[1:] if not a.startswith('--')]
     test = '--test-run' in argv or os.environ.get('LUMIA_APPS_TEST_RUN') == '1'
+    if not test and words and words[0] == 'background':
+        return set_background(words[1:])
     if not test and words and words[0] in ('desktop', 'check'):
         done = os.path.join(lumia_apps.TEST_DIR, 'start-check.done') if words[0] == 'check' else None
         if done:

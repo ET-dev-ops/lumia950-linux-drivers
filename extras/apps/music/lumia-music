@@ -1,0 +1,603 @@
+#!/usr/bin/python3
+"""lumia-music: a music player laid out like Windows 10 Mobile's Groove Music (extras/apps; our own code; see
+extras/README.md "Music" for what was read from the FFU's Microsoft.Music package).
+
+The songs are the files under ~/Music (MP3, FLAC, Ogg, Opus, M4A, WAV and more); their tags are read with ffprobe
+once and kept in ~/.local/share/lumia-music/library.json. mpv plays them (one mpv in the background, driven over
+its JSON socket; --ao tries PipeWire, then PulseAudio, then ALSA, and "null" last, so the player works without a
+sound card, silently). The play queue, shuffle, repeat and where the song was are kept for the next start.
+Album art: a cover.jpg / folder.jpg beside the songs, else the picture in the file (written out by ffmpeg).
+--test-run and --demo use made-up songs (tones made by ffmpeg) in a temporary folder.
+
+Usage: lumia-music [FILE...] [--demo]
+"""
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for d in ('/usr/local/lib/lumia-apps', os.path.join(HERE, '..')):
+    if os.path.isfile(os.path.join(d, 'lumia_apps.py')):
+        sys.path.insert(0, d)
+        break
+sys.path.insert(0, HERE)
+import lumia_apps                       # noqa: E402
+import music_lib as ml                  # noqa: E402
+
+APP = 'lumia-music'
+QML = os.path.join(HERE, 'qml', 'main.qml')
+if not os.path.isfile(QML):
+    QML = '/usr/local/lib/lumia-apps/music/qml/main.qml'
+TEST_STEPS = [('songs', 2500), ('albums', 1500), ('artists', 1500), ('album', 1500), ('playing', 2500),
+              ('nowplaying', 2000), ('queue', 1500), ('menu', 1200), ('search', 1500), ('pane', 1500),
+              ('settings', 1200), ('back', 1200)]
+MPV_AO = 'pipewire,pulse,alsa,null'      # a test run uses 'null': it plays, silently
+DEMO = [('Morning', 'Lakeside', 'Blue Hour', 1, 440), ('Low Tide', 'Lakeside', 'Blue Hour', 2, 392),
+        ('Harbour Lights', 'Lakeside', 'Blue Hour', 3, 349), ('Paper Kites', 'The Northern Set', 'Signals', 1, 523),
+        ('Static', 'The Northern Set', 'Signals', 2, 587), ('Long Drive', 'Ada Moss', 'Long Drive', 1, 330)]
+
+
+def cover_file(folder):
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return None
+    for n in sorted(names):
+        stem, ext = os.path.splitext(n.lower())
+        if ext in ('.jpg', '.jpeg', '.png') and stem in ml.COVER_NAMES:
+            return os.path.join(folder, n)
+    return None
+
+
+def demo_songs(folder, log):
+    """Made-up songs: a few seconds of a tone each, tagged, made with ffmpeg (FLAC, which ffmpeg always has)."""
+    os.makedirs(folder, exist_ok=True)
+    for title, artist, album, track, hz in DEMO:
+        d = os.path.join(folder, artist, album)
+        os.makedirs(d, exist_ok=True)
+        out = os.path.join(d, '%02d %s.flac' % (track, title))
+        try:
+            subprocess.run(['ffmpeg', '-v', 'quiet', '-f', 'lavfi', '-i', 'sine=frequency=%d:duration=8' % hz,
+                            '-metadata', 'title=' + title, '-metadata', 'artist=' + artist, '-metadata',
+                            'album=' + album, '-metadata', 'track=%d' % track, '-metadata', 'date=2026',
+                            '-c:a', 'flac', '-y', out], check=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as e:
+            log('demo song %s: %s' % (title, e))
+            with open(out, 'wb') as f:          # an empty file still lists (by its name)
+                f.write(b'')
+    return folder
+
+
+def selftest():
+    fails = []
+
+    def check(what, got, want):
+        if got != want:
+            fails.append('%s: got %r, want %r' % (what, got, want))
+    ml.selftest(check)
+    with tempfile.TemporaryDirectory() as tmp:
+        for n in ('song.mp3', 'Folder.JPG'):
+            open(os.path.join(tmp, n), 'w').close()
+        check('cover', os.path.basename(cover_file(tmp) or ''), 'Folder.JPG')
+    print('\n'.join(fails))
+    print('selftest: %d checks failed' % len(fails))
+    return 1 if fails else 0
+
+
+def make_backends(lumia, log, args):
+    from PyQt5.QtCore import (QObject, QProcess, QTimer, QUrl, pyqtProperty, pyqtSignal, pyqtSlot)
+    from PyQt5.QtNetwork import QLocalSocket
+
+    home = os.path.expanduser('~')
+    tmp = None
+    if lumia.demo:
+        tmp = tempfile.mkdtemp(prefix='lumia-music-demo-')
+        demo_songs(os.path.join(tmp, 'Music'), log)
+        log('demo songs in %s' % tmp)
+    roots = [os.path.join(tmp or home, 'Music')]
+    data = tmp or lumia_apps.data_dir(APP)
+    art_dir = os.path.join(tmp or os.path.expanduser('~/.cache'), APP, 'art')
+    tag_store = lumia_apps.JsonStore(os.path.join(data, 'library.json'), {})
+    state = lumia_apps.JsonStore(None if tmp else os.path.join(data, 'state.json'), {})
+    run_dir = os.environ.get('XDG_RUNTIME_DIR') or tempfile.gettempdir()
+    sock_path = os.path.join(run_dir, '%s-mpv-%d.sock' % (APP, os.getpid()))
+
+    class Library(QObject):
+        changed = pyqtSignal()
+        scanned = pyqtSignal(object)
+        artReady = pyqtSignal(str, str)
+
+        def __init__(self):
+            super().__init__()
+            self.songs = []
+            self.by_path = {}
+            self._busy = False
+            self._sort = state.data.get('sort', 'az')
+            self.art = {}
+            self.scanned.connect(self.on_scanned)
+            self.artReady.connect(self.on_art)
+            self.refresh()
+
+        @pyqtSlot()
+        def refresh(self):
+            if self._busy:
+                return
+            self._busy = True
+            self.changed.emit()
+            threading.Thread(target=self.scan_thread, daemon=True).start()
+
+        def scan_thread(self):
+            cache = tag_store.data
+            try:
+                todo = [p for p in ml.find_files(roots) if p not in cache]
+                if todo:                       # new files: their tags read two at a time first
+                    with ThreadPoolExecutor(2) as pool:
+                        got = dict(zip(todo, pool.map(ml.ffprobe_tags, todo)))
+                else:
+                    got = {}
+                songs = ml.scan(roots, cache, lambda p: got[p] if p in got else ml.ffprobe_tags(p))
+            except Exception as e:
+                log('scan: %s: %s' % (type(e).__name__, e))
+                songs = None
+            self.scanned.emit(songs)
+
+        def on_scanned(self, songs):
+            self._busy = False
+            if songs is not None:
+                self.songs = songs
+                self.by_path = {s['path']: s for s in songs}
+                try:
+                    tag_store.save()
+                except OSError as e:
+                    log('library not saved: %s' % e)
+                log('%d songs' % len(songs))
+            self.changed.emit()
+            player.restore_once()
+
+        @pyqtProperty(bool, notify=changed)
+        def busy(self):
+            return self._busy
+
+        @pyqtProperty(int, notify=changed)
+        def count(self):
+            return len(self.songs)
+
+        @pyqtProperty(str, notify=changed)
+        def sort(self):
+            return self._sort
+
+        @pyqtSlot(str)
+        def setSort(self, by):
+            self._sort = by
+            state.data['sort'] = by
+            state.save()
+            self.changed.emit()
+
+        def row(self, s):
+            return {'path': s['path'], 'title': s['title'], 'artist': s['artist'], 'album': s['album'],
+                    'duration': ml.time_text(s['duration']), 'letter': ml.letter(s['title'])}
+
+        @pyqtProperty('QVariantList', notify=changed)
+        def songList(self):
+            return [self.row(s) for s in ml.sorted_songs(self.songs, self._sort)]
+
+        @pyqtProperty('QVariantList', notify=changed)
+        def albumList(self):
+            out = []
+            for a in ml.albums(self.songs):
+                out.append({'key': a['key'], 'title': a['title'], 'artist': a['artist'], 'year': a['year'],
+                            'count': len(a['songs']), 'art': self.art_url(a), 'letter': ml.letter(a['title']),
+                            'added': a['added']})
+            if self._sort == 'added':
+                out.sort(key=lambda a: -a['added'])
+            elif self._sort == 'artist':
+                out.sort(key=lambda a: (ml.sort_key(a['artist']), ml.sort_key(a['title'])))
+            return out
+
+        @pyqtProperty('QVariantList', notify=changed)
+        def artistList(self):
+            return [{'name': a['name'], 'songs': len(a['songs']), 'albums': a['albums'],
+                     'letter': ml.letter(a['name'])} for a in ml.artists(self.songs)]
+
+        @pyqtSlot(str, result='QVariantMap')
+        def album(self, key):
+            for a in ml.albums(self.songs):
+                if a['key'] == key:
+                    return {'key': key, 'title': a['title'], 'artist': a['artist'], 'year': a['year'],
+                            'art': self.art_url(a), 'duration': ml.time_text(a['duration']),
+                            'songs': [dict(self.row(s), track=s['track']) for s in a['songs']]}
+            return {}
+
+        @pyqtSlot(str, result='QVariantMap')
+        def artist(self, name):
+            for a in ml.artists(self.songs):
+                if a['name'] == name:
+                    als = [x for x in ml.albums(a['songs'])]
+                    return {'name': a['name'], 'songs': [self.row(s) for s in a['songs']],
+                            'albums': [{'key': x['key'], 'title': x['title'], 'year': x['year'],
+                                        'art': self.art_url(x)} for x in als]}
+            return {}
+
+        @pyqtSlot(str, result='QVariantList')
+        def search(self, text):
+            return [self.row(s) for s in ml.sorted_songs(self.songs) if ml.matches(s, text)][:200]
+
+        # ---- album art
+        def art_url(self, a):
+            key = hashlib.sha1(a['key'].encode('utf-8', 'replace')).hexdigest()[:16]
+            if key in self.art:
+                return self.art[key]
+            folder_cover = cover_file(os.path.dirname(a['songs'][0]['path']))
+            if folder_cover:
+                self.art[key] = QUrl.fromLocalFile(folder_cover).toString()
+                return self.art[key]
+            out = os.path.join(art_dir, key + '.jpg')
+            if os.path.isfile(out):
+                self.art[key] = QUrl.fromLocalFile(out).toString()
+                return self.art[key]
+            self.art[key] = ''
+            src = next((s['path'] for s in a['songs'] if s['art']), None)
+            if src:
+                threading.Thread(target=self.extract, args=(key, src, out), daemon=True).start()
+            return ''
+
+        def extract(self, key, src, out):
+            os.makedirs(art_dir, exist_ok=True)
+            try:
+                subprocess.run(['ffmpeg', '-v', 'quiet', '-i', src, '-an', '-frames:v', '1', '-vf',
+                                'scale=600:600:force_original_aspect_ratio=decrease', '-y', out],
+                               check=True, timeout=30)
+                self.artReady.emit(key, QUrl.fromLocalFile(out).toString())
+            except (OSError, subprocess.SubprocessError) as e:
+                log('art %s: %s' % (src, e))
+
+        def on_art(self, key, url):
+            self.art[key] = url
+            self.changed.emit()
+            player.changed.emit()
+
+        def art_for(self, path):
+            s = self.by_path.get(path)
+            if not s:
+                return ''
+            for a in ml.albums([x for x in self.songs if x['album'] == s['album']]):
+                if a['key'] == '%s\x1f%s' % (s['album'].lower(), s['albumartist'].lower()):
+                    return self.art_url(a)
+            return ''
+
+        @pyqtSlot(str, result='QVariantList')
+        def albumPaths(self, key):
+            for a in ml.albums(self.songs):
+                if a['key'] == key:
+                    return [s['path'] for s in a['songs']]
+            return []
+
+        @pyqtSlot(str, result='QVariantList')
+        def artistPaths(self, name):
+            for a in ml.artists(self.songs):
+                if a['name'] == name:
+                    return [s['path'] for s in a['songs']]
+            return []
+
+        @pyqtSlot(result='QVariantList')
+        def allPaths(self):
+            return [s['path'] for s in ml.sorted_songs(self.songs, self._sort)]
+
+    class Player(QObject):
+        """One mpv in the background: loadfile, pause, seek; its time, duration and the end of each song."""
+        changed = pyqtSignal()
+        position = pyqtSignal()
+
+        def __init__(self):
+            super().__init__()
+            self.queue = ml.Queue()
+            self._playing = False
+            self._time = 0.0
+            self._told = 0.0                # the time the pages were last told
+            self._dur = 0.0
+            self._restored = False
+            self.proc = QProcess()
+            self.proc.setProcessChannelMode(QProcess.MergedChannels)
+            self.proc.readyRead.connect(self.proc.readAll)     # mpv says nothing with --no-terminal
+            self.sock = QLocalSocket()
+            self.sock.readyRead.connect(self.on_read)
+            self.buf = b''
+            self.pending = []
+            self.connect_timer = QTimer()
+            self.connect_timer.setInterval(150)
+            self.connect_timer.timeout.connect(self.try_connect)
+            self.save_timer = QTimer()
+            self.save_timer.setInterval(5000)
+            self.save_timer.timeout.connect(self.save)
+            self.save_timer.start()
+
+        def tell(self):
+            self._told = self._time
+            self.position.emit()
+
+        def start_mpv(self):
+            if self.proc.state() != QProcess.NotRunning:
+                return
+            try:
+                os.remove(sock_path)
+            except OSError:
+                pass
+            self.proc.start('mpv', ['--idle=yes', '--no-video', '--no-terminal', '--audio-display=no',
+                                    '--input-ipc-server=' + sock_path,
+                                    '--ao=' + ('null' if lumia.testRun else MPV_AO), '--volume=100',
+                                    '--gapless-audio=weak'])
+            self.connect_timer.start()
+
+        def try_connect(self):
+            if self.sock.state() == QLocalSocket.ConnectedState:
+                self.connect_timer.stop()
+                return
+            if os.path.exists(sock_path):
+                self.sock.connectToServer(sock_path)
+                if self.sock.waitForConnected(300):
+                    self.connect_timer.stop()
+                    for prop in ('time-pos', 'duration', 'pause'):
+                        self.send(['observe_property', 1, prop])
+                    for c in self.pending:
+                        self.send(c)
+                    self.pending = []
+
+        def send(self, cmd):
+            if self.sock.state() != QLocalSocket.ConnectedState:
+                self.pending.append(cmd)
+                self.start_mpv()
+                return
+            self.sock.write(json.dumps({'command': cmd}).encode() + b'\n')
+            self.sock.flush()
+
+        def on_read(self):
+            self.buf += bytes(self.sock.readAll())
+            while b'\n' in self.buf:
+                line, self.buf = self.buf.split(b'\n', 1)
+                try:
+                    msg = json.loads(line.decode('utf-8', 'replace'))
+                except ValueError:
+                    continue
+                ev = msg.get('event')
+                if ev == 'property-change':
+                    name, v = msg.get('name'), msg.get('data')
+                    if name == 'time-pos' and isinstance(v, (int, float)):
+                        self._time = float(v)        # mpv says it many times a second: the pages hear it 2 a second
+                        if abs(self._time - self._told) >= 0.5:
+                            self.tell()
+                    elif name == 'duration' and isinstance(v, (int, float)):
+                        self._dur = float(v)
+                        self.tell()
+                    elif name == 'pause' and isinstance(v, bool):
+                        self._playing = not v and self.queue.current() is not None
+                        self.changed.emit()
+                elif ev == 'end-file' and msg.get('reason') == 'eof':
+                    self.advance(auto=True)
+                elif ev == 'end-file' and msg.get('reason') == 'error':
+                    log('mpv could not play %s (%s)' % (self.queue.current(), msg.get('file_error')))
+                    self.advance(auto=False)
+
+        def load(self, path, start=0.0, paused=False):
+            self._time, self._dur = start, (library.by_path.get(path) or {}).get('duration', 0.0)
+            opts = 'start=%.1f' % start if start else ''
+            self.send(['set_property', 'pause', paused])
+            self.send(['loadfile', path, 'replace'] + ([opts] if opts else []))
+            self._playing = not paused
+            self.changed.emit()
+            self.tell()
+            self.save()
+
+        def advance(self, auto):
+            nxt = self.queue.next(auto=auto)
+            if nxt:
+                self.load(nxt)
+            else:
+                self.queue.pos = 0 if self.queue.order else -1
+                self._playing = False
+                self.send(['stop'])
+                self._time = 0.0
+                self.changed.emit()
+                self.tell()
+
+        def restore_once(self):
+            if self._restored:
+                return
+            self._restored = True
+            q = state.data.get('queue')
+            if q:
+                self.queue.restore(q)
+                if self.queue.current() and os.path.exists(self.queue.current()):
+                    self._time = float(state.data.get('time', 0.0))
+                    self._dur = (library.by_path.get(self.queue.current()) or {}).get('duration', 0.0)
+                    self.loaded_at = self._time
+                    self.changed.emit()
+                    self.tell()
+            files = [os.path.abspath(a) for a in args if os.path.isfile(a)]
+            if files:
+                self.playList(files, 0)
+
+        def save(self):
+            if self.queue.items:
+                state.data['queue'] = self.queue.state()
+                state.data['time'] = self._time
+                try:
+                    state.save()
+                except OSError:
+                    pass
+
+        # ---- for the pages
+        @pyqtProperty(bool, notify=changed)
+        def playing(self):
+            return self._playing
+
+        @pyqtProperty(bool, notify=changed)
+        def hasSong(self):
+            return self.queue.current() is not None
+
+        @pyqtProperty('QVariantMap', notify=changed)
+        def song(self):
+            p = self.queue.current()
+            if not p:
+                return {}
+            s = library.by_path.get(p) or ml.song_from(p, None)
+            return {'path': p, 'title': s['title'], 'artist': s['artist'], 'album': s['album'],
+                    'art': library.art_for(p)}
+
+        @pyqtProperty(float, notify=position)
+        def time(self):
+            return self._time
+
+        @pyqtProperty(float, notify=position)
+        def duration(self):
+            return self._dur
+
+        @pyqtProperty(str, notify=position)
+        def timeText(self):
+            return ml.time_text(self._time)
+
+        @pyqtProperty(str, notify=position)
+        def durationText(self):
+            return ml.time_text(self._dur)
+
+        @pyqtProperty(bool, notify=changed)
+        def shuffle(self):
+            return self.queue.shuffle
+
+        @pyqtProperty(str, notify=changed)
+        def repeat(self):
+            return self.queue.repeat
+
+        @pyqtProperty('QVariantList', notify=changed)
+        def upNext(self):
+            out = []
+            for k, i in enumerate(self.queue.order):
+                p = self.queue.items[i]
+                s = library.by_path.get(p) or ml.song_from(p, None)
+                out.append({'index': i, 'title': s['title'], 'artist': s['artist'],
+                            'duration': ml.time_text(s['duration']), 'current': k == self.queue.pos})
+            return out
+
+        @pyqtSlot('QVariantList', int)
+        def playList(self, paths, start):
+            self.queue.set([str(p) for p in paths], max(0, start))
+            if self.queue.current():
+                self.load(self.queue.current())
+
+        @pyqtSlot('QVariantList')
+        def shuffleAll(self, paths):
+            if not paths:
+                return
+            import random
+            self.queue.set([str(p) for p in paths], random.randrange(len(paths)), shuffle=True)
+            self.load(self.queue.current())
+
+        @pyqtSlot('QVariantList')
+        def playNext(self, paths):
+            """Add to Now playing, after the song that plays."""
+            if not self.queue.items:
+                self.playList(paths, 0)
+                return
+            base = len(self.queue.items)
+            self.queue.items.extend(str(p) for p in paths)
+            new = list(range(base, base + len(paths)))
+            self.queue.order[self.queue.pos + 1:self.queue.pos + 1] = new
+            self.changed.emit()
+
+        @pyqtSlot()
+        def playPause(self):
+            if not self.queue.current():
+                return
+            if self.proc.state() == QProcess.NotRunning or self.sock.state() != QLocalSocket.ConnectedState:
+                self.load(self.queue.current(), getattr(self, 'loaded_at', 0.0))
+                self.loaded_at = 0.0
+                return
+            self._playing = not self._playing
+            self.send(['set_property', 'pause', not self._playing])
+            self.changed.emit()
+
+        @pyqtSlot()
+        def next(self):
+            self.advance(auto=False)
+
+        @pyqtSlot()
+        def previous(self):
+            if self._time > 3:
+                self.seek(0)
+                return
+            p = self.queue.prev()
+            if p:
+                self.load(p)
+
+        @pyqtSlot(float)
+        def seek(self, sec):
+            self._time = max(0.0, sec)
+            self.send(['seek', self._time, 'absolute'])
+            self.tell()
+
+        @pyqtSlot(int)
+        def jump(self, index):
+            p = self.queue.jump(index)
+            if p:
+                self.load(p)
+
+        @pyqtSlot()
+        def toggleShuffle(self):
+            self.queue.set_shuffle(not self.queue.shuffle)
+            self.changed.emit()
+            self.save()
+
+        @pyqtSlot()
+        def cycleRepeat(self):
+            self.queue.repeat = {'off': 'all', 'all': 'one', 'one': 'off'}[self.queue.repeat]
+            self.changed.emit()
+            self.save()
+
+        def quit(self):
+            self.save()
+            if self.proc.state() != QProcess.NotRunning:
+                self.send(['quit'])
+                if not self.proc.waitForFinished(1500):
+                    self.proc.kill()
+            try:
+                os.remove(sock_path)
+            except OSError:
+                pass
+
+    player = Player()
+    library = Library()
+
+    def on_message(raw):
+        try:
+            words = json.loads(raw)
+        except ValueError:
+            words = []
+        files = [os.path.abspath(w) for w in words if os.path.isfile(w)]
+        if files:
+            player.playList(files, 0)
+    lumia.message.connect(on_message)
+
+    def cleanup():
+        player.quit()
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+    from PyQt5.QtCore import QCoreApplication
+    QCoreApplication.instance().aboutToQuit.connect(cleanup)
+    return {'library': library, 'player': player}
+
+
+def main(argv):
+    if '--selftest' in argv:
+        return selftest()
+    return lumia_apps.run(APP, QML, make_backends, TEST_STEPS, argv, icon='audio-x-generic')
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

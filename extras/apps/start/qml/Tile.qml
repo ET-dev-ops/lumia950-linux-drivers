@@ -2,7 +2,9 @@
 // medium and larger tiles, and for some apps live content (startmenu.dll's TILETEMPLATE*): the count of missed
 // calls or unread messages beside the glyph (MetroCount), the newest unread message or the last web page sliding up
 // over the front now and then (Flip), a mosaic of the people in People, today's date (Calendar), the newest
-// pictures in turn (Cycle). While editing: the selected tile has an unpin button top right and a resize button
+// pictures in turn (Cycle). Start's background (Settings > Personalization > Start): with "Tile picture" the tiles
+// are windows onto the picture (pictureTop: where it is, moved a little by the scrolling), with "Full screen picture"
+// the accent is see-through (shell.tileAlpha, the transparency slider) over the picture behind. While editing: the selected tile has an unpin button top right and a resize button
 // bottom right, and can be dragged to another place; the others shrink a little.
 import QtQuick 2.15
 import QtQuick.Window 2.15
@@ -20,6 +22,10 @@ Item {
     property bool editing: false
     property bool selected: false
     property bool flipped: false
+    property real pictureTop: 0         // the picture's top in the grid's coordinates (TilesPage)
+    property real pictureW: 360
+    property real pictureH: 640
+    readonly property bool tilePicture: shell.backgroundMode === "tile"
     readonly property bool dragging: press.drag.active
     readonly property string size: info.size || "medium"
     readonly property bool small: size === "small"
@@ -75,11 +81,33 @@ Item {
     Rectangle {
         id: face
         anchors.fill: parent
-        color: Universal.accent
+        color: tile.tilePicture ? "#000000"
+               : shell.backgroundMode === "full" ? Qt.rgba(Universal.accent.r, Universal.accent.g, Universal.accent.b,
+                                                           shell.tileAlpha)
+               : Universal.accent
         clip: true
         scale: tile.editing && !tile.selected ? 0.9 : (press.pressed && !tile.editing ? 0.96 : 1)
         opacity: tile.editing && !tile.selected ? 0.7 : 1
         Behavior on scale { NumberAnimation { duration: 120 } }
+
+        // Tile picture: this tile's part of the picture, which stays put while the tile moves (and drags).
+        Image {
+            visible: tile.tilePicture
+            x: -tile.x
+            y: tile.pictureTop - tile.y
+            width: tile.pictureW
+            height: tile.pictureH
+            source: visible ? shell.backgroundImage : ""
+            sourceSize.width: Math.ceil(tile.pictureW * tile.dpr)
+            sourceSize.height: Math.ceil(tile.pictureH * tile.dpr)
+            fillMode: Image.PreserveAspectCrop
+            asynchronous: true
+        }
+        Rectangle {
+            visible: tile.tilePicture
+            anchors.fill: parent
+            color: "#26000000"          // keeps the white glyph and name readable on a light picture
+        }
 
         // The front and, below it, the back; the pair slides up to show the back and down again.
         Item {

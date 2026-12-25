@@ -1,0 +1,432 @@
+#!/usr/bin/python3
+"""lumia-photos: the Photos app, laid out like Windows 10 Mobile's Photos (extras/apps; our own code).
+
+From the phone's own app (Microsoft.Windows.Photos 15.1002 in the FFU: its resources.pri strings and the compiled
+XAML in it, read with extras/tools/pri.py and xbf.py; extras/README.md "Photos"):
+- the app is dark whatever the theme; a dark grey strip (#1F1F1F) holds COLLECTION, ALBUMS and FOLDERS in small
+  bold capitals (its phone pivot); the bar at the bottom;
+- Collection: every picture, newest first, by month (a 48 px header, 20 px text), in justified rows ("Riverflow":
+  each row as wide as the screen, the pictures cropped to fill, 11 px side margins); a tap on a month header lists
+  the months to jump to; Select puts a check box top right of each picture (4 px accent border when chosen) for
+  Delete; "No item selected", "{0} items selected"; Refresh;
+- Albums: each folder of pictures as an album, a stack of three rectangles under its cover, its name (24 px
+  SemiBold) and count; Folders: the folders to browse, with their pictures;
+- the viewer: swipe between pictures, pinch or double-tap to zoom, a tap shows and hides the bar (#1F1F1F at
+  49 %); Rotate, Delete, File info, and "..." for Slide show, Set as lock screen, Set as Start background, Open
+  with; File info (File name, Date, Size, Dimensions, Device, File Location); Slide show cross-fades (0.5 s);
+- the empty states: "Snap a few photos" / "They'll show up here as soon as you take them.", and the Albums and
+  Folders ones.
+The phone's OneDrive, People, editing and Facebook parts are left out. Delete moves the picture to the desktop's
+wastebasket (Dolphin can put it back). Rotate changes a JPEG's EXIF orientation (the picture itself is not
+recompressed); other pictures are turned and written again.
+Pictures come from ~/Pictures and ~/DCIM; --test-run and --demo use made-up pictures in a temporary folder.
+
+Usage: lumia-photos [PICTURE] [--demo]
+"""
+
+import datetime
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for d in ('/usr/local/lib/lumia-apps', os.path.join(HERE, '..')):
+    if os.path.isfile(os.path.join(d, 'lumia_apps.py')):
+        sys.path.insert(0, d)
+        break
+sys.path.insert(0, HERE)
+import lumia_apps                       # noqa: E402
+import photos_lib as pl                 # noqa: E402
+
+APP = 'lumia-photos'
+QML = os.path.join(HERE, 'qml', 'main.qml')
+if not os.path.isfile(QML):
+    QML = '/usr/local/lib/lumia-apps/photos/qml/main.qml'
+TEST_STEPS = [('collection', 2500), ('months', 1500), ('select', 1500), ('albums', 1500), ('folders', 1500),
+              ('viewer', 2500), ('bar', 1200), ('info', 1500), ('zoom', 1500), ('slideshow', 3000), ('back', 1200)]
+ROW_HEIGHT = 110          # the justified rows (logical px; the phone sets it from the screen, about 3 a screen)
+GUTTER = 4
+SIDE = 11
+
+
+def when_text(t):
+    d = datetime.datetime.fromtimestamp(t)
+    return '%s %d, %d  %d:%02d' % (pl.MONTHS[d.month - 1], d.day, d.year, d.hour, d.minute)
+
+
+def count_text(n, videos=0):
+    pics = n - videos
+    if videos and pics:
+        return '%d items' % n if n != 1 else '1 item'
+    if videos:
+        return '%d video%s' % (videos, '' if videos == 1 else 's')
+    return '%d photo%s' % (pics, '' if pics == 1 else 's')
+
+
+def layout_rows(items, width, month_headers=True):
+    """The Collection's rows for a ListView: month headers and justified rows of picture indexes."""
+    inner = max(60, width - 2 * SIDE)
+    out = []
+    groups = pl.by_month(items) if month_headers else [('', items)]
+    index = {id(it): i for i, it in enumerate(items)}
+    for title, group in groups:
+        if title:
+            vids = sum(1 for g in group if g['video'])
+            out.append({'kind': 'month', 'title': title, 'count': count_text(len(group), vids)})
+        rows = pl.justify([g['w'] / max(1, g['h']) for g in group], inner, ROW_HEIGHT, GUTTER)
+        for h, row in rows:
+            out.append({'kind': 'row', 'h': h, 'items': [{'i': index[id(group[k])], 'w': w} for k, w in row]})
+    return out
+
+
+def demo_pictures(folder):
+    """Made-up pictures (drawn with Qt) for the test run and --demo, over three months."""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter
+    specs = [('Camera', 'WP_20261224_001.jpg', (1600, 1200), '#1e6fb8', '#7fc1ff', 0),
+             ('Camera', 'WP_20261223_002.jpg', (1200, 1600), '#b8501e', '#ffc17f', 1),
+             ('Camera', 'WP_20261220_003.jpg', (1600, 900), '#2f8f3a', '#c6f0a0', 4),
+             ('Screenshots', 'wp_ss_20261218.png', (720, 1280), '#333333', '#999999', 7),
+             ('Camera', 'WP_20261129_004.jpg', (1600, 1200), '#6b2fa0', '#e3b3ff', 26),
+             ('Camera', 'WP_20261115_005.jpg', (1200, 1200), '#a01e4f', '#ff9fc4', 40),
+             ('Saved pictures', 'sunset.jpg', (1920, 1080), '#c75b00', '#ffd27a', 55),
+             ('Camera', 'WP_20261020_006.jpg', (900, 1600), '#005f6b', '#7fe7f2', 66)]
+    now = datetime.datetime(2026, 12, 25, 12, 0).timestamp()
+    for sub, name, (w, h), c0, c1, days in specs:
+        d = os.path.join(folder, sub)
+        os.makedirs(d, exist_ok=True)
+        img = QImage(w, h, QImage.Format_RGB32)
+        p = QPainter(img)
+        g = QLinearGradient(0, 0, w, h)
+        g.setColorAt(0, QColor(c0))
+        g.setColorAt(1, QColor(c1))
+        p.fillRect(0, 0, w, h, g)
+        p.setPen(QColor('#ffffff'))
+        f = QFont('Noto Sans')
+        f.setPixelSize(max(40, w // 12))
+        p.setFont(f)
+        p.drawText(img.rect(), Qt.AlignCenter, os.path.splitext(name)[0][-3:])
+        p.end()
+        path = os.path.join(d, name)
+        img.save(path, None, 85)
+        t = now - days * 86400
+        os.utime(path, (t, t))
+    return folder
+
+
+def selftest():
+    fails = []
+
+    def check(what, got, want):
+        if got != want:
+            fails.append('%s: got %r, want %r' % (what, got, want))
+    pl.selftest(check)
+    check('count', [count_text(1), count_text(3), count_text(2, 2), count_text(3, 1)],
+          ['1 photo', '3 photos', '2 videos', '3 items'])
+    items = [{'w': 4, 'h': 3, 'time': datetime.datetime(2026, 12, d).timestamp(), 'video': False}
+             for d in (20, 10, 5)] + [{'w': 3, 'h': 4, 'time': datetime.datetime(2026, 11, 3).timestamp(),
+                                       'video': True}]
+    rows = layout_rows(items, 360)
+    check('rows', [(r['kind'], r.get('title'), [x['i'] for x in r.get('items', [])]) for r in rows],
+          [('month', 'December 2026', []), ('row', None, [0, 1, 2]), ('month', 'November 2026', []),
+           ('row', None, [3])])
+    check('rows fill', round(sum(x['w'] for x in rows[1]['items']) + 2 * GUTTER, 3), 360 - 2 * SIDE)
+    print('\n'.join(fails))
+    print('selftest: %d checks failed' % len(fails))
+    return 1 if fails else 0
+
+
+def make_backends(lumia, log, args):
+    from PyQt5.QtCore import QFileSystemWatcher, QObject, QTimer, QUrl, pyqtProperty, pyqtSignal, pyqtSlot
+    from PyQt5.QtGui import QImageReader, QTransform
+
+    home = os.path.expanduser('~')
+    tmp = None
+    if lumia.demo:
+        tmp = tempfile.mkdtemp(prefix='lumia-photos-demo-')
+        demo_pictures(os.path.join(tmp, 'Pictures'))
+        log('demo pictures in %s' % tmp)
+    roots = [os.path.join(tmp, 'Pictures')] if tmp else \
+        [d for d in (os.path.join(home, 'Pictures'), os.path.join(home, 'DCIM')) if os.path.isdir(d)]
+    data = lumia_apps.data_dir(APP)
+    cache_store = lumia_apps.JsonStore(None if tmp else os.path.join(data, 'scan.json'), {})
+
+    def dims(path):
+        r = QImageReader(path)
+        size = r.size()
+        if not size.isValid():
+            return None
+        w, h = size.width(), size.height()
+        if path.lower().endswith(('.jpg', '.jpeg')) and (pl.exif(path).get('orientation') or 1) >= 5:
+            w, h = h, w
+        return (w, h)
+
+    class Photos(QObject):
+        changed = pyqtSignal()
+        scanned = pyqtSignal(object)
+        message = pyqtSignal(str)
+        openPath = pyqtSignal(str)          # a picture handed to the running app (lumia-photos PICTURE)
+
+        def __init__(self):
+            super().__init__()
+            self._items = []
+            self._busy = False
+            self._again = False
+            self.turns = {}                 # path: times turned here (its URL changes, so Qt reads it again)
+            self.scanned.connect(self.on_scanned)
+            self.watch = QFileSystemWatcher()
+            self.settle = QTimer()
+            self.settle.setSingleShot(True)
+            self.settle.setInterval(800)
+            self.settle.timeout.connect(self.refresh)
+            self.watch.directoryChanged.connect(lambda _p: self.settle.start())
+            self.refresh()
+
+        # ---- the pictures
+        @pyqtSlot()
+        def refresh(self):
+            if self._busy:
+                self._again = True
+                return
+            self._busy = True
+            self.changed.emit()
+            threading.Thread(target=self.scan_thread, daemon=True).start()
+
+        def scan_thread(self):
+            try:
+                items = pl.scan(roots, cache_store.data, dims)
+            except Exception as e:          # a folder that went away mid-walk: try again later
+                log('scan: %s: %s' % (type(e).__name__, e))
+                items = None
+            self.scanned.emit(items)
+
+        def on_scanned(self, items):
+            self._busy = False
+            if items is not None:
+                self._items = items
+                try:
+                    cache_store.save()
+                except OSError as e:
+                    log('scan cache not saved: %s' % e)
+                dirs = sorted({os.path.dirname(i['path']) for i in items} | set(roots))
+                old = self.watch.directories()
+                if old:
+                    self.watch.removePaths(old)
+                self.watch.addPaths([d for d in dirs if os.path.isdir(d)][:200])
+                log('%d pictures and videos' % len(items))
+            self.changed.emit()
+            if self._again:
+                self._again = False
+                self.refresh()
+
+        @pyqtProperty(bool, notify=changed)
+        def busy(self):
+            return self._busy
+
+        @pyqtProperty(int, notify=changed)
+        def count(self):
+            return len(self._items)
+
+        @pyqtProperty('QVariantList', notify=changed)
+        def items(self):
+            return [{'url': self.url(i['path']), 'video': i['video'], 'name': i['name']} for i in self._items]
+
+        def url(self, path):
+            n = self.turns.get(path)
+            return QUrl.fromLocalFile(path).toString() + ('?turn=%d' % n if n else '')
+
+        def with_urls(self, rows):
+            for r in rows:
+                for x in r.get('items', []):
+                    it = self._items[x['i']]
+                    x['url'] = self.url(it['path'])
+                    x['video'] = it['video']
+            return rows
+
+        @pyqtSlot(float, result='QVariantList')
+        def rows(self, width):
+            return self.with_urls(layout_rows(self._items, width))
+
+        @pyqtSlot(float, str, result='QVariantList')
+        def folderRows(self, width, folder):
+            sub = [it for it in self._items if it['folder'] == folder]
+            index = {it['path']: i for i, it in enumerate(self._items)}
+            rows = layout_rows(sub, width, month_headers=False)
+            for r in rows:
+                for x in r.get('items', []):
+                    x['i'] = index[sub[x['i']]['path']]
+            return self.with_urls(rows)
+
+        @pyqtProperty('QVariantList', notify=changed)
+        def months(self):
+            return [g[0] for g in pl.by_month(self._items)]
+
+        @pyqtProperty('QVariantList', notify=changed)
+        def albums(self):
+            out = []
+            for f in pl.folders(self._items, home if not tmp else tmp):
+                items = [it for it in self._items if it['folder'] == f['path']]
+                vids = sum(1 for it in items if it['video'])
+                cover = next((it['path'] for it in items if not it['video']), None)
+                out.append({'path': f['path'], 'name': f['name'], 'count': count_text(f['count'], vids),
+                            'cover': self.url(cover) if cover else '',
+                            'when': pl.month_title(f['time'])})
+            return out
+
+        @pyqtProperty('QVariantList', notify=changed)
+        def folders(self):
+            """The folders to browse: each source folder, then the folders in it that hold pictures."""
+            out = []
+            base = tmp or home
+            for f in sorted({it['folder'] for it in self._items}):
+                rel = os.path.relpath(f, base)
+                out.append({'path': f, 'name': os.path.basename(f) or f,
+                            'place': rel.replace(os.sep, ' \u203a ') if not rel.startswith('..') else f,
+                            'count': sum(1 for it in self._items if it['folder'] == f)})
+            return out
+
+        # ---- one picture
+        def item(self, i):
+            return self._items[i] if 0 <= i < len(self._items) else None
+
+        @pyqtSlot(int, result='QVariantMap')
+        def info(self, i):
+            it = self.item(i)
+            if not it:
+                return {}
+            e = pl.exif(it['path']) if not it['video'] else {}
+            dev = ' '.join(x for x in (e.get('make'), e.get('model')) if x)
+            if e.get('make') and e.get('model', '').lower().startswith(e['make'].lower()):
+                dev = e['model']
+            return {'name': it['name'], 'date': when_text(it['time']), 'size': pl.size_text(it['size']),
+                    'dimensions': '' if it['video'] else '%d x %d' % (it['w'], it['h']), 'device': dev,
+                    'location': it['folder']}
+
+        @pyqtSlot('QVariantList', result=int)
+        def remove(self, indexes):
+            """Move the pictures to the wastebasket; how many went."""
+            done = 0
+            for i in sorted({int(x) for x in indexes}, reverse=True):
+                it = self.item(i)
+                if not it:
+                    continue
+                try:
+                    pl.trash(it['path'], home if not tmp else tmp)
+                    done += 1
+                    log('deleted %s (to the wastebasket)' % it['path'])
+                    del self._items[i]
+                except OSError as e:
+                    log('delete %s: %s' % (it['path'], e))
+                    self.message.emit("This item can't be deleted.")
+            self.changed.emit()
+            return done
+
+        @pyqtSlot(int, bool, result=bool)
+        def rotate(self, i, right):
+            it = self.item(i)
+            if not it or it['video']:
+                return False
+            path = it['path']
+            try:
+                if path.lower().endswith(('.jpg', '.jpeg')) and pl.turn_jpeg(path, right):
+                    pass
+                else:
+                    r = QImageReader(path)
+                    r.setAutoTransform(True)
+                    img = r.read()
+                    if img.isNull():
+                        return False
+                    img = img.transformed(QTransform().rotate(90 if right else -90))
+                    if not img.save(path, None, 95):
+                        return False
+            except OSError as e:
+                log('rotate %s: %s' % (path, e))
+                self.message.emit("This picture can't be turned.")
+                return False
+            st = os.stat(path)
+            self.turns[path] = self.turns.get(path, 0) + 1
+            it['w'], it['h'] = it['h'], it['w']
+            cache_store.data[path] = [st.st_mtime, st.st_size, it['time'], it['w'], it['h']]
+            log('turned %s %s' % (path, 'right' if right else 'left'))
+            self.changed.emit()
+            return True
+
+        @pyqtSlot(int)
+        def setStartBackground(self, i):
+            it = self.item(i)
+            if it and not tmp:
+                subprocess.Popen(['lumia-start', 'background', it['path']], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+                self.message.emit('Set as Start background.')
+            elif it:
+                self.message.emit('Set as Start background.')
+
+        @pyqtSlot(int)
+        def setLockScreen(self, i):
+            """The desktop's lock screen picture (KDE's screen locker settings)."""
+            it = self.item(i)
+            if not it:
+                return
+            if not tmp:
+                url = QUrl.fromLocalFile(it['path']).toString()
+                try:
+                    subprocess.run(['kwriteconfig5', '--file', 'kscreenlockerrc', '--group', 'Greeter', '--group',
+                                    'Wallpaper', '--group', 'org.kde.image', '--group', 'General', '--key', 'Image',
+                                    url], check=True, timeout=10)
+                    subprocess.run(['kwriteconfig5', '--file', 'kscreenlockerrc', '--group', 'Greeter', '--key',
+                                    'WallpaperPlugin', 'org.kde.image'], check=True, timeout=10)
+                except (OSError, subprocess.SubprocessError) as e:
+                    log('lock screen: %s' % e)
+                    self.message.emit("The lock screen couldn't be changed.")
+                    return
+            log('lock screen picture: %s' % it['path'])
+            self.message.emit('Set as lock screen.')
+
+        @pyqtSlot(int)
+        def openWith(self, i):
+            it = self.item(i)
+            if it and not tmp:
+                subprocess.Popen(['xdg-open', it['path']], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        @pyqtSlot(str, result=int)
+        def indexOf(self, path):
+            if path.startswith('file:'):
+                path = QUrl(path).toLocalFile()
+            for i, it in enumerate(self._items):
+                if it['path'] == path:
+                    return i
+            return -1
+
+        def cleanup(self):
+            if tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    photos = Photos()
+
+    def on_message(raw):
+        try:
+            words = json.loads(raw)
+        except ValueError:
+            words = []
+        if words and os.path.isfile(words[0]):
+            photos.openPath.emit(os.path.abspath(words[0]))
+    lumia.message.connect(on_message)
+    if tmp:
+        from PyQt5.QtCore import QCoreApplication
+        QCoreApplication.instance().aboutToQuit.connect(photos.cleanup)
+    first = [os.path.abspath(a) for a in args if os.path.isfile(a)]
+    return {'photos': photos, 'startFile': first[0] if first else ''}
+
+
+def main(argv):
+    if '--selftest' in argv:
+        return selftest()
+    return lumia_apps.run(APP, QML, make_backends, TEST_STEPS, argv, icon='image-x-generic')
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

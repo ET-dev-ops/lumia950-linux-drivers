@@ -120,6 +120,35 @@ ApplicationWindow {
         case "closed":
             shell.backPressed()
             break
+        case "startsettings":
+            screen.openSettings()
+            break
+        case "picker":
+            screen.settingsPage.picker.open()
+            screen.settingsPage.picker.pivot.currentIndex = 1
+            break
+        case "fullscreen":
+            var samples = shell.pictures("samples")
+            if (samples.length > 0)
+                shell.setBackgroundImage(samples[0].path)
+            shell.setBackgroundMode("full")
+            screen.settingsPage.close()
+            screen.goHome(false)
+            break
+        case "transparency":
+            shell.setTileTransparency(30)
+            break
+        case "apps-picture":
+            shell.setTileTransparency(60)
+            screen.openApps(false)
+            break
+        case "tilepicture":
+            shell.setBackgroundMode("tile")
+            screen.goHome(false)
+            break
+        case "nopicture":
+            shell.setBackgroundMode("none")
+            break
         }
         return step
     }

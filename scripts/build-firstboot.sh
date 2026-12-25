@@ -67,15 +67,26 @@ install -D -m 644 $K/lumia-osk-env.sh            $W/overlay/etc/xdg/plasma-works
 # lumia-start (2026-12-25): the Windows Mobile shell (Start with live tiles, all apps, the navigation bar, the task
 # switcher, a Desktop tile) on top of Plasma. SDDM logs into its session (zzz-lumia-start.conf, read after
 # zz-lumia.conf), whose autostart runs it; D:\linux\nostart.flag keeps it off.
+# lumia-photos and lumia-music (2026-12-25): Photos and Groove Music look-alikes (~/Pictures and ~/DCIM; ~/Music,
+# played by mpv); lumia-office: Documents, Spreadsheets and Presentations (lumia-word, lumia-excel and
+# lumia-powerpoint, links to one program) for .docx, .xlsx and .pptx files, laid out like the phone's Office Mobile.
 A=$SRC/extras/apps
 AL=$W/overlay/usr/local/lib/lumia-apps
 install -D -m 644 $A/lumia_apps.py $AL/lumia_apps.py
 install -D -m 644 $A/modem.py      $AL/modem.py
 for f in $A/qml/Metro/*; do install -D -m 644 $f $AL/qml/Metro/$(basename $f); done
-for a in browser phone messaging people glance start; do
+for a in browser phone messaging people glance start photos music; do
     install -D -m 644 $A/$a/lumia-$a $AL/$a/lumia-$a
     for f in $A/$a/qml/*.qml; do install -D -m 644 $f $AL/$a/qml/$(basename $f); done
     install -D -m 644 $A/system/lumia-$a.desktop $W/overlay/usr/local/share/applications/lumia-$a.desktop
+done
+install -D -m 644 $A/photos/photos_lib.py $AL/photos/photos_lib.py
+install -D -m 644 $A/music/music_lib.py   $AL/music/music_lib.py
+install -D -m 644 $A/office/lumia-office    $AL/office/lumia-office
+install -D -m 644 $A/office/office_files.py $AL/office/office_files.py
+for f in $A/office/qml/*.qml; do install -D -m 644 $f $AL/office/qml/$(basename $f); done
+for k in word excel powerpoint; do
+    install -D -m 644 $A/system/lumia-$k.desktop $W/overlay/usr/local/share/applications/lumia-$k.desktop
 done
 install -D -m 644 $A/system/lumia-apps-boot         $W/overlay/usr/local/sbin/lumia-apps-boot
 install -D -m 644 $A/system/lumia-apps-log          $W/overlay/usr/local/sbin/lumia-apps-log
@@ -117,7 +128,7 @@ python3 -I $SRC/extras/tools/qt-names-check.py usr/local/bin/lumia-osk $(echo $M
 ln -sf /etc/systemd/system/lumia-apps-boot.service etc/systemd/system/multi-user.target.wants/
 chmod 755 usr/local/bin/lumia-apps-test
 bash -n usr/local/bin/lumia-apps-test
-for a in browser phone messaging people glance start; do  # the Lumia apps: launchers, logic self-tests, Qt names
+for a in browser phone messaging people glance start photos music; do  # the Lumia apps: launchers, logic self-tests, Qt names
     chmod 755 usr/local/lib/lumia-apps/$a/lumia-$a
     ln -sf ../lib/lumia-apps/$a/lumia-$a usr/local/bin/lumia-$a
     python3 -B usr/local/lib/lumia-apps/$a/lumia-$a --selftest | tee /dev/stderr | grep -q '^selftest: 0 checks failed'
@@ -127,6 +138,10 @@ python3 -I $SRC/extras/tools/qt-names-check.py usr/local/lib/lumia-apps/lumia_ap
 [ -d $M/usr/lib/qt/qml/QtWebEngine ] || echo "WARNING: the image has no QtWebEngine QML module: lumia-browser will not start"
 # Emoji for lumia-osk (2026-12-23; the user approved both downloads): Noto Color Emoji 2.051 from Ubuntu's
 # fonts-noto-color-emoji (OFL; for every app, too), and the emoji list made from emoji-test.txt in Ubuntu's
+chmod 755 usr/local/lib/lumia-apps/office/lumia-office      # one program, three names (it reads which from its name)
+for k in word excel powerpoint; do ln -sf ../lib/lumia-apps/office/lumia-office usr/local/bin/lumia-$k; done
+python3 -B usr/local/lib/lumia-apps/office/lumia-office --selftest | tee /dev/stderr | grep -q '^selftest: 0 checks failed'
+python3 -I $SRC/extras/tools/qt-names-check.py usr/local/lib/lumia-apps/office/lumia-office $(echo $M/usr/lib/python3*/site-packages/PyQt5)
 # unicode-data 16.0.0 (Emoji 15.1). Both packages are cached in WSL's /root/lumia-cache/emoji. These lines come
 # after the CR strip above, because the font is binary.
 E=/root/lumia-cache/emoji

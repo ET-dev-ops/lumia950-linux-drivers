@@ -28,7 +28,8 @@ if [ -S "${TMPDIR:-/tmp}/lumia-start-$(id -u)" ]; then
 else
     echo "== lumia-start: no shell running"
 fi
-for app in lumia-start lumia-phone lumia-messaging lumia-people lumia-glance lumia-browser; do
+for app in lumia-start lumia-phone lumia-messaging lumia-people lumia-glance lumia-browser lumia-photos lumia-music \
+           lumia-word lumia-excel lumia-powerpoint; do
     echo "== $app: start at $(up) s; memory: $(free -m | awk '/^Mem/ {print $3 " MB used, " $7 " MB available"}')"
     START=$(date +%s)
     timeout -k 10 300 /usr/local/bin/$app --test-run > $T/$app.stderr.txt 2>&1

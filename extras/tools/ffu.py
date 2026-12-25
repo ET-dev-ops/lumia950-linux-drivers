@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Read a Windows Phone / Windows 10 Mobile FFU without flashing or mounting it.
 
-Reads only. The FFU is opened read-only; outputs go where you point them.
+Reads only. The FFU is opened read-only; outputs go where you point them. Every command but vhd also takes a VHDX
+(a disk an FFU was applied to, such as one DISM made; dynamic, without a parent) in place of the FFU.
 
   python ffu.py info   FFU                     headers, manifest summary, GPT
   python ffu.py vhd    FFU OUT.vhd             dynamic VHD of the whole image (new disk/partition GUIDs)
@@ -103,6 +104,88 @@ class FFU:
             offset += n
             length -= n
         return bytes(out)
+
+
+class VHDX:
+    """A dynamic VHDX (Microsoft's open VHDX specification v1.0), read-only: the file identifier, the current of the
+    two headers, the region table (BAT, metadata), the block size and virtual size, and the BAT. A block whose BAT
+    entry is not "fully present" reads as zeros. A log that still needs replaying, or a parent, is refused."""
+    BAT = uuid.UUID('2dc27766-f623-4200-9d64-115e9bfd4a08')
+    META = uuid.UUID('8b7ca206-4790-4b9a-b8fe-575f050f886e')
+    FILE_PARAMS = uuid.UUID('caa16737-fa36-4d43-b3b6-33f0aa44e76b')
+    DISK_SIZE = uuid.UUID('2fa54224-cd1b-4876-b211-5dbed83bf4b8')
+    LOGICAL_SECTOR = uuid.UUID('8141bf1d-a96f-4709-ba47-f233a8faab5f')
+
+    def __init__(self, path):
+        self.path = path
+        self.f = open(path, 'rb')
+        f = self.f
+        if f.read(8) != b'vhdxfile':
+            raise ValueError('not a VHDX')
+        heads = []
+        for off in (64 * 1024, 128 * 1024):
+            f.seek(off)
+            h = f.read(4096)
+            if h[:4] == b'head':
+                heads.append(h)
+        if not heads:
+            raise ValueError('VHDX: no valid header')
+        h = max(heads, key=lambda x: struct.unpack_from('<Q', x, 8)[0])
+        if uuid.UUID(bytes_le=h[48:64]).int:
+            raise ValueError('VHDX: its log needs replaying (open it once in Windows first); not read')
+        f.seek(192 * 1024)
+        rt = f.read(64 * 1024)
+        if rt[:4] != b'regi':
+            raise ValueError('VHDX: no region table')
+        regions = {}
+        for i in range(struct.unpack_from('<I', rt, 8)[0]):
+            e = rt[16 + 32 * i:48 + 32 * i]
+            regions[uuid.UUID(bytes_le=e[:16])] = struct.unpack_from('<QI', e, 16)
+        moff, mlen = regions[self.META]
+        f.seek(moff)
+        meta = f.read(mlen)
+        if meta[:8] != b'metadata':
+            raise ValueError('VHDX: no metadata table')
+        items = {}
+        for i in range(struct.unpack_from('<H', meta, 10)[0]):
+            e = meta[32 + 32 * i:64 + 32 * i]
+            o, n = struct.unpack_from('<II', e, 16)
+            items[uuid.UUID(bytes_le=e[:16])] = meta[o:o + n]
+        self.block_size, flags = struct.unpack('<II', items[self.FILE_PARAMS][:8])
+        if flags & 2:
+            raise ValueError('VHDX: a differencing disk (it has a parent); not read')
+        self.disk_size = struct.unpack('<Q', items[self.DISK_SIZE][:8])[0]
+        sector = struct.unpack('<I', items[self.LOGICAL_SECTOR][:4])[0]
+        self.chunk_ratio = (1 << 23) * sector // self.block_size
+        boff, blen = regions[self.BAT]
+        f.seek(boff)
+        self.bat = f.read(blen)
+        self.platform = 'VHDX (%d MiB blocks)' % (self.block_size >> 20)
+
+    def read(self, offset, length):
+        """Read bytes of the virtual disk (zeros where no block is stored)."""
+        out = bytearray()
+        bs = self.block_size
+        while length > 0:
+            blk, inner = divmod(offset, bs)
+            n = min(length, bs - inner)
+            i = blk + blk // self.chunk_ratio           # a sector bitmap entry follows each chunk's blocks
+            e = struct.unpack_from('<Q', self.bat, 8 * i)[0] if 8 * i + 8 <= len(self.bat) else 0
+            if e & 7 == 6:                              # PAYLOAD_BLOCK_FULLY_PRESENT
+                self.f.seek((e >> 20) * 1024 * 1024 + inner)
+                out += self.f.read(n)
+            else:
+                out += bytes(n)
+            offset += n
+            length -= n
+        return bytes(out)
+
+
+def open_image(path):
+    """An FFU or a VHDX, by its first bytes."""
+    with open(path, 'rb') as f:
+        head = f.read(16)
+    return VHDX(path) if head[:8] == b'vhdxfile' else FFU(path)
 
 
 def gpt_parts(read):
@@ -565,12 +648,13 @@ def gpt_new_guids(ffu):
 # ---------------------------------------------------------------- commands
 
 def cmd_info(a):
-    ffu = FFU(a.ffu)
+    ffu = open_image(a.ffu)
     print('platform     ', ffu.platform)
     print('block size   ', ffu.block_size)
     print('disk size    ', ffu.disk_size, '(%.2f GiB)' % (ffu.disk_size / 2**30))
-    print('blocks       ', len(ffu.map), '(%.2f GiB of data)' % (len(ffu.map) * ffu.block_size / 2**30))
-    print('data ends at ', ffu.data_end, 'file size', os.path.getsize(a.ffu))
+    if isinstance(ffu, FFU):
+        print('blocks       ', len(ffu.map), '(%.2f GiB of data)' % (len(ffu.map) * ffu.block_size / 2**30))
+        print('data ends at ', ffu.data_end, 'file size', os.path.getsize(a.ffu))
     g, parts = gpt_parts(ffu.read)
     print('disk GUID     {%s}  alt LBA %d  usable %d-%d' % (g['disk_guid'], g['alt'], g['first'], g['last']))
     bk = ffu.read(g['alt'] * SECTOR, 8)
@@ -581,7 +665,7 @@ def cmd_info(a):
 
 
 def _ntfs(a):
-    ffu = FFU(a.ffu)
+    ffu = open_image(a.ffu)
     p = find_part(ffu, a.part)
     return NTFS(ffu.read, p['first'] * SECTOR)
 

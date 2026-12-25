@@ -1,0 +1,1072 @@
+#!/usr/bin/python3
+"""lumia-office: Word, Excel and PowerPoint for the phone, laid out like Windows 10 Mobile's Office Mobile apps
+(extras/apps; our own code; see extras/README.md "Office" for what was read from the FFU's appxbundles).
+
+One program, three apps: lumia-word, lumia-excel and lumia-powerpoint are links to it (or the first argument says
+which). Each starts on its own start screen: Recent, Open (Browse) and New (a blank file), and opens .docx, .xlsx and
+.pptx files with office_files.py (the standard library only: nothing of Microsoft's, no LibreOffice).
+- Word: the document reflowed for the phone's width, as Office Mobile's Mobile View, with Bold, Italic, Underline,
+  size, colour, headings, bullets and numbering, alignment, undo and redo. Pictures and tables are shown as their
+  text on a grey band and saved back exactly as they were.
+- Excel: the grid with column letters and row numbers, the formula bar (fx) and the sheet tabs; formulas are worked
+  out here (SUM, AVERAGE, IF, COUNTIF and about 50 more).
+- PowerPoint: the slides as thumbnails and one at a time; their text can be changed; slides added, removed, moved;
+  Slide Show.
+Files live in ~/Documents (new ones are saved there); Open also lists ~/Downloads.
+--test-run and --demo use made-up files in a temporary folder.
+
+Usage: lumia-word | lumia-excel | lumia-powerpoint [FILE] [--demo]
+       lumia-office word|excel|powerpoint [FILE]
+       lumia-office --selftest
+"""
+
+import datetime
+import hashlib
+import os
+import shutil
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for d in ('/usr/local/lib/lumia-apps', os.path.join(HERE, '..')):
+    if os.path.isfile(os.path.join(d, 'lumia_apps.py')):
+        sys.path.insert(0, d)
+        break
+sys.path.insert(0, HERE)
+import lumia_apps                       # noqa: E402
+import office_files as of               # noqa: E402
+
+QML = os.path.join(HERE, 'qml', 'main.qml')
+if not os.path.isfile(QML):
+    QML = '/usr/local/lib/lumia-apps/office/qml/main.qml'
+
+# Office Mobile's brand colours and words (the appxbundles' resources; extras/README.md "Office").
+KINDS = {
+    'word': {'title': 'Documents', 'exts': ('.docx',), 'new': 'Document', 'blank': 'Blank document',
+             'color': '#2B579A', 'icon': 'x-office-document'},
+    'excel': {'title': 'Spreadsheets', 'exts': ('.xlsx', '.xlsm'), 'new': 'Book', 'blank': 'Blank workbook',
+              'color': '#217346', 'icon': 'x-office-spreadsheet'},
+    'powerpoint': {'title': 'Presentations', 'exts': ('.pptx',), 'new': 'Presentation', 'blank': 'Blank presentation',
+                   'color': '#D24726', 'icon': 'x-office-presentation'},
+}
+TEST_STEPS = {
+    'word': [('home', 1500), ('open', 2500), ('bold', 1200), ('ribbon', 1500), ('heading', 1200), ('saved', 1500),
+             ('new', 1500), ('back', 1200)],
+    'excel': [('home', 1500), ('open', 2500), ('cell', 1200), ('typed', 1200), ('ribbon', 1500), ('sheet2', 1500),
+              ('saved', 1500), ('back', 1200)],
+    'powerpoint': [('home', 1500), ('open', 2500), ('slide', 1500), ('edit', 1500), ('added', 1500),
+                   ('show', 2000), ('saved', 1500), ('back', 1200)],
+}
+MAX_RECENT = 30
+
+
+def kind_of(argv):
+    name = os.path.basename(argv[0])
+    for k in KINDS:
+        if name == 'lumia-' + k:
+            return k, [a for a in argv[1:]]
+    args = argv[1:]
+    words = [a for a in args if not a.startswith('--')]
+    if words and words[0] in KINDS:
+        args = list(args)
+        args.remove(words[0])
+        return words[0], args
+    return 'word', args
+
+
+def when_text(t, now=None):
+    """A recent file's time as Office lists it: a time today, "Yesterday", a weekday this week, else a date."""
+    now = now or datetime.datetime.now()
+    d = datetime.datetime.fromtimestamp(t)
+    if d.date() == now.date():
+        return d.strftime('%H:%M').lstrip('0') if d.hour >= 10 else d.strftime('%H:%M')[1:]
+    if (now.date() - d.date()).days == 1:
+        return 'Yesterday'
+    if 0 < (now.date() - d.date()).days < 7:
+        return d.strftime('%A')
+    return '%d/%d/%d' % (d.month, d.day, d.year)
+
+
+GROUPS = ['Today', 'Yesterday', 'This Week', 'Last Week', 'Older']     # the Recent list's headings
+
+
+def date_group(t, now=None):
+    """Which of the Recent list's date headings a time falls under (weeks start on Monday)."""
+    now = now or datetime.datetime.now()
+    days = (now.date() - datetime.datetime.fromtimestamp(t).date()).days
+    weekday = now.weekday()
+    if days <= 0:
+        return 'Today'
+    if days == 1:
+        return 'Yesterday'
+    if days <= weekday:
+        return 'This Week'
+    if days <= weekday + 7:
+        return 'Last Week'
+    return 'Older'
+
+
+def place_text(path, home):
+    """Where a file is, in short: "Documents", "Downloads", or the folder from home."""
+    folder = os.path.dirname(path)
+    rel = os.path.relpath(folder, home)
+    if rel == '.':
+        return 'Home'
+    if rel.startswith('..'):
+        return folder
+    return rel.replace(os.sep, ' \u203a ')
+
+
+def list_files(dirs, exts, limit=400):
+    """The files with EXTS under DIRS (hidden folders left out; ~$ lock files too), newest first."""
+    out, seen = [], set()
+    for d in dirs:
+        for dp, dn, fn in os.walk(d):
+            dn[:] = [x for x in dn if not x.startswith('.')]
+            for f in fn:
+                if f.lower().endswith(exts) and not f.startswith(('~$', '.')):
+                    p = os.path.join(dp, f)
+                    if p in seen:
+                        continue
+                    seen.add(p)
+                    try:
+                        out.append((os.path.getmtime(p), p))
+                    except OSError:
+                        pass
+    out.sort(reverse=True)
+    return [p for _, p in out[:limit]]
+
+
+def free_name(folder, stem, ext):
+    """STEM + ext in FOLDER, or STEM1, STEM2 ... if taken (Office's Document1, Book1)."""
+    for n in range(1, 1000):
+        name = '%s%d%s' % (stem, n, ext)
+        if not os.path.exists(os.path.join(folder, name)):
+            return name[:-len(ext)]
+    return stem
+
+
+def clean_name(name):
+    name = ''.join(ch for ch in name if ch not in '/\\:*?"<>|\0').strip().strip('.')
+    return name[:120]
+
+
+def demo_files(folder):
+    """Made-up files for the test run and --demo."""
+    os.makedirs(folder, exist_ok=True)
+    d = of.WordDoc()
+
+    def para(text, heading=0, lst='', level=0, align='left', **fmt):
+        run = {'text': text, 'b': fmt.get('b', heading > 0), 'i': fmt.get('i', False), 'u': fmt.get('u', False),
+               'size': fmt.get('size', of.HEADING_SIZES.get(heading, 22)), 'color': fmt.get('color'),
+               'font': 'Calibri'}
+        return {'kind': 'p', 'style': None, 'heading': heading, 'align': align, 'list': lst, 'level': level,
+                'numId': None, 'ppr': None, 'runs': [run]}
+    d.blocks = [para('Trip to the lake', 1), para('We leave on Friday at 8 and drive for about three hours. '
+                                                  'Pack light: the cabin has towels and a kitchen.'),
+                para('Bring', 2), para('Boots and a rain jacket', lst='bullet'), para('Swimming things', lst='bullet'),
+                para('The good camera', lst='bullet', b=True), para('Plan', 2),
+                para('Saturday: the long walk round the lake', lst='number'),
+                para('Sunday: breakfast at the harbour, then home', lst='number'),
+                para('Questions to Sam.', align='center', i=True)]
+    d.save(os.path.join(folder, 'Trip notes.docx'))
+    wb = of.Workbook()
+    rows = [('Item', 'Price', 'Count', 'Total'), ('Bread', '2.40', '2', '=B2*C2'), ('Cheese', '6.95', '1', '=B3*C3'),
+            ('Apples', '0.45', '8', '=B4*C4'), ('Coffee', '7.80', '1', '=B5*C5'),
+            ('', '', 'Sum', '=SUM(D2:D5)'), ('', '', 'Average', '=AVERAGE(D2:D5)')]
+    for r, row in enumerate(rows):
+        for c, text in enumerate(row):
+            if text:
+                wb.set_entry(0, r, c, text)
+    wb.rename_sheet(0, 'Shopping')
+    wb.save(os.path.join(folder, 'Budget.xlsx'))
+    s = of.Slides()
+    title = s.slides[0]['shapes']
+    s.set_text(0, title[0]['id'], ['Lake weekend'])
+    s.set_text(0, title[1]['id'], ['Friday to Sunday'])
+    s.add_slide(title='The plan', body='Friday: drive up\nSaturday: the long walk\n\tAbout 14 km\nSunday: home')
+    s.add_slide(title='What to bring', body='Boots\nRain jacket\nCamera')
+    s.save(os.path.join(folder, 'Lake weekend.pptx'))
+    return folder
+
+
+def selftest():
+    fails = []
+
+    def check(what, got, want):
+        if got != want:
+            fails.append('%s: got %r, want %r' % (what, got, want))
+    of.selftest(check)
+    now = datetime.datetime(2026, 12, 25, 15, 0)
+    check('groups', [date_group(datetime.datetime(2026, 12, d, 8).timestamp(), now) for d in (25, 24, 21, 18, 14, 13)],
+          ['Today', 'Yesterday', 'This Week', 'Last Week', 'Last Week', 'Older'])     # Fri 25 Dec; Mon 14 Dec
+    check('when', [when_text(datetime.datetime(2026, 12, 25, 9, 5).timestamp(), now),
+                   when_text(datetime.datetime(2026, 12, 24, 9, 5).timestamp(), now),
+                   when_text(datetime.datetime(2026, 12, 21, 9, 5).timestamp(), now),
+                   when_text(datetime.datetime(2026, 11, 2, 9, 5).timestamp(), now)],
+          ['9:05', 'Yesterday', 'Monday', '11/2/2026'])
+    check('kind', [kind_of(['/usr/local/bin/lumia-excel', 'a.xlsx'])[0], kind_of(['lumia-office', 'powerpoint'])[0],
+                   kind_of(['lumia-office', '--demo'])], ['excel', 'powerpoint', ('word', ['--demo'])])
+    check('clean name', clean_name(' my: "notes"/v2. '), 'my notesv2')
+    with tempfile.TemporaryDirectory() as tmp:
+        home = tmp
+        docs = os.path.join(home, 'Documents')
+        demo_files(docs)
+        os.makedirs(os.path.join(docs, '.hidden'))
+        open(os.path.join(docs, '~$Trip notes.docx'), 'w').close()
+        open(os.path.join(docs, '.hidden', 'x.docx'), 'w').close()
+        check('list', [os.path.basename(p) for p in list_files([docs], KINDS['word']['exts'])], ['Trip notes.docx'])
+        check('free name', (free_name(docs, 'Document', '.docx'), free_name(docs, 'Trip notes', '.docx')),
+              ('Document1', 'Trip notes1'))
+        check('place', (place_text(os.path.join(docs, 'a.docx'), home), place_text(os.path.join(home, 'a'), home)),
+              ('Documents', 'Home'))
+        wb = of.Workbook(os.path.join(docs, 'Budget.xlsx'))
+        wb.evaluate()
+        check('demo workbook', (wb.sheets[0].name, wb.display(0, 5, 3), wb.display(0, 6, 3)),
+              ('Shopping', '23.15', '5.7875'))
+        s = of.Slides(os.path.join(docs, 'Lake weekend.pptx'))
+        check('demo slides', [len(s.slides), s.slides[1]['shapes'][1]['paras'][2]['level']], [3, 1])
+        d = of.WordDoc(os.path.join(docs, 'Trip notes.docx'))
+        check('demo doc', ([b['heading'] for b in d.blocks[:3]], d.blocks[3]['list'], d.blocks[7]['list']),
+              ([1, 0, 2], 'bullet', 'number'))
+    print('\n'.join(fails))
+    print('selftest: %d checks failed' % len(fails))
+    return 1 if fails else 0
+
+
+# ---------------------------------------------------------------- Qt
+
+def make_backends_for(kind):
+    info = KINDS[kind]
+    app = 'lumia-' + kind
+
+    def make_backends(lumia, log, args):
+        from PyQt5.QtCore import (QAbstractTableModel, QModelIndex, QObject, QUrl, Qt, pyqtProperty, pyqtSignal,
+                                  pyqtSlot)
+        from PyQt5.QtGui import (QBrush, QColor, QFont, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextFormat,
+                                 QTextListFormat)
+        from PyQt5 import QtQuick, sip  # noqa: F401  (so the TextArea's QQuickTextDocument arrives as that type)
+
+        home = os.path.expanduser('~')
+        data = lumia_apps.data_dir(app)
+        tmp = None
+        if lumia.demo:
+            tmp = tempfile.mkdtemp(prefix='%s-demo-' % app)
+            home = tmp
+            demo_files(os.path.join(tmp, 'Documents'))
+            os.makedirs(os.path.join(tmp, 'Downloads'), exist_ok=True)
+            log('demo files in %s' % tmp)
+        docs = os.path.join(home, 'Documents')
+        cache = os.path.join(tmp or os.path.expanduser('~/.cache'), app)
+
+        KEPT = QTextFormat.UserProperty + 1
+        PPR = QTextFormat.UserProperty + 2
+        STYLE = QTextFormat.UserProperty + 3
+        NUMID = QTextFormat.UserProperty + 4
+        BULLETS = (QTextListFormat.ListDisc, QTextListFormat.ListCircle, QTextListFormat.ListSquare)
+        NUMBERS = (QTextListFormat.ListDecimal, QTextListFormat.ListLowerAlpha, QTextListFormat.ListLowerRoman)
+        ALIGN_IN = {'left': Qt.AlignLeft, 'center': Qt.AlignHCenter, 'right': Qt.AlignRight,
+                    'justify': Qt.AlignJustify}
+
+        def prop(fmt, key):
+            v = fmt.property(key)
+            return None if v is None else v
+
+        class Word(QObject):
+            """The Word page's document: office_files' blocks in a QTextDocument (the page's TextArea), and back."""
+            formatChanged = pyqtSignal()
+
+            def __init__(self):
+                super().__init__()
+                self.doc = None             # the QTextDocument
+                self.model = None           # office_files.WordDoc
+                self.kept = []
+                self.pprs = []
+                self._fmt = {}
+                self.loading = False
+
+            def on_changed(self):
+                if not self.loading and office.isOpen:
+                    office.touch()
+
+            def alive(self):
+                """The page's QTextDocument, or None once its page is gone (Close, then another file)."""
+                if self.doc is not None and sip.isdeleted(self.doc):
+                    self.doc = None
+                return self.doc
+
+            @pyqtSlot(QObject)
+            def attach(self, qdoc):
+                self.doc = qdoc.textDocument()
+                self.doc.setDocumentMargin(0)
+                self.doc.contentsChanged.connect(self.on_changed)
+                self.doc.destroyed.connect(self.on_gone)
+                if self.model is not None:
+                    self.show(self.model)
+
+            def on_gone(self):
+                self.doc = None
+
+            def show(self, model):
+                self.model = model
+                if self.alive() is None:
+                    return
+                self.kept, self.pprs = [], []
+                doc = self.doc
+                self.loading = True
+                doc.blockSignals(True)
+                doc.clear()
+                doc.setDefaultFont(QFont('Noto Sans', 11))
+                cur = QTextCursor(doc)
+                lists = {}
+                prev_list = None
+                for i, b in enumerate(model.blocks):
+                    bf = QTextBlockFormat()
+                    if b['kind'] == 'kept':
+                        self.kept.append(b)
+                        bf.setProperty(KEPT, len(self.kept) - 1)
+                        bf.setBackground(QBrush(QColor('#e8e8e8')))
+                        bf.setTopMargin(4)
+                        bf.setBottomMargin(4)
+                    else:
+                        bf.setAlignment(ALIGN_IN.get(b['align'], Qt.AlignLeft))
+                        bf.setBottomMargin(6)
+                        if b['heading']:
+                            bf.setHeadingLevel(b['heading'])
+                            bf.setTopMargin(8)
+                        if b.get('ppr') is not None:
+                            self.pprs.append(b['ppr'])
+                            bf.setProperty(PPR, len(self.pprs) - 1)
+                        if b.get('style'):
+                            bf.setProperty(STYLE, b['style'])
+                        if b.get('numId'):
+                            bf.setProperty(NUMID, b['numId'])
+                    if i == 0:
+                        cur.setBlockFormat(bf)
+                    else:
+                        cur.insertBlock(bf, QTextCharFormat())
+                    if b['kind'] == 'kept':
+                        cf = QTextCharFormat()
+                        cf.setFontItalic(True)
+                        cf.setForeground(QBrush(QColor('#555555')))
+                        cur.insertText('[%s] %s' % (b['what'], b['text']) if b['text'] else '[%s]' % b['what'], cf)
+                        prev_list = None
+                        continue
+                    if b['list']:
+                        key = (b['list'], b['level'], b.get('numId'))
+                        if prev_list == key and key in lists:
+                            lists[key].add(cur.block())
+                        else:
+                            lf = QTextListFormat()
+                            lf.setStyle((BULLETS if b['list'] == 'bullet' else NUMBERS)[b['level'] % 3])
+                            lf.setIndent(b['level'] + 1)
+                            lists[key] = cur.createList(lf)
+                        prev_list = key
+                    else:
+                        prev_list = None
+                    for r in b['runs']:
+                        cur.insertText(r['text'].replace('\n', '\u2028'), self.char_format(r))
+                doc.blockSignals(False)
+                doc.setModified(False)
+                doc.clearUndoRedoStacks()
+                doc.contentsChanged.emit()
+                self.loading = False
+
+            @staticmethod
+            def char_format(r):
+                cf = QTextCharFormat()
+                cf.setFontWeight(QFont.Bold if r.get('b') else QFont.Normal)
+                cf.setFontItalic(bool(r.get('i')))
+                cf.setFontUnderline(bool(r.get('u')))
+                if r.get('size'):
+                    cf.setFontPointSize(r['size'] / 2)
+                if r.get('color'):
+                    cf.setForeground(QBrush(QColor('#' + r['color'])))
+                return cf
+
+            def blocks(self):
+                """The QTextDocument as office_files blocks."""
+                out = []
+                used = set()
+                b = self.doc.begin()
+                while b.isValid():
+                    bf = b.blockFormat()
+                    k = prop(bf, KEPT)
+                    if k is not None:
+                        if int(k) not in used and int(k) < len(self.kept):
+                            used.add(int(k))
+                            out.append(self.kept[int(k)])
+                        b = b.next()
+                        continue
+                    lst = b.textList()
+                    kind_, level = '', 0
+                    if lst is not None:
+                        st = lst.format().style()
+                        kind_ = 'bullet' if st in BULLETS else 'number'
+                        level = max(0, lst.format().indent() - 1)
+                    a = bf.alignment() & Qt.AlignHorizontal_Mask
+                    align = 'center' if a & Qt.AlignHCenter else 'right' if a & Qt.AlignRight else \
+                        'justify' if a & Qt.AlignJustify else 'left'
+                    ppr = prop(bf, PPR)
+                    runs = []
+                    it = b.begin()
+                    while not it.atEnd():
+                        frag = it.fragment()
+                        if frag.isValid():
+                            cf = frag.charFormat()
+                            col = cf.foreground().color().name()[1:].upper() \
+                                if cf.hasProperty(QTextFormat.ForegroundBrush) else None
+                            runs.append({'text': frag.text().replace('\u2028', '\n'),
+                                         'b': cf.fontWeight() >= QFont.DemiBold, 'i': cf.fontItalic(),
+                                         'u': cf.fontUnderline(),
+                                         'size': int(round(cf.fontPointSize() * 2)) if cf.fontPointSize() > 0
+                                         else None, 'color': col, 'font': None})
+                        it += 1
+                    out.append({'kind': 'p', 'style': prop(bf, STYLE), 'heading': bf.headingLevel(), 'align': align,
+                                'list': kind_, 'level': level, 'numId': prop(bf, NUMID),
+                                'ppr': self.pprs[int(ppr)] if ppr is not None and int(ppr) < len(self.pprs)
+                                else None, 'runs': runs})
+                    b = b.next()
+                return out
+
+            def cursor(self, start, end):
+                c = QTextCursor(self.doc)
+                c.setPosition(max(0, start))
+                c.setPosition(max(0, end), QTextCursor.KeepAnchor)
+                if start == end:
+                    c.select(QTextCursor.WordUnderCursor)
+                return c
+
+            def merge(self, start, end, cf):
+                c = self.cursor(start, end)
+                c.mergeCharFormat(cf)
+                self.read_format(end)
+
+            @pyqtSlot(str, int, int)
+            def toggle(self, what, start, end):
+                on = not self._fmt.get(what, False)
+                cf = QTextCharFormat()
+                if what == 'b':
+                    cf.setFontWeight(QFont.Bold if on else QFont.Normal)
+                elif what == 'i':
+                    cf.setFontItalic(on)
+                elif what == 'u':
+                    cf.setFontUnderline(on)
+                self.merge(start, end, cf)
+
+            @pyqtSlot(float, int, int)
+            def setSize(self, pt, start, end):
+                cf = QTextCharFormat()
+                cf.setFontPointSize(pt)
+                self.merge(start, end, cf)
+
+            @pyqtSlot(str, int, int)
+            def setColor(self, color, start, end):
+                cf = QTextCharFormat()
+                cf.setForeground(QBrush(QColor(color)))
+                self.merge(start, end, cf)
+
+            def blocks_of(self, start, end):
+                c = QTextCursor(self.doc)
+                c.setPosition(min(start, end))
+                first = c.block()
+                c.setPosition(max(start, end))
+                last = c.block()
+                b = first
+                while b.isValid():
+                    yield b
+                    if b == last:
+                        break
+                    b = b.next()
+
+            @pyqtSlot(str, int, int)
+            def setAlign(self, align, start, end):
+                for b in self.blocks_of(start, end):
+                    c = QTextCursor(b)
+                    bf = b.blockFormat()
+                    bf.setAlignment(ALIGN_IN.get(align, Qt.AlignLeft))
+                    c.setBlockFormat(bf)
+                self.read_format(end)
+
+            @pyqtSlot(int, int, int)
+            def setHeading(self, level, start, end):
+                """Heading 1-3, or 0 for Normal: the style's look on the whole paragraph."""
+                sid = self.model.styles.heading_id(level) if level else None
+                look = self.model.styles.run(sid)
+                for b in self.blocks_of(start, end):
+                    if prop(b.blockFormat(), KEPT) is not None:
+                        continue
+                    c = QTextCursor(b)
+                    bf = b.blockFormat()
+                    bf.setHeadingLevel(level)
+                    bf.setTopMargin(8 if level else 0)
+                    if level:
+                        bf.setProperty(STYLE, sid)
+                    else:
+                        bf.clearProperty(STYLE)
+                    c.setBlockFormat(bf)
+                    c.movePosition(QTextCursor.StartOfBlock)
+                    c.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+                    cf = QTextCharFormat()
+                    cf.setFontWeight(QFont.Bold if look['b'] else QFont.Normal)
+                    cf.setFontPointSize(look['size'] / 2)
+                    if look.get('color'):
+                        cf.setForeground(QBrush(QColor('#' + look['color'])))
+                    else:
+                        cf.clearForeground()
+                    c.mergeCharFormat(cf)
+                self.read_format(end)
+
+            @pyqtSlot(str, int, int)
+            def toggleList(self, kind_, start, end):
+                bl = list(self.blocks_of(start, end))
+                if not bl:
+                    return
+                lst = bl[0].textList()
+                same = lst is not None and ((lst.format().style() in BULLETS) == (kind_ == 'bullet'))
+                if same:
+                    for b in bl:
+                        if b.textList() is not None:
+                            b.textList().remove(b)
+                            c = QTextCursor(b)
+                            bf = b.blockFormat()
+                            bf.setIndent(0)
+                            c.setBlockFormat(bf)
+                else:
+                    lf = QTextListFormat()
+                    lf.setStyle(BULLETS[0] if kind_ == 'bullet' else NUMBERS[0])
+                    lf.setIndent(1)
+                    c = QTextCursor(bl[0])
+                    new = c.createList(lf)
+                    for b in bl[1:]:
+                        if b.textList() is not None:
+                            b.textList().remove(b)
+                        new.add(b)
+                self.read_format(end)
+
+            @pyqtSlot(int, int, int)
+            def indent(self, delta, start, end):
+                for b in self.blocks_of(start, end):
+                    lst = b.textList()
+                    if lst is None:
+                        continue
+                    f = lst.format()
+                    lvl = max(0, min(8, f.indent() - 1 + delta))
+                    nf = QTextListFormat(f)
+                    nf.setIndent(lvl + 1)
+                    group = BULLETS if f.style() in BULLETS else NUMBERS
+                    nf.setStyle(group[lvl % 3])
+                    lst.remove(b)
+                    c = QTextCursor(b)
+                    c.createList(nf)
+                self.read_format(end)
+
+            @pyqtSlot(int)
+            def read_format(self, pos):
+                if self.alive() is None:
+                    return
+                c = QTextCursor(self.doc)
+                c.setPosition(max(0, min(pos, self.doc.characterCount() - 1)))
+                cf = c.charFormat()
+                b = c.block()
+                lst = b.textList()
+                a = b.blockFormat().alignment() & Qt.AlignHorizontal_Mask
+                self._fmt = {'b': cf.fontWeight() >= QFont.DemiBold, 'i': cf.fontItalic(), 'u': cf.fontUnderline(),
+                             'size': cf.fontPointSize() or 11.0,
+                             'color': cf.foreground().color().name() if cf.hasProperty(QTextFormat.ForegroundBrush)
+                             else '#000000',
+                             'align': 'center' if a & Qt.AlignHCenter else 'right' if a & Qt.AlignRight else
+                             'justify' if a & Qt.AlignJustify else 'left',
+                             'heading': b.blockFormat().headingLevel(),
+                             'list': '' if lst is None else ('bullet' if lst.format().style() in BULLETS else 'number'),
+                             'kept': prop(b.blockFormat(), KEPT) is not None}
+                self.formatChanged.emit()
+
+            @pyqtProperty('QVariantMap', notify=formatChanged)
+            def format(self):
+                return self._fmt
+
+            @pyqtProperty(int, notify=formatChanged)
+            def words(self):
+                return len(self.doc.toPlainText().split()) if self.alive() is not None else 0
+
+        class Cells(QAbstractTableModel):
+            """One sheet of the workbook for the TableView: the shown text, and whether it is a number."""
+            NUMERIC = Qt.UserRole + 1
+            ERROR = Qt.UserRole + 2
+
+            def __init__(self):
+                super().__init__()
+                self.wb = None
+                self.si = 0
+                self.rows, self.cols = 60, 26
+
+            def roleNames(self):
+                return {Qt.DisplayRole: b'display', self.NUMERIC: b'numeric', self.ERROR: b'error'}
+
+            def rowCount(self, parent=QModelIndex()):
+                return 0 if parent.isValid() else self.rows
+
+            def columnCount(self, parent=QModelIndex()):
+                return 0 if parent.isValid() else self.cols
+
+            def data(self, index, role=Qt.DisplayRole):
+                if self.wb is None or not index.isValid():
+                    return None
+                r, c = index.row(), index.column()
+                if role == Qt.DisplayRole:
+                    return self.wb.display(self.si, r, c)
+                v = self.wb.value(self.si, r, c)
+                if role == self.NUMERIC:
+                    return isinstance(v, float) or isinstance(v, of.XLError)
+                if role == self.ERROR:
+                    return isinstance(v, of.XLError)
+                return None
+
+            def headerData(self, section, orientation, role=Qt.DisplayRole):
+                if role != Qt.DisplayRole:
+                    return None
+                return of.col_name(section) if orientation == Qt.Horizontal else str(section + 1)
+
+            def reset(self, wb, si):
+                self.beginResetModel()
+                self.wb, self.si = wb, si
+                nr, nc = wb.sheets[si].size() if wb else (0, 0)
+                self.rows, self.cols = max(60, nr + 30), max(26, nc + 6)
+                self.endResetModel()
+
+            def refresh(self):
+                nr, nc = self.wb.sheets[self.si].size()
+                if nr + 30 > self.rows or nc + 6 > self.cols:
+                    self.reset(self.wb, self.si)
+                else:
+                    self.dataChanged.emit(self.index(0, 0), self.index(self.rows - 1, self.cols - 1))
+
+        class Excel(QObject):
+            changed = pyqtSignal()
+            cellChanged = pyqtSignal()
+
+            def __init__(self):
+                super().__init__()
+                self.wb = None
+                self.si = 0
+                self.r = self.c = 0
+                self.cells = Cells()
+
+            def show(self, wb):
+                self.wb = wb
+                wb.evaluate()
+                self.si, self.r, self.c = 0, 0, 0
+                self.cells.reset(wb, 0)
+                self.changed.emit()
+                self.cellChanged.emit()
+
+            @pyqtProperty(QObject, constant=True)
+            def model(self):
+                return self.cells
+
+            @pyqtProperty('QStringList', notify=changed)
+            def sheets(self):
+                return [s.name for s in self.wb.sheets] if self.wb else []
+
+            @pyqtProperty(int, notify=changed)
+            def sheet(self):
+                return self.si
+
+            @pyqtProperty(int, notify=cellChanged)
+            def row(self):
+                return self.r
+
+            @pyqtProperty(int, notify=cellChanged)
+            def column(self):
+                return self.c
+
+            @pyqtProperty(str, notify=cellChanged)
+            def cellName(self):
+                return of.cell_name(self.r, self.c)
+
+            @pyqtProperty(str, notify=cellChanged)
+            def entry(self):
+                return self.wb.entry(self.si, self.r, self.c) if self.wb else ''
+
+            @pyqtSlot(int, int)
+            def select(self, r, c):
+                self.r, self.c = max(0, r), max(0, c)
+                self.cellChanged.emit()
+
+            @pyqtSlot(str)
+            def commit(self, text):
+                if self.wb is None:
+                    return
+                if text == self.wb.entry(self.si, self.r, self.c):
+                    return
+                self.wb.set_entry(self.si, self.r, self.c, text)
+                self.cells.refresh()
+                office.touch()
+                self.cellChanged.emit()
+
+            @pyqtSlot(int)
+            def selectSheet(self, i):
+                if self.wb and 0 <= i < len(self.wb.sheets):
+                    self.si, self.r, self.c = i, 0, 0
+                    self.cells.reset(self.wb, i)
+                    self.changed.emit()
+                    self.cellChanged.emit()
+
+            @pyqtSlot()
+            def addSheet(self):
+                if self.wb:
+                    i = self.wb.add_sheet()
+                    office.touch()
+                    self.selectSheet(i)
+
+            @pyqtSlot(int, str, result=bool)
+            def renameSheet(self, i, name):
+                ok = bool(self.wb) and self.wb.rename_sheet(i, name)
+                if ok:
+                    office.touch()
+                    self.cells.refresh()
+                    self.changed.emit()
+                    self.cellChanged.emit()
+                return ok
+
+            @pyqtSlot(str)
+            def autoSum(self, fn):
+                """=FN(...) of the numbers above the cell (or to its left), as Excel's AutoSum."""
+                if self.wb is None:
+                    return
+                r0 = self.r
+                while r0 > 0 and isinstance(self.wb.value(self.si, r0 - 1, self.c), float):
+                    r0 -= 1
+                if r0 < self.r:
+                    rng = '%s:%s' % (of.cell_name(r0, self.c), of.cell_name(self.r - 1, self.c))
+                else:
+                    c0 = self.c
+                    while c0 > 0 and isinstance(self.wb.value(self.si, self.r, c0 - 1), float):
+                        c0 -= 1
+                    rng = '%s:%s' % (of.cell_name(self.r, c0), of.cell_name(self.r, max(c0, self.c - 1))) \
+                        if c0 < self.c else ''
+                self.commit('=%s(%s)' % (fn, rng))
+
+        class SlideDeck(QObject):
+            changed = pyqtSignal()
+
+            def __init__(self):
+                super().__init__()
+                self.deck = None
+                self.media = {}
+
+            def show(self, deck):
+                self.deck = deck
+                self.media = {}
+                shutil.rmtree(os.path.join(cache, 'media'), ignore_errors=True)
+                self.changed.emit()
+
+            def image_url(self, part):
+                if not part:
+                    return ''
+                if part not in self.media:
+                    data = self.deck.image_bytes(part)
+                    if not data:
+                        return ''
+                    d = os.path.join(cache, 'media')
+                    os.makedirs(d, exist_ok=True)
+                    path = os.path.join(d, hashlib.sha1(part.encode()).hexdigest()[:12] + os.path.splitext(part)[1])
+                    with open(path, 'wb') as f:
+                        f.write(data)
+                    self.media[part] = QUrl.fromLocalFile(path).toString()
+                return self.media[part]
+
+            @pyqtProperty(float, notify=changed)
+            def aspect(self):
+                return self.deck.size[0] / self.deck.size[1] if self.deck else 16 / 9
+
+            @pyqtProperty('QVariantList', notify=changed)
+            def slides(self):
+                if not self.deck:
+                    return []
+                cx, cy = self.deck.size
+                out = []
+                for s in self.deck.slides:
+                    shapes = []
+                    for sh in s['shapes']:
+                        item = {'id': sh['id'] or '', 'kind': sh['kind'], 'x': sh['x'] / cx, 'y': sh['y'] / cy,
+                                'w': sh['w'] / cx, 'h': sh['h'] / cy, 'ph': sh.get('ph') or '',
+                                'anchor': sh.get('anchor', 't'),
+                                'fill': '#' + sh['fill'] if sh.get('fill') else '',
+                                'image': self.image_url(sh.get('image')) if sh['kind'] == 'pic' else '',
+                                'paras': [{'text': p['text'], 'level': p['level'], 'align': p['align'], 'b': p['b'],
+                                           'i': p['i'], 'u': p['u'], 'size': p['size'],
+                                           'color': '#' + (p['color'] or '000000'),
+                                           'bullet': bool(p.get('bullet'))} for p in sh.get('paras', [])]}
+                        item['text'] = '\n'.join('\t' * p['level'] + p['text'] for p in sh.get('paras', []))
+                        shapes.append(item)
+                    out.append({'bg': '#' + (s['bg'] or 'FFFFFF'), 'shapes': shapes})
+                return out
+
+            @pyqtProperty(float, notify=changed)
+            def widthPt(self):
+                return self.deck.size[0] / of.EMU_PER_PT if self.deck else 960.0
+
+            @pyqtSlot(int, str, str)
+            def setText(self, si, shape_id, text):
+                if self.deck and self.deck.set_text(si, shape_id, text.split('\n')):
+                    office.touch()
+                    self.changed.emit()
+
+            @pyqtSlot(int, result=int)
+            def addSlide(self, after):
+                i = self.deck.add_slide(after)
+                office.touch()
+                self.changed.emit()
+                return i
+
+            @pyqtSlot(int)
+            def removeSlide(self, i):
+                if self.deck and len(self.deck.slides) > 1:
+                    self.deck.remove_slide(i)
+                    office.touch()
+                    self.changed.emit()
+
+            @pyqtSlot(int, int)
+            def moveSlide(self, i, j):
+                if self.deck and 0 <= i < len(self.deck.slides):
+                    self.deck.move_slide(i, j)
+                    office.touch()
+                    self.changed.emit()
+
+        class Office(QObject):
+            """The app: its start screen's lists, and the open file (new, open, save)."""
+            filesChanged = pyqtSignal()
+            docChanged = pyqtSignal()
+            message = pyqtSignal(str)
+
+            def __init__(self):
+                super().__init__()
+                self.recent = lumia_apps.JsonStore(None if lumia.demo else os.path.join(data, 'recent.json'), [])
+                self.path = None
+                self.name = ''
+                self._dirty = False
+                self._open = False
+                self._files = []
+
+            # ---- the start screen
+            @pyqtProperty(str, constant=True)
+            def kind(self):
+                return kind
+
+            @pyqtProperty(str, constant=True)
+            def title(self):
+                return info['title']
+
+            @pyqtProperty(str, constant=True)
+            def brand(self):
+                return info['color']
+
+            @pyqtProperty(str, constant=True)
+            def blankName(self):
+                return info['blank']
+
+            def row(self, path, opened=None):
+                try:
+                    t = os.path.getmtime(path)
+                except OSError:
+                    return None
+                return {'path': path, 'name': os.path.splitext(os.path.basename(path))[0],
+                        'place': place_text(path, home), 'when': when_text(opened or t),
+                        'group': date_group(opened or t)}
+
+            @pyqtProperty('QVariantList', notify=filesChanged)
+            def recentFiles(self):
+                rows = [self.row(e['path'], e.get('time')) for e in self.recent.data
+                        if isinstance(e, dict) and e.get('path')]
+                return [r for r in rows if r]
+
+            @pyqtProperty('QVariantList', notify=filesChanged)
+            def files(self):
+                return self._files
+
+            @pyqtSlot()
+            def refresh(self):
+                dirs = [d for d in (docs, os.path.join(home, 'Downloads')) if os.path.isdir(d)]
+                self._files = [r for r in (self.row(p) for p in list_files(dirs, info['exts'])) if r]
+                self.filesChanged.emit()
+
+            def remember(self, path):
+                self.recent.data = [{'path': path, 'time': time.time()}] + \
+                    [e for e in self.recent.data if isinstance(e, dict) and e.get('path') != path][:MAX_RECENT - 1]
+                self.recent.save()
+                self.filesChanged.emit()
+
+            @pyqtSlot(str)
+            def forget(self, path):
+                self.recent.data = [e for e in self.recent.data if isinstance(e, dict) and e.get('path') != path]
+                self.recent.save()
+                self.filesChanged.emit()
+
+            # ---- the open file
+            @pyqtProperty(bool, notify=docChanged)
+            def isOpen(self):
+                return self._open
+
+            @pyqtProperty(str, notify=docChanged)
+            def docName(self):
+                return self.name
+
+            @pyqtProperty(bool, notify=docChanged)
+            def saved(self):
+                return self.path is not None
+
+            @pyqtProperty(bool, notify=docChanged)
+            def dirty(self):
+                return self._dirty
+
+            def touch(self):
+                if not self._dirty:
+                    self._dirty = True
+                    self.docChanged.emit()
+
+            @pyqtSlot(bool)
+            def setDirty(self, on):
+                if on != self._dirty:
+                    self._dirty = on
+                    self.docChanged.emit()
+
+            def load(self, path):
+                if kind == 'word':
+                    return of.WordDoc(path)
+                if kind == 'excel':
+                    return of.Workbook(path)
+                return of.Slides(path)
+
+            def show(self, model):
+                if kind == 'word':
+                    word.show(model)
+                elif kind == 'excel':
+                    excel.show(model)
+                else:
+                    deck.show(model)
+                self.model = model
+
+            @pyqtSlot(str, result=bool)
+            def open(self, path):
+                if path.startswith('file:'):
+                    path = QUrl(path).toLocalFile()
+                try:
+                    model = self.load(path)
+                except Exception as e:             # a damaged or unusual file: said, not a crash
+                    log('open %s: %s: %s' % (path, type(e).__name__, e))
+                    self.message.emit("This file can't be opened here.")
+                    return False
+                self.path = path
+                self.name = os.path.splitext(os.path.basename(path))[0]
+                self._dirty = False
+                self._open = True
+                self.show(model)
+                self.remember(path)
+                self.docChanged.emit()
+                log('opened %s' % path)
+                return True
+
+            @pyqtSlot()
+            def newFile(self):
+                self.path = None
+                self.name = free_name(docs, info['new'], info['exts'][0])
+                self._dirty = False
+                self._open = True
+                self.show(self.load(None))
+                self.docChanged.emit()
+
+            @pyqtSlot(result=bool)
+            def save(self):
+                if self.path is None:
+                    return self.saveAs(self.name)
+                return self.write(self.path)
+
+            @pyqtSlot(str, result=bool)
+            def saveAs(self, name):
+                name = clean_name(name) or self.name
+                os.makedirs(docs, exist_ok=True)
+                path = os.path.join(docs, name + info['exts'][0])
+                if os.path.exists(path) and path != self.path:
+                    self.message.emit('There is already a file called %s.' % os.path.basename(path))
+                    return False
+                if self.write(path):
+                    self.name = name
+                    self.docChanged.emit()
+                    return True
+                return False
+
+            def write(self, path):
+                try:
+                    if kind == 'word' and word.alive() is not None:
+                        self.model.blocks = word.blocks()
+                    self.model.save(path)
+                except Exception as e:
+                    log('save %s: %s: %s' % (path, type(e).__name__, e))
+                    self.message.emit("The file couldn't be saved.")
+                    return False
+                self.path = path
+                self._dirty = False
+                if kind == 'word' and word.alive() is not None:
+                    word.doc.setModified(False)
+                self.remember(path)
+                self.docChanged.emit()
+                log('saved %s' % path)
+                return True
+
+            @pyqtSlot()
+            def close(self):
+                self._open = False
+                self._dirty = False
+                self.docChanged.emit()
+                self.refresh()
+
+            @pyqtSlot(str)
+            def openWith(self, raw):
+                """A file handed to the running app (lumia-word FILE)."""
+                if raw and os.path.isfile(raw):
+                    self.open(raw)
+
+            def cleanup(self):
+                if tmp:
+                    shutil.rmtree(tmp, ignore_errors=True)
+
+        word = Word()
+        excel = Excel()
+        deck = SlideDeck()
+        office = Office()
+        office.refresh()
+        files = [a for a in args if os.path.isfile(a)]
+        if files:
+            office.open(os.path.abspath(files[0]))
+
+        def on_message(raw):
+            import json
+            try:
+                words = json.loads(raw)
+            except ValueError:
+                words = []
+            if words and os.path.isfile(words[0]):
+                office.open(os.path.abspath(words[0]))
+        lumia.message.connect(on_message)
+        if tmp:
+            from PyQt5.QtCore import QCoreApplication
+            QCoreApplication.instance().aboutToQuit.connect(office.cleanup)
+        return {'office': office, 'word': word, 'excel': excel, 'deck': deck, 'demoDir': tmp or ''}
+
+    return make_backends
+
+
+def main(argv):
+    if '--selftest' in argv:
+        return selftest()
+    kind, args = kind_of(argv)
+    info = KINDS[kind]
+    return lumia_apps.run('lumia-' + kind, QML, make_backends_for(kind), TEST_STEPS[kind], [argv[0]] + args,
+                          icon=info['icon'])
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

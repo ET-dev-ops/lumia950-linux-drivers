@@ -26,10 +26,10 @@ while :; do
         cmp -s "$f" "$OUT/$b" || cp -f "$f" "$OUT/$b" 2>/dev/null
     done
     journalctl -b -o short-monotonic --no-pager --cursor-file=$CUR _UID=1000 \
-        | grep -E 'lumia-(browser|phone|messaging|apps)|QtWebEngine|qml|python3' >> "$OUT/journal.txt" 2>/dev/null
+        | grep -E 'lumia-(browser|phone|messaging|apps|photos|music|word|excel|powerpoint|office)|QtWebEngine|qml|python3|mpv' >> "$OUT/journal.txt" 2>/dev/null
     if [ $((N % 6)) = 0 ]; then
         echo "-- $(cut -d' ' -f1 /proc/uptime) s: $(free -m | awk '/^Mem/ {print $3 " MB used, " $7 " MB available"}');" \
-             "$(pgrep -fa 'lumia-(browser|phone|messaging)|QtWebEngineProcess' | cut -c1-80 | paste -sd'|' -)" \
+             "$(pgrep -fa 'lumia-(browser|phone|messaging|photos|music|word|excel|powerpoint)|QtWebEngineProcess|mpv' | cut -c1-80 | paste -sd'|' -)" \
              >> "$OUT/journal.txt"
     fi
     sync "$OUT"/*

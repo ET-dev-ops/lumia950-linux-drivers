@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Presentations
+GenericName=Presentation
+Comment=Opens, edits and makes PowerPoint presentations (.pptx); laid out like Windows 10 Mobile's PowerPoint Mobile
+Exec=/usr/local/bin/lumia-powerpoint %f
+Icon=x-office-presentation
+Terminal=false
+Categories=Office;Presentation;Qt;
+MimeType=application/vnd.openxmlformats-officedocument.presentationml.presentation;
+StartupWMClass=lumia-powerpoint
+Keywords=office;powerpoint;presentations;slides;pptx;
