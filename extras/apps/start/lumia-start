@@ -116,6 +116,18 @@ PLASMA_UNITS = ('plasma-plasmashell.service', 'plasma-xembedsniproxy.service', '
 TRAY_APPS = ('firewall-applet', 'org.moson.matray', 'pamac-tray-plasma', 'pamac-tray', 'pamac-tray-budgie')
 PLASMA_OFF_BOOT_S = 20                  # after the boot's first Start: the desktop's own start has settled
 PLASMA_OFF_BACK_S = 2                   # after coming back from the desktop
+# Loading (ShellChrome.dll's LoadingResumingOverlay, LoadingResuming.uix): from the tap until the app's window is up.
+# An app whose manifest has a splash screen shows its colour and logo (SPLASH_COLORS: the FFU's AppxManifest.xml
+# BackgroundColor of Word, Excel, PowerPoint and Edge); the phone's own apps have none ("transparent"): the theme's
+# background, then "Loading..." over the moving dots once the text timer ran (the overlay's states:
+# Visible_TTRunning_NoText_NoImage, then Visible_Text_WaitingForFGR_NoImage). LoadingResuming.uix holds two int
+# constants, both 300: taken here as its text timer and HideGraphicTimer (which is which is not known).
+SPLASH_COLORS = {'lumia-word': '#2B579A', 'lumia-excel': '#217346', 'lumia-powerpoint': '#D24726',
+                 'lumia-browser': '#0078D7'}
+LOADING_TEXT_MS = 300
+LOADING_HIDE_MS = 300                   # the splash stays this long after the app's window came
+LOADING_POLL_MS = 150
+LOADING_WAIT_S = 20                     # no window by then: Loading goes (an app without a window, or one that failed)
 NAME_WAIT_S = 10                        # the notification service must come to the shell this soon, or Plasma returns
 TOAST_S = 6                             # a toast shows this long (critical ones 10 s)
 SIZES ={'small': (1, 1), 'medium': (2, 2), 'wide': (4, 2), 'large': (4, 4)}
@@ -125,7 +137,8 @@ TEST_STEPS = [('tiles', 2500), ('scrolled', 1200), ('edit', 1500), ('resized', 1
               ('apps', 1500), ('search', 1500), ('jumplist', 1500), ('menu', 1200), ('switcher', 1500),
               ('tiles-again', 1500), ('toast', 1500), ('quick', 1500), ('actioncenter', 1800), ('expanded', 1500),
               ('closed', 1200), ('startsettings', 1500), ('picker', 4000), ('fullscreen', 8000),
-              ('transparency', 1500), ('apps-picture', 1800), ('tilepicture', 2500), ('nopicture', 1500)]
+              ('transparency', 1500), ('apps-picture', 1800), ('tilepicture', 2500), ('nopicture', 1500),
+              ('loading', 1500), ('loading-splash', 1500), ('loading-done', 1200)]
 
 # The FFU's default layout (US, single SIM, 6 columns), in its order, with the apps that take each place here; the
 # first that is installed wins, a place with none is left out.
@@ -1072,6 +1085,12 @@ class X11:
         self.take_errors()
         return False
 
+    def client_ids(self):
+        """The managed windows' ids (_NET_CLIENT_LIST): one read, for Loading's watch."""
+        ids = set(self.get32(self.root, '_NET_CLIENT_LIST', XA_WINDOW, 1024) or [])
+        self.take_errors()
+        return ids
+
     def active(self):
         a = self.get32(self.root, '_NET_ACTIVE_WINDOW', XA_WINDOW, 1)
         return a[0] if a else 0
@@ -1138,6 +1157,14 @@ class X11:
         self.take_errors()
         return 'type %s, state %s, strut %s' % ([names.get(t, t) for t in types], [names.get(s, s) for s in states],
                                                strut[:4] if strut else None)
+
+
+def splash_info(did, entry=None):
+    """What Loading shows for app DID: its splash colour ('' = the theme's background) and, with one, its logo."""
+    entry = entry or {}
+    color = SPLASH_COLORS.get(did, '')
+    return {'id': did, 'name': entry.get('name') or did, 'color': color, 'image': bool(color),
+            'icon': entry.get('icon') or '', 'glyph': GLYPHS.get(did, '')}
 
 
 def match_window(entry, wins):
@@ -1410,6 +1437,9 @@ def selftest():
           (2650 / 2880, 1.0, 1.0))
     check('cover box', (cover_box(4711, 2650), cover_box(1490, 2650), cover_box(1440, 4000), cover_box(0, 3)),
           ((1635, 0, 1440, 2650), (25, 0, 1440, 2650), (0, 675, 1440, 2650), (0, 0, 0, 3)))
+    check('splash', ([splash_info('lumia-word', {'name': 'Documents'})[k] for k in ('color', 'image', 'name')],
+                     [splash_info('lumia-music')[k] for k in ('color', 'image', 'name')]),
+          (['#2B579A', True, 'Documents'], ['', False, 'lumia-music']))
     check('transparency default', default_transparency(), 60)
     check('tile alpha', (tile_alpha(60), tile_alpha(None), tile_alpha(0), tile_alpha(250)), (0.4, 0.4, 1.0, 0.0))
     check('wallpaper 9:16', pick_wallpaper(['1920x1080.jpg', '1440x2560.png', '5120x2880.png', 'screenshot.png']),
@@ -2369,6 +2399,7 @@ def make_backends_for(kind):
             desktopChanged = pyqtSignal()
             pictureMade = pyqtSignal(int, str, str, float)  # a worker made a background copy: version, path, error, s
             thumbReady = pyqtSignal(str, str)       # a worker made a picture picker thumbnail: picture, thumbnail URL
+            launchChanged = pyqtSignal()            # Loading came up or went
 
             def __init__(self, apps_, tiles_, live_, notes_, quick_):
                 super().__init__()
@@ -2393,6 +2424,18 @@ def make_backends_for(kind):
                 self._thumbQ = []
                 self._thumbWorkers = 0
                 self._thumbLock = threading.Lock()
+                # Loading: up from a launch until a new window comes (launch_poll)
+                self._launching = False
+                self._launchInfo = {}
+                self._launchIds = set()
+                self._launchT0 = 0.0
+                self.launch_timer = QTimer(self)
+                self.launch_timer.setInterval(LOADING_POLL_MS)
+                self.launch_timer.timeout.connect(self.launch_poll)
+                self.launch_hide = QTimer(self)
+                self.launch_hide.setSingleShot(True)
+                self.launch_hide.setInterval(LOADING_HIDE_MS)
+                self.launch_hide.timeout.connect(lambda: self.end_splash('its window came'))
                 self.env = QProcessEnvironment()
                 for k, v in ORIG_ENV.items():
                     self.env.insert(k, v)
@@ -2764,6 +2807,7 @@ def make_backends_for(kind):
 
             @pyqtSlot()
             def desktopMode(self):
+                self.end_splash('Desktop')
                 self.hideSwitcher()
                 self.closeActionCenter()
                 if self.held and not test:
@@ -2933,6 +2977,7 @@ def make_backends_for(kind):
                 if test or not argv:
                     log('launch %s (test run: not started)' % ' '.join(argv))
                     return
+                self.begin_splash(argv[0], {'name': name})
                 full = list(argv)
                 if self.scopes_work():
                     unit = 'app-%s-%d' % (re.sub(r'[^A-Za-z0-9_.-]', '_', argv[0])[:40], int(time.time() * 1000) %
@@ -2946,10 +2991,13 @@ def make_backends_for(kind):
                 p.setProcessEnvironment(self.env)
                 ok, pid = p.startDetached()
                 log('launch %s: %s (pid %s%s)' % (name, ' '.join(argv), pid, '' if ok else ', FAILED'))
+                if not ok:
+                    self.end_splash('not started')
 
             # ---- the navigation bar
             @pyqtSlot()
             def startPressed(self):
+                self.end_splash('Start pressed')
                 self.hideSwitcher()
                 self.closeActionCenter()
                 was = self.bring_start()
@@ -2957,6 +3005,9 @@ def make_backends_for(kind):
 
             @pyqtSlot()
             def backPressed(self):
+                if self._launching:
+                    self.end_splash('Back pressed')
+                    return
                 if self.ac_open:
                     self.closeActionCenter()
                     return
@@ -2975,10 +3026,62 @@ def make_backends_for(kind):
 
             @pyqtSlot()
             def searchPressed(self):
+                self.end_splash('Search pressed')
                 self.hideSwitcher()
                 self.closeActionCenter()
                 self.bring_start()
                 self.openSearch.emit()
+
+            # ---- Loading (the splash from the tap until the app's window is up)
+            @pyqtProperty(bool, notify=launchChanged)
+            def launching(self):
+                return self._launching
+
+            @pyqtProperty('QVariantMap', notify=launchChanged)
+            def launchInfo(self):
+                return self._launchInfo
+
+            @pyqtProperty(int, constant=True)
+            def loadingTextMs(self):
+                return LOADING_TEXT_MS
+
+            def begin_splash(self, did, entry):
+                self._launchInfo = splash_info(did, entry)
+                self._launchT0 = time.monotonic()
+                self._launchIds = self.x11.client_ids() if self.x11 and not test else set()
+                self.launch_hide.stop()
+                self._launching = True
+                if not test:
+                    self.launch_timer.start()
+                self.launchChanged.emit()
+
+            def launch_poll(self):
+                if not self._launching:
+                    self.launch_timer.stop()
+                    return
+                t = time.monotonic() - self._launchT0
+                ids = self.x11.client_ids() if self.x11 else set()
+                if ids - self._launchIds:
+                    fresh = [w for w in self.x11.windows(os.getpid()) if w['wid'] not in self._launchIds]
+                    if fresh:
+                        self.launch_timer.stop()
+                        log('launch %s: its window after %.2f s' % (self._launchInfo.get('id'), t))
+                        self.launch_hide.start()
+                        return
+                    self._launchIds |= ids          # a window of another kind (a tooltip, a panel): not the app's
+                if t > LOADING_WAIT_S:
+                    log('launch %s: no window after %d s; Loading taken down' % (self._launchInfo.get('id'),
+                                                                                LOADING_WAIT_S))
+                    self.end_splash('no window')
+
+            def end_splash(self, why=''):
+                self.launch_timer.stop()
+                self.launch_hide.stop()
+                if self._launching:
+                    self._launching = False
+                    if why and why != 'its window came':
+                        log('launch %s: Loading down (%s)' % (self._launchInfo.get('id'), why))
+                    self.launchChanged.emit()
 
             # ---- launching
             def scopes_work(self):
@@ -3011,7 +3114,8 @@ def make_backends_for(kind):
                     return False
                 self.live.opened(did)
                 if test:
-                    log('launch %s: %s (test run: not started)' % (did, exec_argv(e)))
+                    log('launch %s: %s (test run: not started; Loading shown)' % (did, exec_argv(e)))
+                    self.begin_splash(did, e)
                     return True
                 if self.x11:
                     w = match_window(e, self.x11.windows(os.getpid()))
@@ -3022,6 +3126,7 @@ def make_backends_for(kind):
                 argv = exec_argv(e)
                 if not argv:
                     return False
+                self.begin_splash(did, e)
                 unit = 'app-%s-%d' % (re.sub(r'[^A-Za-z0-9_.-]', '_', did)[:60], int(time.time() * 1000) % 100000000)
                 full = argv
                 if self.scopes_work():
@@ -3035,6 +3140,8 @@ def make_backends_for(kind):
                 p.setProcessEnvironment(self.env)
                 ok, pid = p.startDetached()
                 log('launch %s: %s (pid %s%s)' % (did, ' '.join(argv)[:120], pid, '' if ok else ', FAILED'))
+                if not ok:
+                    self.end_splash('not started')
                 return bool(ok)
 
             # ---- the task switcher
@@ -3064,6 +3171,7 @@ def make_backends_for(kind):
 
             @pyqtSlot()
             def showSwitcher(self):
+                self.end_splash('task switcher')
                 self.refresh_windows()
                 self._switcher = True
                 if self.switch_win is not None and not test:

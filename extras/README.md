@@ -494,6 +494,17 @@ the battery). There is no Microsoft font, picture or code.
     (`lumia-excel`) small. Where these apps aren't installed, Okular and Spectacle take the Word and PowerPoint
     places, as before.
 
+**Loading.** From the tap on a tile or in the app list until the app's window is up, Start shows what the phone
+shows (ShellChrome.dll's LoadingResumingOverlay):
+- An app with a splash screen in its manifest shows its colour and its logo (here its tile's glyph): Documents
+  #2B579A, Spreadsheets #217346, Presentations #D24726, the Browser #0078D7 (Edge's), from the FFU's
+  AppxManifest.xml files.
+- The phone's own apps have no splash screen ("transparent"): the theme's background, then, after 300 ms,
+  "Loading..." under the moving dots (ShellFrameRes.dll.mui; the overlay's states in ShellChrome.dll). The dots
+  show over a splash colour too, which the phone does not do, so a slow app still shows it is coming.
+- It goes when a new window appears (300 ms later), on Start, Back or Search, or after 20 s without a window. The
+  shell's log says how long each app took: "launch lumia-music: its window after 2.31 s".
+
 **Background and see-through tiles.** Hold an empty place on Start (the black space after the last tiles, not
 a tile) and choose "Start settings". The page is laid out like the phone's Settings > Personalization > Start,
 and its words are the phone's:

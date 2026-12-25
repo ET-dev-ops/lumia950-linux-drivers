@@ -149,6 +149,15 @@ ApplicationWindow {
         case "nopicture":
             shell.setBackgroundMode("none")
             break
+        case "loading":                     // Loading for an app without a splash screen ("Loading...")
+            screen.launch("lumia-music")
+            break
+        case "loading-splash":              // and for one with a splash colour
+            screen.launch("lumia-word")
+            break
+        case "loading-done":
+            shell.startPressed()
+            break
         }
         return step
     }

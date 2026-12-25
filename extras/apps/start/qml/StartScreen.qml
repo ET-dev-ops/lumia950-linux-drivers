@@ -7,6 +7,7 @@ import QtQuick.Controls 2.15
 import QtQuick.Controls.Universal 2.15
 import QtQuick.Window 2.15
 import Metro 1.0
+import "icons.js" as Icons
 
 Item {
     id: screen
@@ -194,5 +195,75 @@ Item {
         function onBackInStart() { screen.back() }
         function onOpenSearch() { screen.openApps(true) }
         function onOpenApps() { screen.openApps(false) }
+    }
+
+    // Loading (ShellChrome.dll's LoadingResumingOverlay): over Start from the tap until the app's window is up
+    // (lumia-start: launching, launchInfo). An app with a splash screen in its manifest (Word, Excel, PowerPoint, the
+    // browser) shows its colour and its logo, here its tile's glyph; the phone's own apps have none: the theme's
+    // background, and once the text timer ran (300 ms), "Loading..." (ShellFrameRes.dll.mui) under the moving dots
+    // (LoadingResuming_ProgressBarMargins: 6 below them). The dots show on a splash colour too: ours, so a slow app
+    // still shows it is coming. It takes the taps meanwhile, with the wait cursor (ShowWaitCursor).
+    Rectangle {
+        id: loading
+        objectName: "loading"
+        anchors.fill: parent
+        z: 100
+        visible: opacity > 0
+        opacity: shell.launching ? 1 : 0
+        Behavior on opacity { enabled: !shell.launching; NumberAnimation { duration: 150 } }
+        readonly property var info: shell.launchInfo || ({})
+        readonly property bool image: !!info.image
+        property bool textShown: false
+        color: info.color || Universal.background
+
+        Connections {
+            target: shell
+            function onLaunchChanged() {
+                loading.textShown = false
+                if (shell.launching)
+                    textTimer.restart()
+                else
+                    textTimer.stop()
+            }
+        }
+        Timer {
+            id: textTimer
+            interval: shell.loadingTextMs
+            onTriggered: loading.textShown = true
+        }
+        MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.BusyCursor
+        }
+        Image {
+            visible: loading.image
+            anchors.centerIn: parent
+            width: 96
+            height: 96
+            sourceSize.width: Math.ceil(width * Screen.devicePixelRatio)
+            sourceSize.height: Math.ceil(height * Screen.devicePixelRatio)
+            source: loading.image ? Icons.url(loading.info.icon || "", loading.info.glyph || "", "#ffffff") : ""
+            fillMode: Image.PreserveAspectFit
+        }
+        Column {
+            visible: loading.textShown
+            width: parent.width
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.verticalCenterOffset: loading.image ? 120 : 0
+            spacing: 6
+            ProgressBar {
+                width: parent.width
+                indeterminate: true
+                Universal.accent: loading.image ? "#ffffff" : screen.Universal.accent    // white on a splash colour
+            }
+            Text {
+                visible: !loading.image
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                text: "Loading..."
+                color: Universal.foreground
+                font.pixelSize: 15
+            }
+        }
     }
 }
