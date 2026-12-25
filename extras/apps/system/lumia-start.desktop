@@ -7,3 +7,12 @@ Exec=/usr/local/bin/lumia-start
 Icon=start-here-kde
 Categories=System;
 Keywords=start;tiles;launcher;shell;windows mobile;
+Actions=startup-on;startup-off;
+
+[Desktop Action startup-on]
+Name=Open at startup
+Exec=/usr/local/bin/lumia-start startup on
+
+[Desktop Action startup-off]
+Name=Don't open at startup
+Exec=/usr/local/bin/lumia-start startup off

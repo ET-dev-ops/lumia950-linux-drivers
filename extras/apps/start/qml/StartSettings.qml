@@ -2,7 +2,8 @@
 // SystemSettings_Personalize_Background_Mode_Selector, _ImagePicker, _TransparencySlider, _MoreTilesEnabled; their
 // words in Windows.UI.SettingsHandlers-nt.pri and ShellFrameRes.dll.mui): the background (None, Tile picture, Full
 // screen picture), the photo, the tiles' transparency over a full screen picture, Show more tiles. Start's menu (hold
-// an empty place) opens it.
+// an empty place) opens it. Startup is ours (the phone has no other shell): whether the phone starts on Start or on
+// Plasma's desktop (lumia-start: startAtStartup).
 import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtQuick.Controls.Universal 2.15
@@ -24,6 +25,9 @@ Item {
     function close() {
         picker.visible = false
         visible = false
+    }
+    function showEnd() {                // the test run: the last setting in view
+        flick.contentY = Math.max(0, flick.contentHeight - flick.height)
     }
     function back() {
         if (picker.visible) {
@@ -139,6 +143,17 @@ Item {
                 text: "Show more tiles"
                 checked: shell.moreTiles
                 onToggled: function (on) { shell.setMoreTiles(on) }
+            }
+
+            Heading { text: "Startup" }
+            ToggleRow {
+                objectName: "startAtStartup"
+                text: "Start screen when the phone starts"
+                caption: shell.startAtStartup ? "The phone starts on Start." :
+                         "The phone starts on the desktop. \"Start screen\" in its menu opens Start; hold it there " +
+                         "for \"Open at startup\"."
+                checked: shell.startAtStartup
+                onToggled: function (on) { shell.setStartAtStartup(on) }
             }
         }
     }

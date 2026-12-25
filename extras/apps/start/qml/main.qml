@@ -158,6 +158,11 @@ ApplicationWindow {
         case "loading-done":
             shell.startPressed()
             break
+        case "startup":                     // Startup switched off (the test run keeps settings in memory only)
+            screen.openSettings()
+            shell.setStartAtStartup(false)
+            screen.settingsPage.showEnd()
+            break
         }
         return step
     }

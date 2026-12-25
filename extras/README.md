@@ -494,6 +494,12 @@ the battery). There is no Microsoft font, picture or code.
     (`lumia-excel`) small. Where these apps aren't installed, Okular and Spectacle take the Word and PowerPoint
     places, as before.
 
+**Startup.** Start settings > Startup > "Start screen when the phone starts" (on by default) says whether the phone
+starts on Start or on Plasma's desktop; it takes effect at the next start. With it off, "Start screen" in
+Plasma's menu opens Start, and holding that entry offers "Open at startup" and "Don't open at startup"
+(`lumia-start startup on|off`; a notification says which). It is kept in `~/.local/share/lumia-start/settings.json`
+("startAtStartup"), so a new overlay does not reset it.
+
 **Loading.** From the tap on a tile or in the app list until the app's window is up, Start shows what the phone
 shows (ShellChrome.dll's LoadingResumingOverlay):
 - An app with a splash screen in its manifest shows its colour and its logo (here its tile's glyph): Documents
@@ -589,7 +595,7 @@ and its words are the phone's:
 
 | Flag | Lasts | Effect |
 |---|---|---|
-| `D:\linux\nostart.flag` | until you delete it | The shell does not start; the session is plain Plasma |
+| `D:\linux\nostart.flag` | until you delete it | The shell does not start; the session is plain Plasma (Start settings > Startup does the same from the phone) |
 | `D:\linux\apps.flag` | one boot | The apps' test run (as for the other apps); with the shell running, it also checks itself first (below) |
 
 | File | Goes to |

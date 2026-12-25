@@ -59,11 +59,16 @@ keyboard, every app); lumia-start is the face on top of it.
 - The status bar is a dock along the top in every app; a finger pulled down from it brings the Action Center: the
   quick actions (All settings, Wi-Fi, Bluetooth, Brightness; Expand: Airplane mode, Rotation lock, Quiet hours; a
   tap switches, a hold opens the setting) and the notifications.
+- At startup (user, 2026-12-25: "a setting that will allow me to turn the shell on and off as default on start
+  up"): Start settings > Startup > "Start screen when the phone starts" (settings.json "startAtStartup", on by
+  default). Off: lumia-start --session leaves the session plain Plasma; "Start screen" in Plasma's menu opens the
+  shell, and holding it there ("Open at startup", "Don't open at startup": lumia-start startup on|off) switches it.
 Off switch: D:\\linux\\nostart.flag (lumia-apps-boot; stays until deleted): the session is plain Plasma.
 Data: ~/.local/share/lumia-start (tiles.json, apps-seen.json, settings.json, notifications.json, quick.json).
 
 Usage: lumia-start [show | desktop | search]   start the shell, or tell the running one
        lumia-start background PICTURE           Start's background (Photos' "Set as Start background")
+       lumia-start startup [on | off]           whether the shell opens when the phone starts (no word: say which)
        lumia-start --session                    the desktop's autostart (only in the lumia-start session)
        lumia-start check                        test boot: the running shell logs its windows and saves screenshots
        lumia-start --test-run                   the pages in a window with demo data, screenshots (apps.flag boot)
@@ -138,7 +143,8 @@ TEST_STEPS = [('tiles', 2500), ('scrolled', 1200), ('edit', 1500), ('resized', 1
               ('tiles-again', 1500), ('toast', 1500), ('quick', 1500), ('actioncenter', 1800), ('expanded', 1500),
               ('closed', 1200), ('startsettings', 1500), ('picker', 4000), ('fullscreen', 8000),
               ('transparency', 1500), ('apps-picture', 1800), ('tilepicture', 2500), ('nopicture', 1500),
-              ('loading', 1500), ('loading-splash', 1500), ('loading-done', 1200)]
+              ('loading', 1500), ('loading-splash', 1500), ('loading-done', 1200),
+              ('startup', 1500)]
 
 # The FFU's default layout (US, single SIM, 6 columns), in its order, with the apps that take each place here; the
 # first that is installed wins, a place with none is left out.
@@ -1201,6 +1207,10 @@ def session_main(argv):
     if os.path.exists(NOSTART):
         print('lumia-start: off for this boot (%s, from D:\\linux\\nostart.flag)' % NOSTART, file=sys.stderr)
         return 0
+    if not startup_on(lumia_apps.data_dir(APP)):
+        print('lumia-start: off at startup (Start settings: "Start screen when the phone starts" is Off); "Start '
+              'screen" in the menu opens it', file=sys.stderr)
+        return 0
     crashes = []
     while True:
         t0 = time.monotonic()
@@ -1239,6 +1249,43 @@ def restore_plasma():
     except (OSError, subprocess.SubprocessError) as e:
         print('lumia-start: Plasma not started again: %s' % e, file=sys.stderr)
     drop_marker(PLASMA_OFF)
+
+
+def startup_on(data):
+    """Whether the shell opens when the phone starts: settings.json "startAtStartup" in DATA (on unless set off)."""
+    st = lumia_apps.JsonStore(os.path.join(data, 'settings.json'), {})
+    return st.data.get('startAtStartup', True) is not False
+
+
+def write_startup(data, on):
+    """Set "startAtStartup" in DATA's settings.json, keeping its other settings (no shell runs to do it)."""
+    st = lumia_apps.JsonStore(os.path.join(data, 'settings.json'), {})
+    st.data['startAtStartup'] = bool(on)
+    st.save()
+
+
+def startup_cmd(args):
+    """lumia-start startup [on | off]: the running shell switches it (its settings are in its memory), else its file;
+    a notification says which (the desktop menu's "Open at startup" and "Don't open at startup")."""
+    data = lumia_apps.data_dir(APP)
+    if not args:
+        print('on' if startup_on(data) else 'off')
+        return 0
+    if len(args) != 1 or args[0] not in ('on', 'off'):
+        print('lumia-start startup [on | off]', file=sys.stderr)
+        return 2
+    on = args[0] == 'on'
+    if not tell_running(['startup', args[0]], None, timeout=10):
+        write_startup(data, on)
+    print('lumia-start: Start screen when the phone starts: %s' % ('on' if on else 'off'), file=sys.stderr)
+    try:
+        subprocess.run(['notify-send', '-a', 'Start screen', '-i', 'start-here-kde',
+                        'Start screen: %s at startup' % ('opens' if on else "doesn't open"),
+                        'The phone starts on Start.' if on else
+                        'The phone starts on the desktop; "Start screen" in the menu opens it.'], timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return 0
 
 
 def tell_running(words, wait_file=None, timeout=90):
@@ -1437,6 +1484,16 @@ def selftest():
           (2650 / 2880, 1.0, 1.0))
     check('cover box', (cover_box(4711, 2650), cover_box(1490, 2650), cover_box(1440, 4000), cover_box(0, 3)),
           ((1635, 0, 1440, 2650), (25, 0, 1440, 2650), (0, 675, 1440, 2650), (0, 0, 0, 3)))
+    with tempfile.TemporaryDirectory() as d:
+        was = startup_on(d)
+        with open(os.path.join(d, 'settings.json'), 'w') as f:
+            json.dump({'moreTiles': True}, f)
+        write_startup(d, False)
+        off = startup_on(d)
+        with open(os.path.join(d, 'settings.json')) as f:
+            kept = json.load(f).get('moreTiles')
+        write_startup(d, True)
+        check('startup setting', (was, off, kept, startup_on(d)), (True, False, True, True))
     check('splash', ([splash_info('lumia-word', {'name': 'Documents'})[k] for k in ('color', 'image', 'name')],
                      [splash_info('lumia-music')[k] for k in ('color', 'image', 'name')]),
           (['#2B579A', True, 'Documents'], ['', False, 'lumia-music']))
@@ -2485,6 +2542,18 @@ def make_backends_for(kind):
                 log('settings: more tiles %s' % on)
                 self.settingsChanged.emit()
 
+            # ---- whether the shell opens when the phone starts (lumia-start --session reads it)
+            @pyqtProperty(bool, notify=settingsChanged)
+            def startAtStartup(self):
+                return self.settings.data.get('startAtStartup', True) is not False
+
+            @pyqtSlot(bool)
+            def setStartAtStartup(self, on):
+                self.settings.data['startAtStartup'] = bool(on)
+                self.settings.save()
+                log('settings: Start screen when the phone starts %s' % ('on' if on else 'off'))
+                self.settingsChanged.emit()
+
             # ---- Start's background (Settings > Personalization > Start on the phone)
             @pyqtProperty(str, notify=settingsChanged)
             def backgroundMode(self):
@@ -3222,6 +3291,8 @@ def make_backends_for(kind):
                     self.check()
                 elif cmd == 'background' and len(words) > 1:
                     self.setBackgroundImage(words[1])
+                elif cmd == 'startup' and len(words) > 1 and words[1] in ('on', 'off'):
+                    self.setStartAtStartup(words[1] == 'on')
                 else:
                     self.startPressed()
 
@@ -3323,6 +3394,8 @@ def main(argv):
     test = '--test-run' in argv or os.environ.get('LUMIA_APPS_TEST_RUN') == '1'
     if not test and words and words[0] == 'background':
         return set_background(words[1:])
+    if not test and words and words[0] == 'startup':
+        return startup_cmd(words[1:])
     if not test and words and words[0] in ('desktop', 'check'):
         done = os.path.join(lumia_apps.TEST_DIR, 'start-check.done') if words[0] == 'check' else None
         if done:
