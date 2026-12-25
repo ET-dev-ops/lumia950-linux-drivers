@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Start screen
+GenericName=Windows Mobile shell
+Comment=Live tiles, all apps and the navigation bar; brings Start back from the desktop
+Exec=/usr/local/bin/lumia-start
+Icon=start-here-kde
+Categories=System;
+Keywords=start;tiles;launcher;shell;windows mobile;

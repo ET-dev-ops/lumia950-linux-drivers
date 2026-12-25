@@ -27,6 +27,13 @@ How it works:
 - Idle count: KDE counts the idle time from PowerDevil's start (test 1: ~6 s after plasmashell started, while the
   desktop was still loading). 20 s after a new plasmashell appears (also after a restart), if the screen is on, one
   xset s reset restarts the count from the loaded desktop.
+- Glance screen (extras/apps/glance, 2026-12-25): while the screen is on, a press first goes to the desktop user's
+  lumia-glance (a "power" line on its socket /run/user/UID/lumia-glance/ctl, answer within 2 s): it shows the
+  glance (or wakes the phone from it, or switches the screen off itself when the glance is off for now) and answers
+  what it did. No socket, no answer or an unknown answer: this service switches the screen off as before. A press
+  on a dark screen is this service's as before.
+- lumia-start, the Windows Mobile shell (extras/apps/start, 2026-12-25), stops Plasma's desktop while it is in front
+  (/run/user/UID/lumia-start/plasma-off): the desktop is then found by kwin_x11 instead of plasmashell.
 - A press within 0.5 s of the last one it acted on is ignored. Before the desktop runs (the login screen) a press
   does nothing.
 - systemd restarts it after a failure (at most 5 starts in 5 minutes; exit code 3, no power key, is not restarted)
@@ -65,6 +72,10 @@ XWATCH_S = 10.0
 LOADED_S = 20.0                     # after a new plasmashell: the desktop has loaded, the idle count restarts
 LOOP_S = 1.0
 CMD_TIMEOUT_S = 8                   # under the 30 s watchdog
+GLANCE_CTL = '/run/user/%d/lumia-glance/ctl'
+GLANCE_TIMEOUT_S = 2.0
+GLANCE_ANSWERS = ('glance', 'wake', 'off', 'on')
+SHELL_PLASMA_OFF = '/run/user/%d/lumia-start/plasma-off'    # lumia-start has Plasma's desktop stopped (extras/apps)
 SESSION_VARS = ('DISPLAY', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'XDG_SESSION_TYPE',
                 'XDG_CURRENT_DESKTOP', 'KDE_FULL_SESSION', 'KDE_SESSION_VERSION', 'LANG')
 USER_PATH = '/usr/local/bin:/usr/bin'
@@ -148,22 +159,28 @@ def read_environ(pid):
 
 
 def find_session():
-    """{pid, uid, gid, user, env} of the running Plasma session, or None (as lumia-rotate finds it)."""
-    for pid in sorted(p for p in os.listdir(PROC) if p.isdigit()):
-        if read('%s/%s/comm' % (PROC, pid)) != 'plasmashell':
-            continue
-        try:
-            env = read_environ(pid)
-            st = os.stat('%s/%s' % (PROC, pid))
-            user = pwd.getpwuid(st.st_uid)
-        except (OSError, KeyError):
-            continue
-        if env.get('DISPLAY') and env.get('DBUS_SESSION_BUS_ADDRESS'):
+    """{pid, comm, uid, gid, user, env} of the running Plasma session, or None (as lumia-rotate finds it): its
+    plasmashell, or its kwin_x11 while lumia-start has Plasma's desktop stopped (SHELL_PLASMA_OFF)."""
+    pids = sorted(p for p in os.listdir(PROC) if p.isdigit())
+    for comm in ('plasmashell', 'kwin_x11'):
+        for pid in pids:
+            if read('%s/%s/comm' % (PROC, pid)) != comm:
+                continue
+            try:
+                env = read_environ(pid)
+                st = os.stat('%s/%s' % (PROC, pid))
+                user = pwd.getpwuid(st.st_uid)
+            except (OSError, KeyError):
+                continue
+            if comm == 'kwin_x11' and not os.path.exists(SHELL_PLASMA_OFF % st.st_uid):
+                continue
+            if not (env.get('DISPLAY') and env.get('DBUS_SESSION_BUS_ADDRESS')):
+                continue
             keep = {k: env[k] for k in SESSION_VARS if k in env}
             keep.setdefault('XAUTHORITY', os.path.join(user.pw_dir, '.Xauthority'))
             keep['HOME'] = user.pw_dir
             keep['PATH'] = USER_PATH
-            return {'pid': pid, 'uid': st.st_uid, 'gid': st.st_gid, 'user': user.pw_name, 'env': keep}
+            return {'pid': pid, 'comm': comm, 'uid': st.st_uid, 'gid': st.st_gid, 'user': user.pw_name, 'env': keep}
     return None
 
 
@@ -182,11 +199,11 @@ class PowerKey:
         self.down_t = None
         self.loaded_at = None            # when to restart the idle count for the current plasmashell
         self.watch_t, self.xwatch_t, self.xseen, self.watched = None, None, None, None
-        self.presses = self.offs = self.ons = self.ignored = self.failed = 0
+        self.presses = self.offs = self.ons = self.ignored = self.failed = self.glances = 0
 
     def update_session(self, now):
         if self.session and not os.path.exists('%s/%s' % (PROC, self.session['pid'])):
-            self.log('the desktop is gone (plasmashell %s ended)' % self.session['pid'])
+            self.log('the desktop is gone (%s %s ended)' % (self.session['comm'], self.session['pid']))
             self.session = None
         if not self.session and now >= self.next_session:
             self.next_session = now + SESSION_POLL_S
@@ -229,6 +246,33 @@ class PowerKey:
             return None, 'xset q failed'
         return st['monitor'] == 'On', 'X monitor %s' % st['monitor']
 
+    def ask_glance(self):
+        """(answer, why): lumia-glance's answer to "power" (what it did), or (None, why it was not asked or did not
+        answer)."""
+        path = GLANCE_CTL % self.session['uid']
+        if not os.path.exists(path):
+            return None, 'no glance screen running'
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(GLANCE_TIMEOUT_S)
+        try:
+            s.connect(path)
+            s.sendall(b'power\n')
+            data = b''
+            end = clock() + GLANCE_TIMEOUT_S
+            while b'\n' not in data and clock() < end:
+                part = s.recv(64)
+                if not part:
+                    break
+                data += part
+            answer = data.split(b'\n')[0].decode(errors='replace').strip()
+            if answer in GLANCE_ANSWERS:
+                return answer, ''
+            return None, 'glance screen answered %r' % answer[:40]
+        except OSError as e:
+            return None, 'glance screen not reached (%s)' % e
+        finally:
+            s.close()
+
     def press(self, now):
         self.presses += 1
         if self.last_act is not None and now - self.last_act < DEBOUNCE_S:
@@ -248,6 +292,16 @@ class PowerKey:
             return
         steps = []
         if on:
+            answer, why = self.ask_glance()
+            if answer:
+                self.glances += 1
+                self.last_act = clock()
+                self.loaded_at = None
+                self.log('power key: screen %s -> glance screen: %s; %.0f ms' % (how, answer,
+                                                                                (clock() - t0) * 1000))
+                self.watch_t = None
+                return
+            steps.append(why)
             rc, _, msg = self.xset('dpms', 'force', 'off')
             steps.append('force off rc=%s%s %.0f ms' % (rc, ' ' + msg if msg else '', (clock() - t0) * 1000))
             to = 'off'
@@ -369,8 +423,8 @@ def main(argv):
         if fd is not None:
             os.close(fd)
         if keys:
-            log('%d presses: %d switched the screen off, %d on, %d ignored (too soon), %d failed'
-                % (keys.presses, keys.offs, keys.ons, keys.ignored, keys.failed))
+            log('%d presses: %d switched the screen off, %d on, %d went to the glance screen, %d ignored (too soon), '
+                '%d failed' % (keys.presses, keys.offs, keys.ons, keys.glances, keys.ignored, keys.failed))
         log('lumia-powerkey stop')
 
 

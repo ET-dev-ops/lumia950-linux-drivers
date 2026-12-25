@@ -66,8 +66,9 @@ def duration_text(s):
     return '%d:%02d:%02d' % (s // 3600, s // 60 % 60, s % 60) if s >= 3600 else '%d:%02d' % (s // 60, s % 60)
 
 
-def group_history(entries, name_for):
-    """Consecutive calls with the same number and the same kind become one row with a count."""
+def group_history(entries, name_for, now=None):
+    """Consecutive calls with the same number and the same kind become one row with a count. NOW: the time the
+    call times are told against (the self-test's fixed day); the clock when None."""
     rows = []
     for e in entries:
         kind = 'missed' if e.get('missed') else 'incoming' if e.get('incoming') else 'outgoing'
@@ -77,7 +78,7 @@ def group_history(entries, name_for):
             continue
         name, ntype = name_for(e['number'])
         label = {'missed': 'Missed call', 'incoming': 'Incoming', 'outgoing': 'Outgoing'}[kind]
-        detail = ', '.join(x for x in (ntype if name else '', label, when_text(e['start'])) if x)
+        detail = ', '.join(x for x in (ntype if name else '', label, when_text(e['start'], now)) if x)
         rows.append({'number': e['number'], 'name': name, 'title': name or e['number'] or 'Unknown',
                      'kind': kind, 'count': 1, 'detail': detail, 'ids': [e['id']], 'start': e['start'],
                      'duration': duration_text(e.get('duration', 0))})
@@ -126,7 +127,7 @@ def selftest():
     hist = [{'id': 1, 'number': '555-123-4567', 'incoming': False, 'start': now - 60},
             {'id': 2, 'number': '+1 555 123 4567', 'incoming': False, 'start': now - 120},
             {'id': 3, 'number': '0700111222', 'incoming': True, 'missed': True, 'start': now - 300}]
-    rows = group_history(hist, name_for)
+    rows = group_history(hist, name_for, now)
     check('grouped', [(r['title'], r['count'], r['kind']) for r in rows],
           [('Ann Lee', 2, 'outgoing'), ('0700111222', 1, 'missed')])
     check('detail', rows[0]['detail'], 'Mobile, Outgoing, 2:59 PM')

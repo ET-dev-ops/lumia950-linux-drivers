@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Glance screen
+GenericName=Always-on clock
+Comment=The time and notifications while the screen is off, laid out like Windows 10 Mobile's Glance screen
+Exec=/usr/local/bin/lumia-glance --settings
+Icon=clock
+Terminal=false
+Categories=Settings;DesktopSettings;Qt;
+StartupWMClass=lumia-glance
+Keywords=glance;always on;clock;notifications;lock screen;night mode;

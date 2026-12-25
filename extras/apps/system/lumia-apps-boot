@@ -1,15 +1,28 @@
 #!/bin/bash
-# Boot switch for the Lumia apps (lumia-browser, lumia-phone, lumia-messaging, lumia-people; extras/apps), run
-# once at boot by lumia-apps-boot.service, before the display manager. Writes /run/lumia-apps/mode:
+# Boot switch for the Lumia apps (lumia-browser, lumia-phone, lumia-messaging, lumia-people, lumia-glance,
+# lumia-start; extras/apps), run once at boot by lumia-apps-boot.service, before the display manager. Writes
+# /run/lumia-apps/mode:
 #   D:\linux\apps.flag (one boot; deleted here): "test". /run/lumia-apps/test-run then exists, so the desktop
 #     session's autostart runs lumia-apps-test: each app opens its pages one by one with demo data, saves a
 #     screenshot of each and its log, and quits. lumia-apps-log copies all of it to D:\linux\logs\apps-HHMMSS\.
 #   no flag: "normal" (the apps start only when someone opens them).
+# and /run/lumia-apps/noglance while D:\linux\noglance.flag is there (it stays until deleted): the glance screen
+# (lumia-glance, started by the desktop) stays off; and /run/lumia-apps/nostart while D:\linux\nostart.flag is
+# there (it stays until deleted): the Start screen (lumia-start, the Windows Mobile shell) stays off, and the
+# session is plain Plasma.
 # Writes nothing but /run/lumia-apps and, on a test boot, the deleted flag and the logs. No hardware access.
 B=/mnt/lumiaboot/linux
 R=/run/lumia-apps
 mkdir -p $R && chmod 755 $R
-rm -f $R/test-run
+rm -f $R/test-run $R/noglance $R/nostart
+if [ -f $B/noglance.flag ]; then
+    : > $R/noglance && chmod 644 $R/noglance
+    echo "lumia glance: off (noglance.flag)"
+fi
+if [ -f $B/nostart.flag ]; then
+    : > $R/nostart && chmod 644 $R/nostart
+    echo "lumia start: off (nostart.flag)"
+fi
 MODE=normal
 if [ -f $B/apps.flag ]; then
     rm -f $B/apps.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Start screen
+Comment=The Windows Mobile shell on top of Plasma (only in the session "Windows Mobile shell (Plasma X11)")
+Exec=/usr/local/bin/lumia-start --session
+Icon=start-here-kde
+OnlyShowIn=KDE;
+NoDisplay=true
+X-KDE-autostart-phase=2

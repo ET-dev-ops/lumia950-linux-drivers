@@ -1,0 +1,2790 @@
+#!/usr/bin/python3
+"""lumia-start: the Start screen, laid out like Windows 10 Mobile's Start (extras/apps; our own code).
+
+Read from the phone's FFU (H:\\RM-1104-extracted, extras/README.md "Start"):
+- Windows\\System32\\Layouts\\DefaultLayouts.xml: the default Start layout (6 columns, single SIM): Phone, Messaging and
+  two more small tiles top left, Calendar and Mail medium, People medium, Cortana wide, Edge, Photos, Store, Music,
+  Video, Xbox medium, Weather wide, a folder of Alarms, Calculator, Files, OneDrive, Settings, Office small tiles.
+  Tile sizes 1x1 (small), 2x2 (medium), 4x2 (wide), 4x4 (large) cells.
+- startmenu.dll (Start and the app list, compiled UIX markup: STARTPAGE, APPLICATIONSPAGE, GRID*, the TILETEMPLATE*
+  live tile templates: MetroCount, Calendar, People, Flip, Cycle, MusicVideo...) and StartAssets1440x2560.dll's
+  Constants.uix (decoded with extras/tools/uibconst.py): 6 cells per row on large phones, the app list's 39 px
+  icons, 15 px names, 17 px left padding, 13 px icon gap, 8 px rows, 3 apps under "Recently added", the jump list's
+  72 px letter tiles, the count's 25 px number (logical pixels here: the 1080x1920s20 values / 3).
+- The 1440x2560 tile art: small 147 px, medium 314, wide 648: tiles 20 px (5 logical) apart.
+- ShellChrome.dll: the navigation bar (Back, Start, Search; Back held: the task switcher, TASKSWITCHER.UIX), the
+  status bar (SYSTEMTRAY*.UIX), the Action Center (ACTIONCENTER*.UIX: closed, a "quick" snap with the pinned quick
+  actions, maximized; the handle; QUICKACTIONCENTERVIEW, QUICKACTIONBUTTON) and the toasts (MESSAGETOAST*.UIX: a tap
+  opens, a flick puts away). NocenterCm.dll: the notification list by app (group headers, a swipe dismisses, Clear
+  all, "No notifications"). The quick actions and their order: QuickActionsDataModel.dll and the FFU registry's
+  ActionCenter\\Quick Actions\\All (tools/peres.py, a hive reader).
+None of Microsoft's files is used: no code, images or fonts; glyphs come from the Breeze icon theme or are drawn.
+
+How it sits on Manjaro: KDE Plasma (X11) keeps running underneath (KWin, PowerDevil, kded with networking and the
+keyboard, every app); lumia-start is the face on top of it.
+- Notifications: lumia-start is the desktop's notification server (org.freedesktop.Notifications, dbus-python on
+  Qt's event loop). It asks for the name queued behind plasmashell (Plasma's server) and gets it when Plasma's desktop
+  stops; it does not let it be taken back, so Plasma's desktop in Desktop mode leaves it to the shell. New
+  notifications show as a toast at the top for 6 s (not in quiet hours, not while the Action Center is open) and stay
+  in the Action Center until dismissed; an app's timeout or "transient" removes them. lumia-glance reads the same
+  calls off the bus.
+- Plasma's desktop is stopped while the shell is in front (user, 2026-12-25: "Off while Start shows"; 274 MB and
+  its tray's helpers, ~270 MB more): plasma-plasmashell, xembedsniproxy, gmenudbusmenuproxy and the tray-only
+  autostart apps (TRAY_APPS), 20 s after the boot's Start, 2 s after coming back from the desktop, and only once the
+  shell is in line for the notification name (it must come within 10 s, or Plasma starts again and stays). The
+  Desktop tile starts them again and keeps Start up ("Starting the desktop...") until Plasma's desktop window is
+  there. /run/user/UID/lumia-start/plasma-off lists the stopped units (a restarted shell keeps them; lumia-powerkey
+  and lumia-rotate then find the session by kwin_x11); if the shell gives up after crashes they are started again.
+  settings.json "plasmaOff": false keeps Plasma running.
+- Portrait only (user: "the shell brakes when the phone goes in landscape maybe lock the shell to portrait"): while
+  Start, the Action Center or the switcher is in front, /run/user/UID/lumia-start/upright tells lumia-rotate to keep
+  the screen upright; apps still turn. The rotation lock quick action writes .../rotation-lock (no turns).
+- The default session is "Windows Mobile shell (Plasma X11)" (/usr/share/xsessions/lumia-start.desktop: Plasma with
+  DESKTOP_SESSION=lumia-start); SDDM logs into it (/etc/sddm.conf.d/zzz-lumia-start.conf). The desktop starts
+  lumia-start --session (autostart), which runs the shell and starts it again if it crashes (up to 3 times in 5 min).
+  Plain "Plasma (X11)" stays a choice on the login screen, and there the shell does not start by itself.
+- Windows: Start (a frameless maximized window under the apps, not in the task bar); the navigation bar (a dock
+  window with a strut along the bottom, kept above, never focused: it covers Plasma's panel, and maximized apps end
+  above it; the keyboard sits above it); the task switcher (over everything but the bar).
+- Apps: every desktop entry in $XDG_DATA_HOME/applications and $XDG_DATA_DIRS/applications that a menu would show
+  (the Desktop Entry spec: NoDisplay, Hidden, OnlyShowIn/NotShowIn KDE, TryExec), read again when those folders
+  change (pamac installing or removing an app). An app starts in its own systemd scope (systemd-run --user --scope,
+  as Plasma does), with the session's environment, so it keeps running if the shell stops. A tile of an app that
+  already has a window brings that window up.
+- Desktop: the Desktop tile (or "lumia-start desktop") hides Start and the bar: Plasma's desktop and panel are
+  there with every app still running. "Start screen" in the application menu (or "lumia-start show") comes back.
+- Back sends the XF86Back key to the app in front (browsers, Dolphin, ... go back); in Start it closes what is open
+  (the Action Center, the app list, the jump list, editing). Back held opens the task switcher; Start brings Start
+  up; Search opens the app list with its search box.
+- The status bar is a dock along the top in every app; a finger pulled down from it brings the Action Center: the
+  quick actions (All settings, Wi-Fi, Bluetooth, Brightness; Expand: Airplane mode, Rotation lock, Quiet hours; a
+  tap switches, a hold opens the setting) and the notifications.
+Off switch: D:\\linux\\nostart.flag (lumia-apps-boot; stays until deleted): the session is plain Plasma.
+Data: ~/.local/share/lumia-start (tiles.json, apps-seen.json, settings.json, notifications.json, quick.json).
+
+Usage: lumia-start [show | desktop | search]   start the shell, or tell the running one
+       lumia-start --session                    the desktop's autostart (only in the lumia-start session)
+       lumia-start check                        test boot: the running shell logs its windows and saves screenshots
+       lumia-start --test-run                   the pages in a window with demo data, screenshots (apps.flag boot)
+       lumia-start --selftest                   the logic, without Qt
+"""
+
+import ctypes
+import faulthandler
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+import unicodedata
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for d in ('/usr/local/lib/lumia-apps', os.path.join(HERE, '..')):
+    if os.path.isfile(os.path.join(d, 'lumia_apps.py')):
+        sys.path.insert(0, d)
+        break
+import lumia_apps                       # noqa: E402
+
+APP = 'lumia-start'
+QML_DIR = os.path.join(HERE, 'qml')
+if not os.path.isdir(QML_DIR):
+    QML_DIR = '/usr/local/lib/lumia-apps/start/qml'
+SESSION = 'lumia-start'                 # DESKTOP_SESSION of our X session
+NOSTART = '/run/lumia-apps/nostart'
+DESKTOP_TILE = 'lumia-start:desktop'
+ORIG_ENV = dict(os.environ)             # before lumia_apps.prepare(): what launched apps get
+NAV_HEIGHT = 40                         # logical pixels (160 screen pixels)
+STATUS_HEIGHT = 24                      # the status bar along the top (96 screen pixels)
+# Markers the system services read (lumia-rotate, lumia-powerkey) in the user's runtime folder.
+RUN_DIR = '/run/user/%d/%s' % (getattr(os, 'getuid', lambda: 0)(), APP)
+PLASMA_OFF = 'plasma-off'               # Plasma's desktop is stopped by the shell (holds the units to start again)
+UPRIGHT = 'upright'                     # Start, the Action Center or the switcher is in front: keep the screen upright
+ROTATION_LOCK = 'rotation-lock'         # the rotation lock quick action is on: the screen does not turn
+# Plasma's parts that only matter while its desktop shows: the desktop and panel (plasmashell, also Plasma's
+# notification server: the shell is the notification server instead), and its tray's helpers. Stopped while the
+# shell is in front, started again for the Desktop tile.
+PLASMA_UNITS = ('plasma-plasmashell.service', 'plasma-xembedsniproxy.service', 'plasma-gmenudbusmenuproxy.service')
+TRAY_APPS = ('firewall-applet', 'org.moson.matray', 'pamac-tray-plasma', 'pamac-tray', 'pamac-tray-budgie')
+PLASMA_OFF_BOOT_S = 20                  # after the boot's first Start: the desktop's own start has settled
+PLASMA_OFF_BACK_S = 2                   # after coming back from the desktop
+NAME_WAIT_S = 10                        # the notification service must come to the shell this soon, or Plasma returns
+TOAST_S = 6                             # a toast shows this long (critical ones 10 s)
+SIZES ={'small': (1, 1), 'medium': (2, 2), 'wide': (4, 2), 'large': (4, 4)}
+NEXT_SIZE = {'medium': 'small', 'small': 'wide', 'wide': 'large', 'large': 'medium'}   # the resize button's order
+RECENT_DAYS = 14
+TEST_STEPS = [('tiles', 2500), ('scrolled', 1200), ('edit', 1500), ('resized', 1500), ('moretiles', 1500),
+              ('apps', 1500), ('search', 1500), ('jumplist', 1500), ('menu', 1200), ('switcher', 1500),
+              ('tiles-again', 1500), ('toast', 1500), ('quick', 1500), ('actioncenter', 1800), ('expanded', 1500),
+              ('closed', 1200)]
+
+# The FFU's default layout (US, single SIM, 6 columns), in its order, with the apps that take each place here; the
+# first that is installed wins, a place with none is left out.
+CALENDARS = ['org.kde.korganizer', 'org.kde.kalendar', 'org.gnome.Calendar', 'kcm_clock']
+DEFAULT_LAYOUT = [
+    ('small', ['lumia-phone']),                                     # Calling
+    ('small', ['lumia-messaging']),                                 # Messaging
+    ('small', ['org.kde.konsole']),                                 # (Skype video)
+    ('small', ['org.kde.dolphin']),                                 # (Facebook)
+    ('medium', CALENDARS),                                          # Calendar
+    ('medium', ['org.kde.kmail2', 'thunderbird', 'org.gnome.Evolution', 'lumia-glance']),   # Mail
+    ('medium', ['lumia-people']),                                   # People
+    ('wide', [DESKTOP_TILE]),                                       # (Cortana): the Desktop tile
+    ('medium', ['lumia-browser', 'firefox']),                       # Microsoft Edge
+    ('medium', ['org.kde.gwenview']),                               # Photos
+    ('medium', ['org.manjaro.pamac.manager', 'org.kde.discover']),  # Store
+    ('medium', ['org.kde.elisa', 'vlc']),                           # Music
+    ('medium', ['firefox']),                                        # (Video)
+    ('medium', ['systemsettings']),                                 # Settings (from the folder)
+    ('small', ['org.kde.kcalc']),                                   # Calculator (from the folder)
+    ('small', ['org.kde.okular']),                                  # (Word)
+    ('small', ['org.kde.kate', 'org.kde.kwrite']),                  # (OneNote)
+    ('small', ['org.kde.spectacle']),                               # (PowerPoint)
+]
+
+# Live tiles: which template an app's tile uses (TILETEMPLATE*: MetroCount, People, Calendar, Flip, Cycle).
+LIVE = {'lumia-phone': 'phone', 'lumia-messaging': 'messaging', 'lumia-people': 'people', 'lumia-browser': 'browser',
+        'org.kde.gwenview': 'photos', DESKTOP_TILE: 'desktop'}
+LIVE.update({c: 'calendar' for c in CALENDARS})
+
+# One-colour glyphs (Breeze line art, first found wins) for the apps Windows 10 Mobile drew in white; other apps show
+# their own colour icon.
+GLYPHS = {
+    'lumia-phone': 'call-start,phone,internet-telephony',
+    'lumia-messaging': 'dialog-messages,mail-message,mail-message-new,mail-unread',
+    'lumia-people': 'im-user,user-identity,contact-new,user',
+    'lumia-browser': 'globe,internet-services,applications-internet',
+    'lumia-glance': 'clock,chronometer,view-calendar-time-spent',
+    'org.kde.gwenview': 'view-preview,image-x-generic,folder-pictures',
+    'systemsettings': 'configure,settings-configure,preferences-system',
+    'org.manjaro.pamac.manager': 'package,install,package-x-generic',     # Breeze's line art (actions, status)
+    'org.kde.discover': 'package,install,package-x-generic',
+    'org.kde.dolphin': 'folder,system-file-manager',
+    'org.kde.konsole': 'utilities-terminal,terminal,akonadiconsole',
+    'org.kde.kcalc': 'accessories-calculator,format-number-percent',
+    DESKTOP_TILE: 'computer,video-display,desktop',
+}
+GLYPHS.update({c: 'view-calendar-day,view-calendar,office-calendar' for c in CALENDARS})
+
+# The Action Center's quick actions (QuickActionsDataModel.dll and the FFU registry's ActionCenter\Quick Actions\All:
+# FriendlyName, Title, Type 0 a setting to switch, 2 a link; NocenterCm.dll.mui's "on"/"off"), in the FFU's order, the
+# ones this phone can do. The first 4 are the row the Action Center shows collapsed (ShellChrome's
+# PinnedQuickActions; its count comes from the screen's width). Each: key, title, glyph, what a hold opens.
+QUICK_ACTIONS = [
+    ('settings', 'All settings', 'configure', ['systemsettings5']),
+    ('wifi', 'Wi-Fi', 'network-wireless-connected-100,network-wireless', ['kcmshell5', 'kcm_networkmanagement']),
+    ('bluetooth', 'Bluetooth', 'network-bluetooth,preferences-system-bluetooth', ['kcmshell5', 'kcm_bluetooth']),
+    ('brightness', 'Brightness', 'brightness-high,high-brightness', ['kcmshell5', 'kcm_powerdevilprofilesconfig']),
+    ('airplane', 'Airplane mode', 'network-flightmode-on', ['kcmshell5', 'kcm_networkmanagement']),
+    ('rotation', 'Rotation lock', 'rotation-locked-portrait,rotation-allowed', ['kcmshell5', 'kcm_kscreen']),
+    ('quiet', 'Quiet hours', 'notifications-disabled', ['kcmshell5', 'kcm_notifications']),
+]
+PINNED_QUICK = 4
+BRIGHTNESS_STEPS = (25, 50, 75, 100)    # percent, as the brightness quick action steps through them
+
+
+# ---------------------------------------------------------------- desktop entries (no Qt)
+
+def locale_names(env=None):
+    """Locale keys for Name[...]: e.g. ['de_DE', 'de'] (none for C)."""
+    env = env if env is not None else ORIG_ENV
+    lang = env.get('LC_ALL') or env.get('LC_MESSAGES') or env.get('LANG') or 'C'
+    lang = lang.split('.')[0].split('@')[0]
+    out = [lang] if '_' in lang else []
+    out.append(lang.split('_')[0])
+    return [x for x in out if x not in ('C', 'POSIX', '')]
+
+
+def _unescape(s):
+    out, i = [], 0
+    while i < len(s):
+        c = s[i]
+        if c == '\\' and i + 1 < len(s):
+            out.append({'s': ' ', 'n': '\n', 't': '\t', 'r': '\r', '\\': '\\', ';': ';'}.get(s[i + 1], s[i + 1]))
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return ''.join(out)
+
+
+def _list(s):
+    parts, cur, i = [], [], 0
+    while i < len(s):
+        if s[i] == '\\' and i + 1 < len(s):
+            cur.append(s[i:i + 2])
+            i += 2
+            continue
+        if s[i] == ';':
+            parts.append(''.join(cur))
+            cur = []
+        else:
+            cur.append(s[i])
+        i += 1
+    parts.append(''.join(cur))
+    return [_unescape(p).strip() for p in parts if p.strip()]
+
+
+def _true(s):
+    return (s or '').strip().lower() in ('true', '1')
+
+
+def parse_entry(text, langs=()):
+    """The [Desktop Entry] group of a .desktop file as a dict, or None."""
+    group, kv = None, {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith('[') and line.endswith(']'):
+            if group == 'Desktop Entry':
+                break                       # the actions' groups follow; we only need the entry
+            group = line[1:-1]
+            continue
+        if group != 'Desktop Entry' or '=' not in line:
+            continue
+        k, v = line.split('=', 1)
+        kv.setdefault(k.strip(), v.strip())
+    if not kv:
+        return None
+
+    def loc(key):
+        for lang in langs:
+            if '%s[%s]' % (key, lang) in kv:
+                return kv['%s[%s]' % (key, lang)]
+        return kv.get(key, '')
+
+    return {'type': kv.get('Type', ''), 'name': _unescape(loc('Name')), 'generic': _unescape(loc('GenericName')),
+            'comment': _unescape(loc('Comment')), 'icon': kv.get('Icon', ''), 'exec': kv.get('Exec', ''),
+            'tryexec': _unescape(kv.get('TryExec', '')), 'path': _unescape(kv.get('Path', '')),
+            'terminal': _true(kv.get('Terminal')), 'nodisplay': _true(kv.get('NoDisplay')),
+            'hidden': _true(kv.get('Hidden')), 'onlyshowin': _list(kv.get('OnlyShowIn', '')),
+            'notshowin': _list(kv.get('NotShowIn', '')), 'categories': _list(kv.get('Categories', '')),
+            'keywords': _list(loc('Keywords')), 'wmclass': kv.get('StartupWMClass', '')}
+
+
+def runnable(path, which=shutil.which):
+    if not path:
+        return True
+    if path.startswith('/'):
+        return os.access(path, os.X_OK)
+    return which(path) is not None
+
+
+def shown(e, desktops=('KDE',), which=shutil.which):
+    """Would a menu show entry E? (The Desktop Entry spec's rules.)"""
+    if not e or e['type'] != 'Application' or not e['name'] or not e['exec'] or e['hidden'] or e['nodisplay']:
+        return False
+    if e['onlyshowin'] and not set(e['onlyshowin']) & set(desktops):
+        return False
+    if set(e['notshowin']) & set(desktops):
+        return False
+    return runnable(e['tryexec'], which)
+
+
+def app_dirs(env=None):
+    env = env if env is not None else ORIG_ENV
+    home = env.get('XDG_DATA_HOME') or os.path.join(env.get('HOME', os.path.expanduser('~')), '.local/share')
+    dirs = [home] + [d for d in (env.get('XDG_DATA_DIRS') or '/usr/local/share:/usr/share').split(':') if d]
+    return [os.path.join(d, 'applications') for d in dict.fromkeys(dirs)]
+
+
+def scan(dirs, desktops=('KDE',), which=shutil.which, langs=()):
+    """{desktop id: entry} of the shown apps. An id is the file's path under its folder with '/' as '-'; the first
+    folder that has an id wins (the user's own folder comes first), hidden or not."""
+    taken, out = set(), {}
+    for base in dirs:
+        for root, subdirs, files in os.walk(base):
+            subdirs.sort()
+            for f in sorted(files):
+                if not f.endswith('.desktop'):
+                    continue
+                path = os.path.join(root, f)
+                did = os.path.relpath(path, base)[:-8].replace(os.sep, '-')
+                if did in taken:
+                    continue
+                taken.add(did)
+                try:
+                    with open(path, encoding='utf-8', errors='replace') as fh:
+                        e = parse_entry(fh.read(65536), langs)
+                except OSError:
+                    continue
+                if shown(e, desktops, which):
+                    e.update(id=did, file=path)
+                    out[did] = e
+    return out
+
+
+FIELD_CODES = ('%f', '%F', '%u', '%U', '%d', '%D', '%n', '%N', '%v', '%m')
+
+
+def exec_argv(e, terminal=('konsole', '-e')):
+    """The command line of entry E, field codes dropped (no files or URLs are passed)."""
+    try:
+        parts = shlex.split(e['exec'])
+    except ValueError:
+        parts = e['exec'].split()
+    out = []
+    for p in parts:
+        if p in FIELD_CODES:
+            continue
+        if p == '%i':
+            if e.get('icon'):
+                out += ['--icon', e['icon']]
+            continue
+        p = p.replace('%c', e.get('name', '')).replace('%k', e.get('file', ''))
+        p = re.sub(r'%[fFuUdDnNvm]', '', p).replace('%%', '%')
+        if p:
+            out.append(p)
+    if e.get('terminal') and out:
+        out = list(terminal) + out
+    return out
+
+
+def letter_of(name):
+    """The app list's group: a-z, or '#' for anything else (accents dropped: É is e)."""
+    c = unicodedata.normalize('NFKD', (name or '#').strip()[:1] or '#')[:1].lower()
+    return c if 'a' <= c <= 'z' else '#'
+
+
+def sort_key(name):
+    n = unicodedata.normalize('NFKD', name or '').casefold()
+    return (letter_of(name) != '#', ''.join(c for c in n if not unicodedata.combining(c)))
+
+
+def search_apps(entries, text):
+    """Entries matching TEXT, best first: name starts with it, a word of the name does, the name has it, then the
+    generic name, keywords or categories have it."""
+    t = (text or '').strip().casefold()
+    if not t:
+        return []
+    ranked = []
+    for e in entries:
+        name = e['name'].casefold()
+        words = re.split(r'[\s\-_.]+', name)
+        if name.startswith(t):
+            r = 0
+        elif any(w.startswith(t) for w in words):
+            r = 1
+        elif t in name:
+            r = 2
+        elif any(t in s.casefold() for s in [e.get('generic', '')] + e.get('keywords', []) + e.get('categories', [])):
+            r = 3
+        else:
+            continue
+        ranked.append((r, sort_key(e['name']), e))
+    ranked.sort(key=lambda x: (x[0], x[1]))
+    return [e for _, _, e in ranked]
+
+
+def recent_ids(seen, now, cleared=0, days=RECENT_DAYS):
+    """Ids first seen in the last DAYS days (and after the last 'clear'), newest first."""
+    lim = max(now - days * 86400, cleared)
+    return [i for i, t in sorted(seen.items(), key=lambda kv: -kv[1]) if t > lim]
+
+
+def note_seen(seen, ids, now):
+    """Record first-seen times; on the very first scan every app counts as old (0). Returns the new ids."""
+    first = not seen
+    new = [i for i in ids if i not in seen]
+    for i in new:
+        seen[i] = 0 if first else now
+    return [] if first else new
+
+
+# ---------------------------------------------------------------- tiles (no Qt)
+
+def default_tiles(have):
+    out, used = [], set()
+    for size, cands in DEFAULT_LAYOUT:
+        for c in cands:
+            if (c in have or c == DESKTOP_TILE) and c not in used:
+                out.append({'id': c, 'size': size})
+                used.add(c)
+                break
+    return out
+
+
+def pack(tiles, cols):
+    """Place TILES (in order) on a grid COLS cells wide, each at the first free place, row by row (gaps fill up as
+    on Windows 10 Mobile). Returns [{'col', 'row', 'w', 'h'}] in the same order."""
+    used, out = set(), []
+    for t in tiles:
+        w, h = SIZES.get(t.get('size'), (2, 2))
+        w = min(w, cols)
+        r = 0
+        while True:
+            spot = None
+            for c in range(cols - w + 1):
+                if all((r + dy, c + dx) not in used for dy in range(h) for dx in range(w)):
+                    spot = c
+                    break
+            if spot is not None:
+                break
+            r += 1
+        for dy in range(h):
+            for dx in range(w):
+                used.add((r + dy, spot + dx))
+        out.append({'col': spot, 'row': r, 'w': w, 'h': h})
+    return out
+
+
+def columns_for(width, more=False):
+    """Cells per row: 6 (8 with "Show more tiles") in portrait; landscape keeps the tiles' size and adds cells."""
+    base = 8 if more else 6
+    if width <= 0:
+        return base
+    portrait_cell = 360.0 / base
+    n = int(width / portrait_cell) // 2 * 2
+    return max(base, n)
+
+
+# ---------------------------------------------------------------- live tile data (no Qt)
+
+def missed_calls(path, since):
+    try:
+        with open(path, encoding='utf-8') as f:
+            hist = json.load(f)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(hist, list):
+        return 0
+    return sum(1 for e in hist if isinstance(e, dict) and e.get('missed') and (e.get('start') or 0) > since)
+
+
+def unread_messages(path):
+    """(count, newest unread {'number', 'text', 'time'} or None) from lumia-messaging's database, read-only."""
+    if not os.path.exists(path):
+        return 0, None
+    try:
+        db = sqlite3.connect('file:%s?mode=ro' % path, uri=True, timeout=0.5)
+        try:
+            n = db.execute('SELECT COUNT(*) FROM messages WHERE read = 0 AND incoming = 1').fetchone()[0]
+            row = db.execute('SELECT number, text, time FROM messages WHERE read = 0 AND incoming = 1 '
+                             'ORDER BY time DESC, id DESC LIMIT 1').fetchone()
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return 0, None
+    return n, ({'number': row[0], 'text': row[1] or '', 'time': row[2]} if row else None)
+
+
+def last_page(path):
+    if not os.path.exists(path):
+        return None
+    try:
+        db = sqlite3.connect('file:%s?mode=ro' % path, uri=True, timeout=0.5)
+        try:
+            row = db.execute('SELECT url, title FROM visits ORDER BY time DESC, id DESC LIMIT 1').fetchone()
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return None
+    if not row:
+        return None
+    host = re.sub(r'^[a-z]+://(www\.)?', '', row[0] or '').split('/')[0]
+    return {'url': row[0] or '', 'title': row[1] or host, 'host': host}
+
+
+PICTURE_EXT = ('.jpg', '.jpeg', '.png', '.webp')
+
+
+def pictures(folder, limit=12, depth=2):
+    """The newest LIMIT pictures under FOLDER (DEPTH folders down)."""
+    found = []
+
+    def walk(d, level):
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    if e.name.startswith('.'):
+                        continue
+                    if e.is_dir(follow_symlinks=False) and level < depth:
+                        walk(e.path, level + 1)
+                    elif e.name.lower().endswith(PICTURE_EXT):
+                        try:
+                            found.append((e.stat().st_mtime, e.path))
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+    walk(folder, 0)
+    found.sort(reverse=True)
+    return [p for _, p in found[:limit]]
+
+
+def battery(root='/sys/class/power_supply'):
+    """{'percent': int or -1, 'charging': bool}."""
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        names = []
+    for n in names:
+        d = os.path.join(root, n)
+        try:
+            with open(os.path.join(d, 'type')) as f:
+                if f.read().strip() != 'Battery':
+                    continue
+            with open(os.path.join(d, 'capacity')) as f:
+                pct = int(f.read().strip())
+        except (OSError, ValueError):
+            continue
+        try:
+            with open(os.path.join(d, 'status')) as f:
+                st = f.read().strip()
+        except OSError:
+            st = ''
+        return {'percent': max(0, min(100, pct)), 'charging': st in ('Charging', 'Full')}
+    return {'percent': -1, 'charging': False}
+
+
+def wifi_bars(path='/proc/net/wireless'):
+    """0-4 bars from the link quality of the first wireless interface, -1 if none is connected."""
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()[2:]
+    except OSError:
+        return -1
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 3:
+            try:
+                q = float(parts[2].rstrip('.'))
+            except ValueError:
+                continue
+            return max(0, min(4, int(round(q / 70.0 * 4))))
+    return -1
+
+
+# ---------------------------------------------------------------- notifications, quick actions, Plasma (no Qt)
+
+def plain_text(markup, limit=600):
+    """A notification body (the spec's small markup: b, i, u, a, img; entities) as plain text, lines kept."""
+    import html
+    t = re.sub(r'(?i)<br\s*/?>', '\n', markup or '')
+    t = re.sub(r'(?s)<[^>]*>', '', t)
+    t = html.unescape(t)
+    lines = [re.sub(r'[ \t\r\f\v]+', ' ', ln).strip() for ln in t.split('\n')]
+    out = '\n'.join(ln for ln in lines if ln)
+    return out[:limit]
+
+
+class Notes:
+    """The notifications the shell holds (the Action Center's list), newest first. Items: id, app, icon, desktop,
+    summary, body, actions [{key, label}] (without "default"), default (bool), urgency, transient, resident, time,
+    timeout (ms, as the app asked: -1 the server's choice, 0 never)."""
+
+    def __init__(self):
+        self.items = []
+        self.next_id = 1
+
+    def find(self, nid):
+        for it in self.items:
+            if it['id'] == nid:
+                return it
+        return None
+
+    def add(self, app, replaces, icon, summary, body, actions, hints, timeout, t):
+        """(item, replaced) for a Notify call."""
+        hints = hints or {}
+        acts, default = [], False
+        actions = list(actions or [])
+        for i in range(0, len(actions) - 1, 2):
+            key, label = str(actions[i]), str(actions[i + 1])
+            if key == 'default':
+                default = True
+            elif label:
+                acts.append({'key': key, 'label': label})
+        image = str(hints.get('image-path') or hints.get('image_path') or '')
+        icon = str(icon or '')
+        if icon.startswith('file://'):
+            icon = icon[7:]
+        if image.startswith('file://'):
+            image = image[7:]
+        try:
+            urgency = int(hints.get('urgency', 1))
+        except (TypeError, ValueError):
+            urgency = 1
+        item = {'app': str(app or ''), 'icon': icon or (image if image.startswith('/') else ''),
+                'desktop': str(hints.get('desktop-entry') or ''), 'summary': plain_text(summary, 200),
+                'body': plain_text(body), 'actions': acts[:3], 'default': default, 'urgency': urgency,
+                'transient': bool(hints.get('transient')), 'resident': bool(hints.get('resident')), 'time': t,
+                'timeout': int(timeout)}
+        old = self.find(replaces) if replaces else None
+        if old:
+            item['id'] = old['id']
+            self.items.remove(old)
+        else:
+            item['id'] = self.next_id
+            self.next_id = self.next_id + 1 if self.next_id < 0xfffffff0 else 1
+        if not item['transient']:
+            self.items.insert(0, item)
+        return item, bool(old)
+
+    def remove(self, nid):
+        it = self.find(nid)
+        if it:
+            self.items.remove(it)
+        return it
+
+    def groups(self):
+        """[{key, app, icon, desktop, items}]: one per app, the app with the newest notification first."""
+        out, at = [], {}
+        for it in self.items:
+            key = it['desktop'] or it['app'] or '?'
+            if key not in at:
+                at[key] = len(out)
+                out.append({'key': key, 'app': it['app'], 'icon': it['icon'], 'desktop': it['desktop'], 'items': []})
+            out[at[key]]['items'].append(it)
+        return out
+
+
+def ago(t, now):
+    """The time a notification came, as the Action Center shows it."""
+    d = max(0, now - t)
+    if d < 60:
+        return 'now'
+    if d < 3600:
+        return '%d min' % (d // 60)
+    lt, ln = time.localtime(t), time.localtime(now)
+    if lt[:3] == ln[:3]:
+        return time.strftime('%H:%M', lt)
+    return time.strftime('%a %H:%M', lt) if d < 6 * 86400 else time.strftime('%d %b', lt)
+
+
+def brightness_next(cur, top):
+    """The brightness quick action's next level (raw), stepping 25, 50, 75, 100 % and round again."""
+    if top <= 0:
+        return cur
+    pct = cur * 100.0 / top
+    for s in BRIGHTNESS_STEPS:
+        if s > pct + 2:
+            return int(round(top * s / 100.0))
+    return int(round(top * BRIGHTNESS_STEPS[0] / 100.0))
+
+
+def nm_state(radio_out, dev_out):
+    """(wifi on, wwan on, connected network) from nmcli -t radio and nmcli -t -f TYPE,STATE,CONNECTION dev."""
+    f = (radio_out or '').strip().split(':')
+    wifi = len(f) > 1 and f[1] == 'enabled'
+    wwan = len(f) > 3 and f[3] == 'enabled'
+    net = ''
+    for line in (dev_out or '').splitlines():
+        p = line.split(':', 2)
+        if len(p) == 3 and p[0] == 'wifi' and p[1] == 'connected':
+            net = p[2].replace('\\:', ':')
+            break
+    return wifi, wwan, net
+
+
+def unit_escape(s):
+    """systemd's unit name escaping (as its XDG autostart generator names app-ID@autostart.service)."""
+    out = []
+    for i, ch in enumerate(s):
+        if ch.isascii() and (ch.isalnum() or ch in ':_' or (ch == '.' and i > 0)):
+            out.append(ch)
+        else:
+            out.extend('\\x%02x' % b for b in ch.encode())
+    return ''.join(out)
+
+
+def plasma_units_to_stop(active):
+    """Which of ACTIVE (unit names) the shell stops while it is in front: Plasma's desktop and its tray helpers."""
+    want = list(PLASMA_UNITS) + ['app-%s@autostart.service' % unit_escape(a) for a in TRAY_APPS]
+    return [u for u in want if u in set(active)]
+
+
+def write_marker(name, text=''):
+    try:
+        os.makedirs(RUN_DIR, exist_ok=True)
+        tmp = os.path.join(RUN_DIR, '.%s.tmp' % name)
+        with open(tmp, 'w') as f:
+            f.write(text)
+        os.replace(tmp, os.path.join(RUN_DIR, name))
+        return True
+    except OSError:
+        return False
+
+
+def drop_marker(name):
+    try:
+        os.remove(os.path.join(RUN_DIR, name))
+    except OSError:
+        pass
+
+
+def read_marker(name):
+    try:
+        with open(os.path.join(RUN_DIR, name)) as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+# ---------------------------------------------------------------- X11 (ctypes; no Qt)
+
+XA_ATOM, XA_CARDINAL, XA_WINDOW, XA_STRING = 4, 6, 33, 31
+XF86_BACK = 0x1008FF26
+
+
+class XErrorEvent(ctypes.Structure):
+    _fields_ = [('type', ctypes.c_int), ('display', ctypes.c_void_p), ('resourceid', ctypes.c_ulong),
+                ('serial', ctypes.c_ulong), ('error_code', ctypes.c_ubyte), ('request_code', ctypes.c_ubyte),
+                ('minor_code', ctypes.c_ubyte)]
+
+
+class XClientMessageEvent(ctypes.Structure):
+    _fields_ = [('type', ctypes.c_int), ('serial', ctypes.c_ulong), ('send_event', ctypes.c_int),
+                ('display', ctypes.c_void_p), ('window', ctypes.c_ulong), ('message_type', ctypes.c_ulong),
+                ('format', ctypes.c_int), ('l', ctypes.c_long * 5)]
+
+
+class XEvent(ctypes.Union):
+    _fields_ = [('xclient', XClientMessageEvent), ('pad', ctypes.c_long * 24)]
+
+
+_ERRH = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(XErrorEvent))
+
+
+class X11:
+    """What the shell asks of the window manager, as a pager does (EWMH), and the Back key through XTest. The calls
+    are lumia-osk's (extras/keyboard), which work on the phone."""
+
+    def __init__(self):
+        c = ctypes
+        P = c.POINTER
+        self.errors = []
+        self.x = x = c.CDLL('libX11.so.6')
+        try:
+            self.t = c.CDLL('libXtst.so.6')
+        except OSError:
+            self.t = None
+        x.XOpenDisplay.restype = c.c_void_p
+        x.XOpenDisplay.argtypes = [c.c_char_p]
+        x.XDefaultRootWindow.restype = c.c_ulong
+        x.XDefaultRootWindow.argtypes = [c.c_void_p]
+        x.XInternAtom.restype = c.c_ulong
+        x.XInternAtom.argtypes = [c.c_void_p, c.c_char_p, c.c_int]
+        x.XChangeProperty.argtypes = [c.c_void_p, c.c_ulong, c.c_ulong, c.c_ulong, c.c_int, c.c_int, c.c_void_p,
+                                      c.c_int]
+        x.XDeleteProperty.argtypes = [c.c_void_p, c.c_ulong, c.c_ulong]
+        x.XGetWindowProperty.restype = c.c_int
+        x.XGetWindowProperty.argtypes = [c.c_void_p, c.c_ulong, c.c_ulong, c.c_long, c.c_long, c.c_int, c.c_ulong,
+                                         P(c.c_ulong), P(c.c_int), P(c.c_ulong), P(c.c_ulong), P(c.c_void_p)]
+        x.XFree.argtypes = [c.c_void_p]
+        x.XSync.argtypes = [c.c_void_p, c.c_int]
+        x.XFlush.argtypes = [c.c_void_p]
+        x.XSendEvent.restype = c.c_int
+        x.XSendEvent.argtypes = [c.c_void_p, c.c_ulong, c.c_int, c.c_long, P(XEvent)]
+        x.XKeysymToKeycode.restype = c.c_ubyte
+        x.XKeysymToKeycode.argtypes = [c.c_void_p, c.c_ulong]
+        x.XSetErrorHandler.restype = c.c_void_p
+        x.XSetErrorHandler.argtypes = [_ERRH]
+        if self.t:
+            self.t.XTestFakeKeyEvent.argtypes = [c.c_void_p, c.c_uint, c.c_int, c.c_ulong]
+
+        def on_error(dpy, ev):
+            e = ev.contents
+            self.errors.append((e.error_code, e.request_code, e.minor_code))
+            return 0
+
+        self._errh = _ERRH(on_error)            # kept: Xlib calls it later
+        x.XSetErrorHandler(self._errh)
+        self.dpy = x.XOpenDisplay(None)
+        if not self.dpy:
+            raise OSError('cannot open X display %s' % os.environ.get('DISPLAY'))
+        self.root = x.XDefaultRootWindow(self.dpy)
+        self._atoms = {}
+
+    def atom(self, name):
+        a = self._atoms.get(name)
+        if a is None:
+            a = self._atoms[name] = self.x.XInternAtom(self.dpy, name.encode(), 0)
+        return a
+
+    def take_errors(self):
+        self.x.XSync(self.dpy, 0)
+        e, self.errors = self.errors, []
+        return e
+
+    def _get(self, win, prop, ptype, n):
+        c = ctypes
+        t, f, ni, after, data = c.c_ulong(), c.c_int(), c.c_ulong(), c.c_ulong(), c.c_void_p()
+        st = self.x.XGetWindowProperty(self.dpy, win, self.atom(prop), 0, n, 0, ptype, c.byref(t), c.byref(f),
+                                       c.byref(ni), c.byref(after), c.byref(data))
+        return st, f.value, ni.value, data
+
+    def get32(self, win, prop, ptype=0, n=64):
+        st, fmt, count, data = self._get(win, prop, ptype, n)
+        try:
+            if st != 0 or not data.value or fmt != 32:
+                return None
+            arr = ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong))
+            return [arr[i] for i in range(count)]
+        finally:
+            if data.value:
+                self.x.XFree(data)
+
+    def get_bytes(self, win, prop, ptype=0, n=1024):
+        st, fmt, count, data = self._get(win, prop, ptype, n)
+        try:
+            if st != 0 or not data.value or fmt != 8:
+                return None
+            return ctypes.string_at(data, count)
+        finally:
+            if data.value:
+                self.x.XFree(data)
+
+    def set32(self, win, prop, ptype, values):
+        buf = (ctypes.c_ulong * max(len(values), 1))(*values)
+        self.x.XChangeProperty(self.dpy, win, self.atom(prop), ptype, 32, 0, ctypes.cast(buf, ctypes.c_void_p),
+                               len(values))
+
+    def delete(self, win, prop):
+        self.x.XDeleteProperty(self.dpy, win, self.atom(prop))
+
+    def flush(self):
+        self.x.XFlush(self.dpy)
+
+    def message(self, win, typ, data):
+        """A client message to the window manager about WIN (EWMH)."""
+        ev = XEvent()
+        ev.xclient.type = 33                    # ClientMessage
+        ev.xclient.send_event = 1
+        ev.xclient.display = self.dpy
+        ev.xclient.window = win
+        ev.xclient.message_type = self.atom(typ)
+        ev.xclient.format = 32
+        for i, v in enumerate(data[:5]):
+            ev.xclient.l[i] = v
+        mask = (1 << 20) | (1 << 19)            # SubstructureRedirect | SubstructureNotify
+        self.x.XSendEvent(self.dpy, self.root, 0, mask, ctypes.byref(ev))
+        self.flush()
+
+    def activate(self, win):
+        self.message(win, '_NET_ACTIVE_WINDOW', [2, 0, 0])      # 2: a pager asks (no focus stealing check)
+
+    def close(self, win):
+        self.message(win, '_NET_CLOSE_WINDOW', [0, 2])
+
+    def add_state(self, win, *names):
+        atoms = [self.atom(n) for n in names[:2]] + [0, 0]
+        self.message(win, '_NET_WM_STATE', [1, atoms[0], atoms[1], 2])
+
+    def make_dock(self, win):
+        """Dock type, no WM_TAKE_FOCUS, on all desktops (as lumia-osk does). Returns a note."""
+        notes = []
+        dock = self.atom('_NET_WM_WINDOW_TYPE_DOCK')
+        types = self.get32(win, '_NET_WM_WINDOW_TYPE', XA_ATOM)
+        if not types or types[0] != dock:
+            self.set32(win, '_NET_WM_WINDOW_TYPE', XA_ATOM, [dock])
+            notes.append('type set to dock')
+        prot = self.get32(win, 'WM_PROTOCOLS', XA_ATOM) or []
+        tf = self.atom('WM_TAKE_FOCUS')
+        if tf in prot:
+            self.set32(win, 'WM_PROTOCOLS', XA_ATOM, [a for a in prot if a != tf])
+            notes.append('WM_TAKE_FOCUS removed')
+        self.set32(win, '_NET_WM_DESKTOP', XA_CARDINAL, [0xffffffff])
+        err = self.take_errors()
+        if err:
+            notes.append('X errors %s' % err)
+        return ', '.join(notes) or 'already a dock'
+
+    def set_bottom_strut(self, win, height, x0, x1):
+        self.set32(win, '_NET_WM_STRUT_PARTIAL', XA_CARDINAL, [0, 0, 0, height, 0, 0, 0, 0, 0, 0, x0, x1])
+        self.set32(win, '_NET_WM_STRUT', XA_CARDINAL, [0, 0, 0, height])
+        self.flush()
+
+    def set_top_strut(self, win, height, x0, x1):
+        self.set32(win, '_NET_WM_STRUT_PARTIAL', XA_CARDINAL, [0, 0, height, 0, 0, 0, 0, 0, x0, x1, 0, 0])
+        self.set32(win, '_NET_WM_STRUT', XA_CARDINAL, [0, 0, height, 0])
+        self.flush()
+
+    def has_desktop_window(self):
+        """Whether a desktop-type window (Plasma's desktop) is managed."""
+        desk = self.atom('_NET_WM_WINDOW_TYPE_DESKTOP')
+        for w in self.get32(self.root, '_NET_CLIENT_LIST', XA_WINDOW, 1024) or []:
+            if desk in (self.get32(w, '_NET_WM_WINDOW_TYPE', XA_ATOM) or []):
+                self.take_errors()
+                return True
+        self.take_errors()
+        return False
+
+    def active(self):
+        a = self.get32(self.root, '_NET_ACTIVE_WINDOW', XA_WINDOW, 1)
+        return a[0] if a else 0
+
+    def text(self, win):
+        b = self.get_bytes(win, '_NET_WM_NAME', self.atom('UTF8_STRING'))
+        if b is None:
+            b = self.get_bytes(win, 'WM_NAME', 0) or b''
+        return b.decode('utf-8', 'replace')
+
+    def wm_class(self, win):
+        b = self.get_bytes(win, 'WM_CLASS', XA_STRING) or b''
+        return [p.decode('latin-1') for p in b.split(b'\0') if p]
+
+    def windows(self, own_pid=None):
+        """The app windows a task switcher shows, newest first: normal or dialog type, not skipping the task bar, not
+        a transient of another window, not ours."""
+        wanted = {self.atom('_NET_WM_WINDOW_TYPE_NORMAL'), self.atom('_NET_WM_WINDOW_TYPE_DIALOG')}
+        skip = self.atom('_NET_WM_STATE_SKIP_TASKBAR')
+        hidden = self.atom('_NET_WM_STATE_HIDDEN')
+        out = []
+        for w in reversed(self.get32(self.root, '_NET_CLIENT_LIST_STACKING', XA_WINDOW, 1024) or []):
+            types = self.get32(w, '_NET_WM_WINDOW_TYPE', XA_ATOM) or []
+            if types and types[0] not in wanted:
+                continue
+            states = self.get32(w, '_NET_WM_STATE', XA_ATOM) or []
+            if skip in states:
+                continue
+            if self.get32(w, 'WM_TRANSIENT_FOR', XA_WINDOW, 1):
+                continue
+            pid = (self.get32(w, '_NET_WM_PID', XA_CARDINAL, 1) or [0])[0]
+            if own_pid and pid == own_pid:
+                continue
+            desk = self.get_bytes(w, '_KDE_NET_WM_DESKTOP_FILE', self.atom('UTF8_STRING')) or \
+                self.get_bytes(w, '_GTK_APPLICATION_ID', self.atom('UTF8_STRING')) or b''
+            out.append({'wid': w, 'title': self.text(w), 'cls': self.wm_class(w), 'pid': pid,
+                        'desktop': desk.decode('utf-8', 'replace'), 'minimized': hidden in states})
+        self.take_errors()                      # a window may have gone meanwhile
+        return out
+
+    def key(self, keysym):
+        if not self.t:
+            return False
+        kc = self.x.XKeysymToKeycode(self.dpy, keysym)
+        if not kc:
+            return False
+        self.t.XTestFakeKeyEvent(self.dpy, kc, 1, 0)
+        self.t.XTestFakeKeyEvent(self.dpy, kc, 0, 0)
+        self.flush()
+        return True
+
+    def work_area(self):
+        return self.get32(self.root, '_NET_WORKAREA', XA_CARDINAL, 4)
+
+    def describe(self, win):
+        types = self.get32(win, '_NET_WM_WINDOW_TYPE', XA_ATOM) or []
+        states = self.get32(win, '_NET_WM_STATE', XA_ATOM) or []
+        strut = self.get32(win, '_NET_WM_STRUT_PARTIAL', XA_CARDINAL, 12)
+        names = {self.atom(n): n.replace('_NET_WM_WINDOW_TYPE_', '').replace('_NET_WM_STATE_', '').lower()
+                 for n in ('_NET_WM_WINDOW_TYPE_NORMAL', '_NET_WM_WINDOW_TYPE_DOCK', '_NET_WM_WINDOW_TYPE_DESKTOP',
+                           '_NET_WM_STATE_ABOVE', '_NET_WM_STATE_SKIP_TASKBAR', '_NET_WM_STATE_SKIP_PAGER',
+                           '_NET_WM_STATE_MAXIMIZED_VERT', '_NET_WM_STATE_MAXIMIZED_HORZ', '_NET_WM_STATE_HIDDEN',
+                           '_NET_WM_STATE_FULLSCREEN')}
+        self.take_errors()
+        return 'type %s, state %s, strut %s' % ([names.get(t, t) for t in types], [names.get(s, s) for s in states],
+                                               strut[:4] if strut else None)
+
+
+def match_window(entry, wins):
+    """The newest window of the app of ENTRY in WINS (X11.windows()), or None: by the desktop file the window names
+    (KDE and Qt apps, GTK's application id), its StartupWMClass, or the id's last part as its WM_CLASS."""
+    did = entry['id']
+    keys = {did.lower(), did.lower().split('.')[-1]}
+    if entry.get('wmclass'):
+        keys.add(entry['wmclass'].lower())
+    argv = exec_argv(entry)
+    exe = os.path.basename(argv[0]).lower() if len(argv) == 1 else ''    # with arguments it may be another mode
+    if exe and exe not in ('python3', 'python', 'sh', 'bash', 'env', 'flatpak'):
+        keys.add(exe)
+    for w in wins:
+        if w['desktop'] and w['desktop'].lower() in (did.lower(), did.lower() + '.desktop'):
+            return w
+        if any(c.lower() in keys for c in w['cls']):
+            return w
+    return None
+
+
+# ---------------------------------------------------------------- the session's autostart
+
+def session_main(argv):
+    """lumia-start --session: run the shell in our session; start it again after a crash (killed by a signal), at
+    most 3 times in 5 minutes. A normal end (the X connection closed at logout, exit) ends this too."""
+    # SDDM sets DESKTOP_SESSION to the session file's name at every login (the user's systemd environment, which
+    # outlives a session, gets it anew each time).
+    session = os.environ.get('DESKTOP_SESSION', '')
+    if session != SESSION:
+        print('lumia-start: not the %s session (%s): the shell starts only from the menu here' % (SESSION, session),
+              file=sys.stderr)
+        return 0
+    if os.path.exists(NOSTART):
+        print('lumia-start: off for this boot (%s, from D:\\linux\\nostart.flag)' % NOSTART, file=sys.stderr)
+        return 0
+    crashes = []
+    while True:
+        t0 = time.monotonic()
+        rc = subprocess.call([sys.executable, '-B', os.path.realpath(__file__), 'show'])
+        if rc >= 0:
+            print('lumia-start: the shell ended (exit %d)' % rc, file=sys.stderr)
+            return rc
+        crashes = [t for t in crashes if time.monotonic() - t < 300] + [time.monotonic()]
+        print('lumia-start: the shell died (signal %d) after %.0f s' % (-rc, time.monotonic() - t0), file=sys.stderr)
+        if len(crashes) > 3:
+            print('lumia-start: crashed 4 times in 5 minutes; the desktop stays plain Plasma', file=sys.stderr)
+            restore_plasma()
+            return 1
+        time.sleep(2)
+
+
+def restore_plasma():
+    """The shell has given up: start the Plasma parts it had stopped (its marker lists them), while the session
+    still runs (ksmserver active; not at logout)."""
+    drop_marker(UPRIGHT)
+    held = read_marker(PLASMA_OFF)
+    if held is None:
+        return
+    try:
+        units = [u for u in json.loads(held) if isinstance(u, str)]
+    except ValueError:
+        units = []
+    units = units or list(PLASMA_UNITS)
+    try:
+        up = subprocess.run(['systemctl', '--user', 'is-active', 'plasma-ksmserver.service'], capture_output=True,
+                            text=True, timeout=10).stdout.strip() == 'active'
+        if up:
+            subprocess.run(['systemctl', '--user', 'start', '--no-block'] + units, timeout=10)
+        print('lumia-start: Plasma %s (%s)' % ('started again' if up else 'not started: the session is ending',
+                                                ' '.join(units)), file=sys.stderr)
+    except (OSError, subprocess.SubprocessError) as e:
+        print('lumia-start: Plasma not started again: %s' % e, file=sys.stderr)
+    drop_marker(PLASMA_OFF)
+
+
+def tell_running(words, wait_file=None, timeout=90):
+    """Hand WORDS to the running shell (its QLocalServer socket); False if none runs."""
+    path = os.path.join(os.environ.get('TMPDIR') or '/tmp', '%s-%d' % (APP, os.getuid()))
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(2)
+        s.connect(path)
+        s.sendall(json.dumps(words).encode() + b'\n')
+        s.close()
+    except OSError as e:
+        print('lumia-start: no shell is running (%s)' % e, file=sys.stderr)
+        return False
+    if wait_file:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end and not os.path.exists(wait_file):
+            time.sleep(0.5)
+        return os.path.exists(wait_file)
+    return True
+
+
+# ---------------------------------------------------------------- self-test (no Qt)
+
+def selftest():
+    import tempfile
+    fails = []
+
+    def check(what, got, want):
+        if got != want:
+            fails.append('%s: got %r, want %r' % (what, got, want))
+
+    # Desktop entries
+    txt = ('[Desktop Entry]\nType=Application\nName=Files\nName[de]=Dateien\nGenericName=File Manager\n'
+           'Exec=dolphin %u\nIcon=system-file-manager\nKeywords=folder;explorer\\;x;\nCategories=Qt;KDE;System;\n'
+           'StartupWMClass=dolphin\n\n[Desktop Action new]\nName=New Window\nExec=dolphin --new-window\n')
+    e = parse_entry(txt, ['de_DE', 'de'])
+    check('name localized', e['name'], 'Dateien')
+    check('exec first group', e['exec'], 'dolphin %u')
+    check('keywords', e['keywords'], ['folder', 'explorer;x'])
+    check('shown', shown(e, which=lambda p: '/usr/bin/' + p), True)
+    check('argv', exec_argv(e), ['dolphin'])
+    check('argv %i %c', exec_argv({'exec': 'foo %i --title=%c "a b" %%x %F', 'icon': 'ic', 'name': 'Foo'}),
+          ['foo', '--icon', 'ic', '--title=Foo', 'a b', '%x'])
+    check('argv terminal', exec_argv({'exec': 'htop', 'terminal': True}), ['konsole', '-e', 'htop'])
+    hidden = dict(e, nodisplay=True)
+    check('nodisplay', shown(hidden), False)
+    check('onlyshowin', shown(dict(e, onlyshowin=['GNOME']), which=lambda p: p), False)
+    check('notshowin', shown(dict(e, notshowin=['KDE']), which=lambda p: p), False)
+    check('tryexec missing', shown(dict(e, tryexec='nope-x'), which=lambda p: None), False)
+    check('not an app', shown(dict(e, type='Link')), False)
+    check('locale', locale_names({'LANG': 'de_DE.UTF-8'}), ['de_DE', 'de'])
+    check('locale C', locale_names({'LANG': 'C'}), [])
+    with tempfile.TemporaryDirectory() as tmp:
+        home, usr = os.path.join(tmp, 'home'), os.path.join(tmp, 'usr')
+        for d in (home, usr, os.path.join(usr, 'kde4')):
+            os.makedirs(d)
+
+        def put(d, name, body):
+            with open(os.path.join(d, name), 'w') as f:
+                f.write('[Desktop Entry]\nType=Application\n' + body)
+        put(usr, 'a.desktop', 'Name=Alpha\nExec=alpha\n')
+        put(usr, 'b.desktop', 'Name=Beta\nExec=beta\n')
+        put(home, 'b.desktop', 'Name=Beta\nExec=beta\nHidden=true\n')       # the user's copy hides it
+        put(os.path.join(usr, 'kde4'), 'c.desktop', 'Name=Gamma\nExec=gamma\n')
+        put(usr, 'd.desktop', 'Name=Delta\nExec=delta\nNoDisplay=true\n')
+        found = scan([home, usr], which=lambda p: p)
+        check('scan ids', sorted(found), ['a', 'kde4-c'])
+    # Letters, sorting, search
+    check('letters', [letter_of(n) for n in ('Files', 'éditer', '7zip', 'Ωmega', '')], ['f', 'e', '#', '#', '#'])
+    names = ['firefox', 'Files', '#hash', 'Ark', 'Écrire']
+    check('sort', sorted(names, key=sort_key), ['#hash', 'Ark', 'Écrire', 'Files', 'firefox'])
+    ents = [{'name': 'Firefox', 'generic': 'Web Browser', 'keywords': [], 'categories': ['Network']},
+            {'name': 'Files', 'generic': 'File Manager', 'keywords': ['explorer'], 'categories': []},
+            {'name': 'System Settings', 'generic': '', 'keywords': ['control panel'], 'categories': ['Settings']},
+            {'name': 'Profile', 'generic': '', 'keywords': [], 'categories': []}]
+    check('search', [x['name'] for x in search_apps(ents, 'fi')], ['Files', 'Firefox', 'Profile'])
+    check('search word', [x['name'] for x in search_apps(ents, 'sett')], ['System Settings'])
+    check('search keyword', [x['name'] for x in search_apps(ents, 'explorer')], ['Files'])
+    check('search empty', search_apps(ents, '  '), [])
+    # Recently added
+    seen = {}
+    check('first scan', note_seen(seen, ['a', 'b'], 1000), [])
+    check('first scan old', seen, {'a': 0, 'b': 0})
+    check('new app', note_seen(seen, ['a', 'b', 'c'], 2000), ['c'])
+    check('recent', recent_ids(seen, 2000 + 86400), ['c'])
+    check('recent cleared', recent_ids(seen, 2100, cleared=2050), [])
+    check('recent expired', recent_ids(seen, 2000 + RECENT_DAYS * 86400 + 1), [])
+    # Tiles
+    have = {'lumia-phone', 'lumia-messaging', 'lumia-people', 'org.kde.dolphin', 'firefox', 'lumia-browser',
+            'kcm_clock', 'systemsettings'}
+    d = default_tiles(have)
+    check('default ids', [t['id'] for t in d],
+          ['lumia-phone', 'lumia-messaging', 'org.kde.dolphin', 'kcm_clock', 'lumia-people', DESKTOP_TILE,
+           'lumia-browser', 'firefox', 'systemsettings'])
+    small = [{'size': 'small'}] * 4 + [{'size': 'medium'}, {'size': 'medium'}, {'size': 'wide'}]
+    check('pack 6', [(p['col'], p['row']) for p in pack(small, 6)],
+          [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (0, 1), (2, 2)])
+    check('pack fills gaps', [(p['col'], p['row']) for p in pack([{'size': 'wide'}, {'size': 'medium'},
+                                                                  {'size': 'medium'}, {'size': 'small'}], 6)],
+          [(0, 0), (4, 0), (0, 2), (2, 2)])
+    check('pack wide in 2', pack([{'size': 'wide'}], 2)[0]['w'], 2)
+    check('pack large', [(p['col'], p['row'], p['w'], p['h']) for p in pack([{'size': 'large'}, {'size': 'medium'}],
+                                                                           6)],
+          [(0, 0, 4, 4), (4, 0, 2, 2)])
+    check('columns', (columns_for(360), columns_for(360, True), columns_for(640), columns_for(640, True)),
+          (6, 8, 10, 14))
+    check('next size', [NEXT_SIZE[s] for s in ('medium', 'small', 'wide', 'large')],
+          ['small', 'wide', 'large', 'medium'])
+    # Live data
+    with tempfile.TemporaryDirectory() as tmp:
+        hp = os.path.join(tmp, 'history.json')
+        with open(hp, 'w') as f:
+            json.dump([{'missed': True, 'start': 50}, {'missed': True, 'start': 150}, {'incoming': True,
+                                                                                         'start': 160}], f)
+        check('missed', (missed_calls(hp, 0), missed_calls(hp, 100), missed_calls(hp + 'x', 0)), (2, 1, 0))
+        mp = os.path.join(tmp, 'messages.db')
+        db = sqlite3.connect(mp)
+        db.execute('CREATE TABLE messages (id INTEGER PRIMARY KEY, key TEXT, number TEXT, text TEXT, time REAL, '
+                   'incoming INTEGER, state TEXT, read INTEGER)')
+        db.executemany('INSERT INTO messages (number, text, time, incoming, read) VALUES (?, ?, ?, ?, ?)',
+                       [('1', 'old', 1, 1, 1), ('2', 'hi', 5, 1, 0), ('3', 'yo', 9, 1, 0), ('4', 'out', 10, 0, 0)])
+        db.commit()
+        db.close()
+        n, newest = unread_messages(mp)
+        check('unread', (n, newest['number'], newest['text']), (2, '3', 'yo'))
+        check('unread none', unread_messages(mp + 'x'), (0, None))
+        bp = os.path.join(tmp, 'history.db')
+        db = sqlite3.connect(bp)
+        db.execute('CREATE TABLE visits (id INTEGER PRIMARY KEY, url TEXT, title TEXT, time REAL)')
+        db.executemany('INSERT INTO visits (url, title, time) VALUES (?, ?, ?)',
+                       [('https://a.org/x', 'A', 1), ('https://www.b.org/y', '', 2)])
+        db.commit()
+        db.close()
+        check('last page', last_page(bp), {'url': 'https://www.b.org/y', 'title': 'b.org', 'host': 'b.org'})
+        pics = os.path.join(tmp, 'Pictures')
+        os.makedirs(os.path.join(pics, 'Camera', 'deep', 'deeper'))
+        for i, name in enumerate(('a.jpg', 'Camera/b.PNG', 'Camera/deep/c.jpg', 'Camera/deep/deeper/d.jpg',
+                                  'notes.txt')):
+            p = os.path.join(pics, name)
+            open(p, 'w').close()
+            os.utime(p, (100 + i, 100 + i))
+        check('pictures', [os.path.basename(p) for p in pictures(pics)], ['c.jpg', 'b.PNG', 'a.jpg'])
+        ps = os.path.join(tmp, 'ps')
+        for n_, typ, cap, st in (('AC', 'Mains', None, None), ('bat', 'Battery', '57', 'Charging')):
+            os.makedirs(os.path.join(ps, n_))
+            with open(os.path.join(ps, n_, 'type'), 'w') as f:
+                f.write(typ + '\n')
+            if cap:
+                with open(os.path.join(ps, n_, 'capacity'), 'w') as f:
+                    f.write(cap + '\n')
+                with open(os.path.join(ps, n_, 'status'), 'w') as f:
+                    f.write(st + '\n')
+        check('battery', battery(ps), {'percent': 57, 'charging': True})
+        check('no battery', battery(os.path.join(tmp, 'none')), {'percent': -1, 'charging': False})
+        wp = os.path.join(tmp, 'wireless')
+        with open(wp, 'w') as f:
+            f.write('Inter-| sta-|   Quality        |   Discarded packets\n face | tus | link level noise |\n'
+                    ' wlan0: 0000   54.  -56.  -256        0      0      0      0      0        0\n')
+        check('wifi', (wifi_bars(wp), wifi_bars(wp + 'x')), (3, -1))
+    # Windows to apps
+    wins = [{'wid': 1, 'desktop': '', 'cls': ['dolphin', 'dolphin']},
+            {'wid': 2, 'desktop': 'lumia-phone', 'cls': ['lumia-phone', 'Lumia-phone']},
+            {'wid': 3, 'desktop': '', 'cls': ['Navigator', 'firefox']}]
+    check('match kde', (match_window({'id': 'org.kde.dolphin', 'exec': 'dolphin %u'}, wins) or {}).get('wid'), 1)
+    check('match desktop file', (match_window({'id': 'lumia-phone', 'exec': '/usr/local/bin/lumia-phone'},
+                                              wins) or {}).get('wid'), 2)
+    check('match class', (match_window({'id': 'firefox', 'exec': 'firefox %u', 'wmclass': 'firefox'}, wins)
+                          or {}).get('wid'), 3)
+    check('match none', match_window({'id': 'org.kde.kate', 'exec': 'kate'}, wins), None)
+    wins.append({'wid': 4, 'desktop': '', 'cls': ['systemsettings', 'systemsettings']})
+    check('match settings', (match_window({'id': 'systemsettings', 'exec': 'systemsettings'}, wins) or {}).get('wid'),
+          4)
+    check('match kcm', match_window({'id': 'kcm_clock', 'exec': 'systemsettings kcm_clock'}, wins), None)
+    # Notifications
+    check('plain text', plain_text('<b>Anna</b> &amp; Ben<br/>see <a href="x">this</a>  now\n\n'),
+          'Anna & Ben\nsee this now')
+    n = Notes()
+    a, rep = n.add('Messaging', 0, 'dialog-messages', 'Anna', 'Hi', ['default', 'Open', 'reply', 'Reply'],
+                   {'desktop-entry': 'lumia-messaging', 'urgency': 2}, -1, 100.0)
+    check('notify', (a['id'], rep, a['default'], a['actions'], a['urgency'], a['desktop']),
+          (1, False, True, [{'key': 'reply', 'label': 'Reply'}], 2, 'lumia-messaging'))
+    b, _ = n.add('KMail', 0, 'file:///tmp/m.png', 'Mail', '', [], {}, 5000, 101.0)
+    check('file icon', b['icon'], '/tmp/m.png')
+    c, rep = n.add('Messaging', 1, '', 'Anna (2)', 'Hi again', [], {'desktop-entry': 'lumia-messaging'}, -1, 102.0)
+    check('replace keeps id', (c['id'], rep, [x['id'] for x in n.items]), (1, True, [1, 2]))
+    t, _ = n.add('NetworkManager', 0, '', 'Connected', '', [], {'transient': True}, -1, 103.0)
+    check('transient not kept', (t['id'], len(n.items)), (3, 2))
+    n.add('Messaging', 0, '', 'Ben', 'Yo', [], {'desktop-entry': 'lumia-messaging'}, -1, 104.0)
+    check('groups', [(g['key'], [i['summary'] for i in g['items']]) for g in n.groups()],
+          [('lumia-messaging', ['Ben', 'Anna (2)']), ('KMail', ['Mail'])])
+    check('remove', (n.remove(2)['app'], n.remove(2), len(n.items)), ('KMail', None, 2))
+    check('ago', (ago(100, 130), ago(100, 100 + 600)), ('now', '10 min'))
+    # Quick actions
+    check('quick actions', [q[0] for q in QUICK_ACTIONS[:PINNED_QUICK]],
+          ['settings', 'wifi', 'bluetooth', 'brightness'])
+    check('brightness steps', [brightness_next(c_, 255) for c_ in (204, 255, 10, 64, 128)], [255, 64, 64, 128, 191])
+    check('nm', nm_state('enabled:enabled:missing:enabled\n', 'wifi:connected:Pixel_1290\nwifi-p2p:disconnected:\n'),
+          (True, True, 'Pixel_1290'))
+    check('nm off', nm_state('enabled:disabled:missing:disabled', 'wifi:unavailable:\n'), (False, False, ''))
+    # Plasma's parts
+    check('escape', unit_escape('pamac-tray-plasma'), 'pamac\\x2dtray\\x2dplasma')
+    check('units to stop', plasma_units_to_stop(['plasma-plasmashell.service', 'plasma-kwin_x11.service',
+                                                 'app-org.moson.matray@autostart.service',
+                                                 'app-firewall\\x2dapplet@autostart.service',
+                                                 'app-lumia\\x2dosk@autostart.service']),
+          ['plasma-plasmashell.service', 'app-firewall\\x2dapplet@autostart.service',
+           'app-org.moson.matray@autostart.service'])
+    for f in fails:
+        print('FAIL ' + f)
+    print('selftest: %d checks failed' % len(fails))
+    return 1 if fails else 0
+
+
+# ---------------------------------------------------------------- the Qt side
+
+def make_backends_for(kind):
+    """kind: 'shell' (the running shell) or 'test' (the test run's window, demo data, nothing launched)."""
+
+    def make_backends(lumia, log, args):
+        from PyQt5.QtCore import (QFileSystemWatcher, QObject, QProcess, QProcessEnvironment, QTimer, pyqtProperty,
+                                  pyqtSignal, pyqtSlot)
+        from PyQt5.QtGui import QGuiApplication
+
+        test = kind == 'test'
+        data = lumia_apps.data_dir(APP)
+        home = ORIG_ENV.get('HOME', os.path.expanduser('~'))
+
+        def store(name, default):
+            return lumia_apps.JsonStore(None if test else os.path.join(data, name), default)
+
+        class Apps(QObject):
+            """The installed apps (desktop entries), read again when their folders change."""
+            changed = pyqtSignal()
+
+            def __init__(self):
+                super().__init__()
+                self.dirs = app_dirs()
+                self.langs = locale_names()
+                self.entries = {}
+                self.seen = store('apps-seen.json', {})
+                self._all, self._recent, self._letters = [], [], []
+                self.t_scan = 0.0
+                self.watch = QFileSystemWatcher(self)
+                self.watch.directoryChanged.connect(lambda _p: self.later.start())
+                self.later = QTimer(self)
+                self.later.setSingleShot(True)
+                self.later.setInterval(1500)        # pamac writes several files; read once they are there
+                self.later.timeout.connect(lambda: self.rescan('folder changed'))
+                self.rescan('start')
+
+            def rescan(self, why):
+                t0 = time.monotonic()
+                found = scan(self.dirs, langs=self.langs)
+                found.pop(APP, None)                # "Start screen" itself: the Desktop pseudo-app stands in
+                found[DESKTOP_TILE] = {'id': DESKTOP_TILE, 'name': 'Desktop', 'generic': 'Plasma desktop',
+                                       'comment': '', 'icon': 'computer', 'exec': '', 'keywords': ['plasma',
+                                                                                                    'desktop mode'],
+                                       'categories': [], 'wmclass': '', 'terminal': False}
+                new = note_seen(self.seen.data, sorted(found), time.time())
+                if new and not test:
+                    self.seen.save()
+                elif not os.path.exists(os.path.join(data, 'apps-seen.json')) and not test:
+                    self.seen.save()
+                added = sorted(set(found) - set(self.entries)) if self.entries else []
+                removed = sorted(set(self.entries) - set(found)) if self.entries else []
+                self.entries = found
+                self.t_scan = time.monotonic()
+                watched = set(self.watch.directories())
+                for d in self.dirs:
+                    for root, subdirs, _files in os.walk(d):
+                        if root not in watched:
+                            self.watch.addPath(root)
+                self.rebuild()
+                log('apps: %d (%s, %.2f s)%s%s' % (len(found), why, time.monotonic() - t0,
+                                                   ', new: %s' % ' '.join(added) if added else '',
+                                                   ', gone: %s' % ' '.join(removed) if removed else ''))
+                self.changed.emit()
+
+            def item(self, e):
+                return {'id': e['id'], 'name': e['name'], 'icon': e.get('icon', ''),
+                        'glyph': GLYPHS.get(e['id'], ''), 'letter': letter_of(e['name']),
+                        'generic': e.get('generic', '')}
+
+            def rebuild(self):
+                ents = sorted(self.entries.values(), key=lambda e: sort_key(e['name']))
+                self._all = [self.item(e) for e in ents]
+                for i, a in enumerate(self._all):
+                    a['first'] = i == 0 or self._all[i - 1]['letter'] != a['letter']
+                cleared = (self.seen.data.get('__cleared__') or 0) if isinstance(self.seen.data, dict) else 0
+                seen = {k: v for k, v in self.seen.data.items() if k in self.entries}
+                self._recent = [self.item(self.entries[i]) for i in recent_ids(seen, time.time(), cleared)]
+                if test and not self._recent:       # the test run shows the section with three apps
+                    self._recent = self._all[:4]
+                self._letters = sorted({a['letter'] for a in self._all}, key=lambda c: (c != '#', c))
+
+            @pyqtProperty('QVariantList', notify=changed)
+            def all(self):
+                return self._all
+
+            @pyqtProperty('QVariantList', notify=changed)
+            def recent(self):
+                return self._recent
+
+            @pyqtProperty('QVariantList', notify=changed)
+            def letters(self):
+                return self._letters
+
+            @pyqtSlot(str, result='QVariantList')
+            def search(self, text):
+                return [self.item(e) for e in search_apps(list(self.entries.values()), text)]
+
+            @pyqtSlot(str, result='QVariant')
+            def entry(self, did):
+                e = self.entries.get(did)
+                return self.item(e) if e else None
+
+            @pyqtSlot()
+            def clearRecent(self):
+                self.seen.data['__cleared__'] = time.time()
+                self.seen.save()
+                self.rebuild()
+                self.changed.emit()
+
+            def fresh(self):
+                if time.monotonic() - self.t_scan > 120:
+                    self.rescan('shown')
+
+        class Tiles(QObject):
+            """The pinned tiles (tiles.json: [{'id', 'size'}]), in order."""
+            changed = pyqtSignal()
+
+            def __init__(self, apps_):
+                super().__init__()
+                self.apps = apps_
+                self.st = store('tiles.json', {})
+                if not isinstance(self.st.data.get('tiles'), list):
+                    self.st.data = {'version': 1, 'tiles': default_tiles(set(apps_.entries))}
+                    self.save('default layout from the FFU')
+                self.rev = 0
+                apps_.changed.connect(self.bump)
+
+            @property
+            def tiles(self):
+                return self.st.data['tiles']
+
+            def save(self, why):
+                self.st.save()
+                log('tiles: %s (%s)' % (why, ', '.join('%s %s' % (t['id'], t['size']) for t in self.tiles)))
+
+            def bump(self):
+                self.rev += 1
+                self.changed.emit()
+
+            @pyqtProperty(int, notify=changed)
+            def revision(self):
+                return self.rev
+
+            def visible(self):
+                """(index in tiles.json, tile) of the tiles whose app is installed."""
+                return [(i, t) for i, t in enumerate(self.tiles) if t.get('id') in self.apps.entries]
+
+            @pyqtSlot(int, int, result='QVariantList')
+            def layout(self, cols, _rev=0):
+                vis = self.visible()
+                out = []
+                for (i, t), p in zip(vis, pack([t for _, t in vis], max(2, cols))):
+                    e = self.apps.entries[t['id']]
+                    out.append(dict(p, index=i, id=t['id'], size=t['size'], name=e['name'], icon=e.get('icon', ''),
+                                    glyph=GLYPHS.get(t['id'], ''), live=LIVE.get(t['id'], '')))
+                return out
+
+            @pyqtSlot(str, result=bool)
+            def isPinned(self, did):
+                return any(t.get('id') == did for t in self.tiles)
+
+            @pyqtSlot(str)
+            def pin(self, did):
+                if did in self.apps.entries and not self.isPinned(did):
+                    self.tiles.append({'id': did, 'size': 'medium'})
+                    self.save('pinned %s' % did)
+                    self.bump()
+
+            @pyqtSlot(str)
+            def unpinId(self, did):
+                for i, t in enumerate(self.tiles):
+                    if t.get('id') == did:
+                        self.unpin(i)
+                        return
+
+            @pyqtSlot(int)
+            def unpin(self, i):
+                if 0 <= i < len(self.tiles):
+                    t = self.tiles.pop(i)
+                    self.save('unpinned %s' % t.get('id'))
+                    self.bump()
+
+            @pyqtSlot(int, result=str)
+            def resize(self, i):
+                if not 0 <= i < len(self.tiles):
+                    return ''
+                t = self.tiles[i]
+                t['size'] = NEXT_SIZE.get(t.get('size'), 'medium')
+                self.save('resized %s' % t.get('id'))
+                self.bump()
+                return t['size']
+
+            @pyqtSlot(int, int)
+            def move(self, i, j):
+                if i == j or not 0 <= i < len(self.tiles) or not 0 <= j < len(self.tiles):
+                    return
+                t = self.tiles.pop(i)
+                self.tiles.insert(j, t)
+                self.save('moved %s to %d' % (t.get('id'), j))
+                self.bump()
+
+        class Live(QObject):
+            """What the live tiles show, read every 30 s while Start is in front, and the status bar's battery and
+            Wi-Fi."""
+            changed = pyqtSignal()
+            statusChanged = pyqtSignal()
+
+            def __init__(self):
+                super().__init__()
+                self.seen = store('seen.json', {})
+                self.book = lumia_apps.ContactBook()
+                self.d = {'missed': 0, 'unread': 0, 'message': None, 'people': [], 'photos': [], 'page': None}
+                self.status = {'battery': -1, 'charging': False, 'wifi': -1}
+                self.timer = QTimer(self)
+                self.timer.setInterval(30000)
+                self.timer.timeout.connect(self.refresh)
+                self.timer.start()
+                self.refresh()
+
+            def opened(self, did):
+                if did in ('lumia-phone', 'lumia-messaging') and not test:
+                    self.seen.data[did] = time.time()
+                    self.seen.save()
+                    QTimer.singleShot(2000, self.refresh)
+
+            @pyqtSlot()
+            def refresh(self):
+                b = battery()
+                st = {'battery': b['percent'], 'charging': b['charging'], 'wifi': wifi_bars()}
+                if st != self.status:
+                    self.status = st
+                    self.statusChanged.emit()
+                if test:
+                    d = {'missed': 2, 'unread': 3, 'message': {'name': 'Anna Lee', 'text': 'See you at eight?'},
+                         'people': ['Anna Lee', 'Ben Okafor', 'Chloé Martin', 'Dev Patel', 'Emma Stone',
+                                    'Femi Ade', 'Grace Mwila', 'Hiro Sato', 'Ines Silva'],
+                         'photos': [], 'page': {'title': 'Lumia 950 XL - Wikipedia', 'host': 'en.wikipedia.org',
+                                                'url': ''}}
+                else:
+                    share = os.path.join(home, '.local/share')
+                    n, newest = unread_messages(os.path.join(share, 'lumia-messaging', 'messages.db'))
+                    msg = None
+                    if newest:
+                        name, _kind = self.book.name_for(newest['number'])
+                        msg = {'name': name or newest['number'], 'text': newest['text'][:120]}
+                    d = {'missed': missed_calls(os.path.join(share, 'lumia-phone', 'history.json'),
+                                                self.seen.data.get('lumia-phone', 0)),
+                         'unread': n, 'message': msg,
+                         'people': [c['name'] for c in self.book.load()][:60],
+                         'photos': pictures(os.path.join(home, 'Pictures')),
+                         'page': last_page(os.path.join(share, 'lumia-browser', 'history.db'))}
+                if d != self.d:
+                    self.d = d
+                    self.changed.emit()
+
+            @pyqtProperty(int, notify=changed)
+            def missed(self):
+                return self.d['missed']
+
+            @pyqtProperty(int, notify=changed)
+            def unread(self):
+                return self.d['unread']
+
+            @pyqtProperty('QVariant', notify=changed)
+            def message(self):
+                return self.d['message']
+
+            @pyqtProperty('QVariantList', notify=changed)
+            def people(self):
+                return self.d['people']
+
+            @pyqtProperty('QVariantList', notify=changed)
+            def photos(self):
+                return self.d['photos']
+
+            @pyqtProperty('QVariant', notify=changed)
+            def page(self):
+                return self.d['page']
+
+            @pyqtProperty(int, notify=statusChanged)
+            def battery(self):
+                return self.status['battery']
+
+            @pyqtProperty(bool, notify=statusChanged)
+            def charging(self):
+                return self.status['charging']
+
+            @pyqtProperty(int, notify=statusChanged)
+            def wifi(self):
+                return self.status['wifi']
+
+        IFACE = 'org.freedesktop.Notifications'
+
+        def dbus_module():
+            """dbus-python on Qt's event loop (the phone's python-dbus has the PyQt5 main loop), or None."""
+            try:
+                import dbus as dbus_
+                import dbus.service                 # noqa: F401
+                from dbus.mainloop.pyqt5 import DBusQtMainLoop
+            except ImportError as e:
+                log('D-Bus: no dbus-python with the PyQt5 main loop (%s)' % e)
+                return None
+            DBusQtMainLoop(set_as_default=True)
+            return dbus_
+
+        dbus = None if test else dbus_module()
+
+        def note_server(bus, owner):
+            """org.freedesktop.Notifications (the Desktop Notifications spec 1.2) at /org/freedesktop/Notifications."""
+            import dbus.service as svc
+
+            def hint(v):
+                if isinstance(v, dbus.Boolean):
+                    return bool(v)
+                if isinstance(v, int):
+                    return int(v)
+                return str(v)
+
+            class Server(svc.Object):
+                @svc.method(IFACE, in_signature='susssasa{sv}i', out_signature='u')
+                def Notify(self, app, replaces, icon, summary, body, actions, hints, timeout):
+                    keep = {str(k): hint(v) for k, v in hints.items()
+                            if str(k) in ('desktop-entry', 'urgency', 'transient', 'resident', 'image-path',
+                                          'image_path')}
+                    try:
+                        return owner.notify(str(app), int(replaces), str(icon), str(summary), str(body),
+                                            [str(a) for a in actions], keep, int(timeout))
+                    except Exception as e:
+                        log('notification from %s not taken: %s' % (app, e))
+                        return 0
+
+                @svc.method(IFACE, in_signature='u', out_signature='')
+                def CloseNotification(self, nid):
+                    owner.close(int(nid), 3)
+
+                @svc.method(IFACE, in_signature='', out_signature='as')
+                def GetCapabilities(self):
+                    return ['body', 'body-markup', 'actions', 'persistence', 'icon-static']
+
+                @svc.method(IFACE, in_signature='', out_signature='ssss')
+                def GetServerInformation(self):
+                    return ('Windows Mobile shell', 'lumia', '1.0', '1.2')
+
+                @svc.signal(IFACE, signature='uu')
+                def NotificationClosed(self, nid, reason):
+                    pass
+
+                @svc.signal(IFACE, signature='us')
+                def ActionInvoked(self, nid, key):
+                    pass
+
+            return Server(bus, '/org/freedesktop/Notifications')
+
+        class Notifications(QObject):
+            """The desktop's notification server once Plasma's desktop lets the name go (it asks for the name queued
+            behind plasmashell, without letting anyone take it back), the toast at the top and the Action Center's
+            list (Notes). lumia-glance reads the same Notify calls off the bus."""
+            changed = pyqtSignal()
+            toastChanged = pyqtSignal()
+            stateChanged = pyqtSignal()
+
+            def __init__(self, apps_):
+                super().__init__()
+                self.apps = apps_
+                self.shell = None
+                self.notes = Notes()
+                self.st = store('notifications.json', {'quiet': False})
+                self._toast = None
+                self._state = 'off'
+                self.server = self.bus = None
+                self.timers = {}
+                self.toast_timer = QTimer(self)
+                self.toast_timer.setSingleShot(True)
+                self.toast_timer.timeout.connect(lambda: self.end_toast('its time is up'))
+                if test:
+                    self.demo()
+                elif dbus:
+                    self.serve()
+                else:
+                    log('notifications: Plasma stays the notification server (no dbus-python)')
+
+            def serve(self):
+                try:
+                    self.bus = dbus.SessionBus()
+                    self.server = note_server(self.bus, self)
+                    for sig, fn in (('NameAcquired', self.on_acquired), ('NameLost', self.on_lost)):
+                        self.bus.add_signal_receiver(fn, signal_name=sig, dbus_interface='org.freedesktop.DBus',
+                                                     path='/org/freedesktop/DBus')
+                    r = int(self.bus.request_name(IFACE, 0))     # queued; not to be replaced
+                except Exception as e:
+                    log('notifications: %s: Plasma stays the notification server' % e)
+                    self.server = None
+                    return
+                self.set_state({1: 'ours', 2: 'queued', 4: 'ours'}.get(r, 'off'), 'asked for the name (reply %d)' % r)
+
+            def on_acquired(self, name):
+                if str(name) == IFACE:
+                    self.set_state('ours', 'the name came to the shell')
+
+            def on_lost(self, name):
+                if str(name) == IFACE:
+                    self.set_state('off', 'the name was lost')
+
+            def set_state(self, st, why):
+                if st != self._state:
+                    self._state = st
+                    log('notifications: %s (%s)' % ({'ours': 'the shell is the notification server',
+                                                      'queued': 'waiting for Plasma\'s desktop to let the name go',
+                                                      'off': 'not the notification server'}[st], why))
+                    self.stateChanged.emit()
+
+            @pyqtProperty(str, notify=stateChanged)
+            def state(self):
+                return self._state
+
+            def demo(self):
+                now = time.time()
+                for app, desk, summ, body, dt in (
+                        ('Messaging', 'lumia-messaging', 'Anna Lee', 'See you at eight?', 60),
+                        ('Messaging', 'lumia-messaging', 'Ben Okafor', 'The photos from Saturday are up', 1500),
+                        ('Software updates', 'org.manjaro.pamac.manager', 'Updates available',
+                         '3 packages can be updated', 7200)):
+                    self.notes.add(app, 0, '', summ, body, ['default', 'Open'], {'desktop-entry': desk}, -1, now - dt)
+                self.notes.items.sort(key=lambda it: -it['time'])
+
+            # ---- the D-Bus side
+            def notify(self, app, replaces, icon, summary, body, actions, hints, timeout):
+                it, replaced = self.notes.add(app, replaces, icon, summary, body, actions, hints, timeout, time.time())
+                nid = it['id']
+                log('notification %d from %s%s: %s' % (nid, app or '?', ' (replaces)' if replaced else '',
+                                                      it['summary'][:60]))
+                old = self.timers.pop(nid, None)
+                if old:
+                    old.stop()
+                if timeout > 0 or it['transient']:
+                    t = QTimer(self)
+                    t.setSingleShot(True)
+                    t.setInterval(timeout if timeout > 0 else TOAST_S * 1000 + 500)
+                    t.timeout.connect(lambda n=nid: self.close(n, 1))
+                    t.start()
+                    self.timers[nid] = t
+                shown = self._toast is not None and self._toast['id'] == nid
+                if (not replaced or shown) and not (self.quiet and it['urgency'] < 2) and \
+                        not (self.shell and self.shell.ac_open):
+                    self.show_toast(it)
+                if not it['transient']:
+                    self.changed.emit()
+                return nid
+
+            def close(self, nid, reason):
+                t = self.timers.pop(nid, None)
+                if t:
+                    t.stop()
+                it = self.notes.remove(nid)
+                was = self._toast is not None and self._toast['id'] == nid
+                if was:
+                    self.end_toast('closed (reason %d)' % reason)
+                if (it or was or t) and self.server:
+                    self.server.NotificationClosed(dbus.UInt32(nid), dbus.UInt32(reason))
+                if it:
+                    self.changed.emit()
+
+            # ---- what QML shows
+            def entry_of(self, it):
+                e = self.apps.entries.get(it.get('desktop') or '')
+                if not e and it.get('app'):
+                    e = next((x for x in self.apps.entries.values() if x['name'] == it['app']), None)
+                return e
+
+            def view(self, it, now):
+                e = self.entry_of(it)
+                icon, glyph = it['icon'], ''
+                if not icon and e:
+                    icon, glyph = e.get('icon', ''), GLYPHS.get(e['id'], '')
+                if not icon and not glyph:
+                    glyph = 'notifications,preferences-desktop-notification-bell'
+                return {'id': it['id'], 'app': e['name'] if e else (it['app'] or 'Notification'),
+                        'summary': it['summary'], 'body': it['body'], 'actions': it['actions'],
+                        'ago': ago(it['time'], now),
+                        'icon': icon, 'glyph': glyph}
+
+            @pyqtProperty('QVariantList', notify=changed)
+            def groups(self):
+                now = time.time()
+                out = []
+                for g in self.notes.groups():
+                    items = [self.view(it, now) for it in g['items']]
+                    out.append({'key': g['key'], 'app': items[0]['app'], 'icon': items[0]['icon'],
+                                'glyph': items[0]['glyph'], 'items': items})
+                return out
+
+            @pyqtProperty(int, notify=changed)
+            def count(self):
+                return len(self.notes.items)
+
+            @pyqtProperty('QVariant', notify=toastChanged)
+            def toast(self):
+                return self._toast
+
+            @pyqtProperty(bool, notify=stateChanged)
+            def quiet(self):
+                return bool(self.st.data.get('quiet'))
+
+            @pyqtSlot(bool)
+            def setQuiet(self, on):
+                self.st.data['quiet'] = bool(on)
+                self.st.save()
+                log('notifications: quiet hours %s' % ('on: no toasts' if on else 'off'))
+                self.stateChanged.emit()
+
+            def touch(self):
+                """The Action Center opens: the times are read again."""
+                self.changed.emit()
+
+            def show_toast(self, it):
+                self._toast = self.view(it, time.time())
+                self._toast.update(urgency=it['urgency'], default=it['default'], resident=it['resident'],
+                                   desktop=it['desktop'])
+                self.toast_timer.start(10000 if it['urgency'] >= 2 else TOAST_S * 1000)
+                self.toastChanged.emit()
+
+            def end_toast(self, why):
+                if self._toast is not None:
+                    self._toast = None
+                    self.toast_timer.stop()
+                    self.toastChanged.emit()
+
+            # ---- what the user does
+            def act(self, nid, key):
+                """A tap (KEY "default") or an action button: ActionInvoked, or the app opened when the notification
+                has no default action; then it is closed unless resident."""
+                it = self.notes.find(nid) or (self._toast if self._toast and self._toast['id'] == nid else None)
+                if it is None:
+                    return
+                full = self.notes.find(nid) or it
+                how = 'no action'
+                if key != 'default' or full.get('default'):
+                    if self.server:
+                        self.server.ActionInvoked(dbus.UInt32(nid), key)
+                    how = 'action %s' % key
+                else:
+                    e = self.entry_of(full or it)
+                    if e and self.shell:
+                        self.shell.launch(e['id'])
+                        how = 'opened %s' % e['id']
+                log('notification %d: %s' % (nid, how))
+                if self.shell:
+                    self.shell.closeActionCenter()
+                if not full.get('resident'):
+                    self.close(nid, 2)
+                else:
+                    self.end_toast('used')
+
+            @pyqtSlot(int)
+            def activate(self, nid):
+                self.act(nid, 'default')
+
+            @pyqtSlot(int, str)
+            def invoke(self, nid, key):
+                self.act(nid, key)
+
+            @pyqtSlot(int)
+            def dismiss(self, nid):
+                log('notification %d dismissed' % nid)
+                self.close(nid, 2)
+
+            @pyqtSlot()
+            def clearAll(self):
+                ids = [it['id'] for it in self.notes.items]
+                log('notifications: clear all (%d)' % len(ids))
+                for nid in ids:
+                    self.close(nid, 2)
+
+            @pyqtSlot()
+            def toastTapped(self):
+                if self._toast:
+                    self.act(self._toast['id'], 'default')
+
+            @pyqtSlot()
+            def dismissToast(self):
+                self.end_toast('flicked away')          # it stays in the Action Center
+
+            @pyqtSlot()
+            def demoToast(self):
+                if self.notes.items:
+                    self.show_toast(self.notes.items[0])
+
+        class Quick(QObject):
+            """The Action Center's quick actions (QUICK_ACTIONS): Wi-Fi and airplane mode through NetworkManager
+            (nmcli), Bluetooth through BlueZ (the adapter's Powered), brightness through PowerDevil, the rotation
+            lock for lumia-rotate (a marker), quiet hours for the toasts. Read when the Action Center opens and every
+            4 s while it shows."""
+            changed = pyqtSignal()
+
+            def __init__(self, notes_):
+                super().__init__()
+                self.notes = notes_
+                self.shell = None
+                self.st = store('quick.json', {'rotationLock': False, 'airplane': None})
+                self.s = {'wifi': None, 'wwan': None, 'net': '', 'bt': None, 'bt_path': '', 'bright': None,
+                          'bright_max': None}
+                self.procs = set()
+                self.sysbus = None
+                self.said = set()
+                self.poll = QTimer(self)
+                self.poll.setInterval(4000)
+                self.poll.timeout.connect(self.refresh)
+                notes_.stateChanged.connect(self.changed)
+                if test:
+                    self.s.update(wifi=True, wwan=False, net='Home', bt=False, bt_path='/x', bright=204,
+                                  bright_max=255)
+                else:
+                    (write_marker if self.st.data.get('rotationLock') else drop_marker)(ROTATION_LOCK)
+                    self.refresh()
+
+            def once(self, what, msg):
+                if what not in self.said:
+                    self.said.add(what)
+                    log(msg)
+
+            def set(self, **kw):
+                if any(self.s.get(k) != v for k, v in kw.items()):
+                    self.s.update(kw)
+                    self.changed.emit()
+
+            def run(self, argv, done=None):
+                p = QProcess(self)
+                self.procs.add(p)
+
+                def fin(rc, _status):
+                    out = bytes(p.readAllStandardOutput()).decode('utf-8', 'replace')
+                    err = bytes(p.readAllStandardError()).decode('utf-8', 'replace').strip()
+                    self.procs.discard(p)
+                    p.deleteLater()
+                    if rc != 0:
+                        log('quick: %s: exit %d %s' % (' '.join(argv), rc, err[:200]))
+                    if done:
+                        done(rc, out)
+
+                def failed(e):
+                    if e == QProcess.FailedToStart:
+                        self.procs.discard(p)
+                        p.deleteLater()
+                        self.once(argv[0], 'quick: %s did not start' % argv[0])
+                        if done:
+                            done(-1, '')
+
+                p.finished.connect(fin)
+                p.errorOccurred.connect(failed)
+                p.start(argv[0], argv[1:])
+
+            @pyqtSlot()
+            def refresh(self):
+                if test:
+                    return
+                outs = {}
+
+                def got(which, rc, out):
+                    outs[which] = (rc, out)
+                    if len(outs) == 2:
+                        if outs['radio'][0] != 0:
+                            self.set(wifi=None, wwan=None, net='')
+                        else:
+                            wifi, wwan, net = nm_state(outs['radio'][1], outs['dev'][1])
+                            self.set(wifi=wifi, wwan=wwan, net=net)
+
+                self.run(['nmcli', '-t', 'radio'], lambda rc, out: got('radio', rc, out))
+                self.run(['nmcli', '-t', '-f', 'TYPE,STATE,CONNECTION', 'device'], lambda rc, out: got('dev', rc, out))
+                self.read_bt()
+                self.read_brightness()
+
+            def system_bus(self):
+                if self.sysbus is None and dbus:
+                    try:
+                        self.sysbus = dbus.SystemBus()
+                    except Exception as e:
+                        log('quick: no system bus (%s): no Bluetooth' % e)
+                        self.sysbus = False
+                return self.sysbus or None
+
+            def read_bt(self):
+                bus = self.system_bus()
+                if not bus:
+                    return
+
+                def ok(objs):
+                    path, powered = '', None
+                    for p, ifs in objs.items():
+                        a = ifs.get('org.bluez.Adapter1')
+                        if a is not None:
+                            path, powered = str(p), bool(a.get('Powered', False))
+                            break
+                    if not path:
+                        self.once('noadapter', 'quick: BlueZ has no adapter')
+                    self.set(bt=powered, bt_path=path)
+
+                def err(e):
+                    self.once('bluez', 'quick: BlueZ: %s' % e)
+                    self.set(bt=None, bt_path='')
+
+                try:
+                    om = dbus.Interface(bus.get_object('org.bluez', '/', introspect=False),
+                                        'org.freedesktop.DBus.ObjectManager')
+                    om.GetManagedObjects(reply_handler=ok, error_handler=err)
+                except Exception as e:
+                    err(e)
+
+            def set_bt(self, on):
+                bus, path = self.system_bus(), self.s['bt_path']
+                if not (bus and path):
+                    return
+                try:
+                    props = dbus.Interface(bus.get_object('org.bluez', path, introspect=False),
+                                           'org.freedesktop.DBus.Properties')
+                    props.Set('org.bluez.Adapter1', 'Powered', dbus.Boolean(on),
+                              reply_handler=lambda: (log('quick: Bluetooth %s' % ('on' if on else 'off')),
+                                                     self.read_bt()),
+                              error_handler=lambda e: (log('quick: Bluetooth not switched: %s' % e), self.read_bt()))
+                    self.set(bt=on)
+                except Exception as e:
+                    log('quick: Bluetooth not switched: %s' % e)
+
+            def brightness_iface(self):
+                if not dbus:
+                    return None
+                try:
+                    bus = self.notes.bus or dbus.SessionBus()
+                    return dbus.Interface(bus.get_object('org.kde.Solid.PowerManagement',
+                                                         '/org/kde/Solid/PowerManagement/Actions/BrightnessControl',
+                                                         introspect=False),
+                                          'org.kde.Solid.PowerManagement.Actions.BrightnessControl')
+                except Exception as e:
+                    self.once('bright', 'quick: no brightness control (%s)' % e)
+                    return None
+
+            def read_brightness(self):
+                i = self.brightness_iface()
+                if not i:
+                    return
+
+                def err(e):
+                    self.once('brighterr', 'quick: brightness not read: %s' % e)
+                    self.set(bright=None, bright_max=None)
+
+                def got_max(m):
+                    i.brightness(reply_handler=lambda b: self.set(bright=int(b), bright_max=int(m)), error_handler=err)
+
+                i.brightnessMax(reply_handler=got_max, error_handler=err)
+
+            def set_brightness(self, v):
+                i = self.brightness_iface()
+                if not i:
+                    return
+
+                def loud(e):
+                    i.setBrightness(dbus.Int32(v), reply_handler=lambda: None,
+                                    error_handler=lambda e2: log('quick: brightness not set: %s' % e2))
+
+                i.setBrightnessSilent(dbus.Int32(v), reply_handler=lambda: None, error_handler=loud)
+                self.set(bright=v)
+                log('quick: brightness %d of %d' % (v, self.s['bright_max'] or 0))
+
+            def airplane(self, on):
+                if on:
+                    self.st.data['airplane'] = {'wifi': bool(self.s['wifi']), 'wwan': bool(self.s['wwan']),
+                                                'bt': bool(self.s['bt'])}
+                    self.run(['nmcli', 'radio', 'all', 'off'], lambda rc, out: self.refresh())
+                    if self.s['bt']:
+                        self.set_bt(False)
+                else:
+                    was = self.st.data.get('airplane') or {}
+                    self.st.data['airplane'] = None
+                    for r in ('wifi', 'wwan'):
+                        if was.get(r, r == 'wifi'):
+                            self.run(['nmcli', 'radio', r, 'on'], lambda rc, out: self.refresh())
+                    if was.get('bt'):
+                        self.set_bt(True)
+                self.st.save()
+                log('quick: airplane mode %s' % ('on' if on else 'off'))
+                self.changed.emit()
+
+            @pyqtProperty('QVariantList', notify=changed)
+            def items(self):
+                out = []
+                for key, title, glyph, _hold in QUICK_ACTIONS:
+                    on, label, avail = False, title, True
+                    if key == 'wifi':
+                        on, avail = bool(self.s['wifi']), self.s['wifi'] is not None
+                        label = self.s['net'] if on and self.s['net'] else title
+                    elif key == 'bluetooth':
+                        on, avail = bool(self.s['bt']), self.s['bt'] is not None
+                    elif key == 'brightness':
+                        avail = bool(self.s['bright_max']) and self.s['bright'] is not None
+                        if avail:
+                            label = '%d%%' % round(self.s['bright'] * 100.0 / self.s['bright_max'])
+                    elif key == 'airplane':
+                        on = bool(self.st.data.get('airplane'))
+                    elif key == 'rotation':
+                        on = bool(self.st.data.get('rotationLock'))
+                        glyph = 'rotation-locked-portrait' if on else 'rotation-allowed'
+                    elif key == 'quiet':
+                        on = self.notes.quiet
+                    out.append({'key': key, 'title': title, 'label': label, 'glyph': glyph, 'on': on,
+                                'available': avail})
+                return out
+
+            @pyqtProperty(int, constant=True)
+            def pinned(self):
+                return PINNED_QUICK
+
+            @pyqtSlot(str)
+            def toggle(self, key):
+                log('quick: %s tapped' % key)
+                if test:
+                    if key == 'wifi':
+                        self.set(wifi=not self.s['wifi'])
+                    elif key == 'bluetooth':
+                        self.set(bt=not self.s['bt'])
+                    elif key == 'brightness':
+                        self.set(bright=brightness_next(self.s['bright'], self.s['bright_max']))
+                    elif key == 'quiet':
+                        self.notes.setQuiet(not self.notes.quiet)
+                    elif key in ('airplane', 'rotation'):
+                        k = 'airplane' if key == 'airplane' else 'rotationLock'
+                        self.st.data[k] = None if self.st.data.get(k) else True
+                        self.changed.emit()
+                    return
+                if key == 'settings':
+                    if self.shell:
+                        self.shell.closeActionCenter()
+                        self.shell.launch_argv(['systemsettings5'], 'All settings')
+                elif key == 'wifi' and self.s['wifi'] is not None:
+                    on = not self.s['wifi']
+                    self.run(['nmcli', 'radio', 'wifi', 'on' if on else 'off'], lambda rc, out: self.refresh())
+                    self.set(wifi=on, net='' if not on else self.s['net'])
+                elif key == 'bluetooth' and self.s['bt'] is not None:
+                    self.set_bt(not self.s['bt'])
+                elif key == 'brightness' and self.s['bright_max']:
+                    self.set_brightness(brightness_next(self.s['bright'], self.s['bright_max']))
+                elif key == 'airplane':
+                    self.airplane(not self.st.data.get('airplane'))
+                elif key == 'rotation':
+                    on = not self.st.data.get('rotationLock')
+                    self.st.data['rotationLock'] = on
+                    self.st.save()
+                    (write_marker if on else drop_marker)(ROTATION_LOCK)
+                    log('quick: rotation lock %s' % ('on' if on else 'off'))
+                    self.changed.emit()
+                elif key == 'quiet':
+                    self.notes.setQuiet(not self.notes.quiet)
+
+            @pyqtSlot(str)
+            def hold(self, key):
+                for k, title, _glyph, argv in QUICK_ACTIONS:
+                    if k == key:
+                        log('quick: %s held: %s' % (key, ' '.join(argv)))
+                        if self.shell and not test:
+                            self.shell.closeActionCenter()
+                            self.shell.launch_argv(argv, title)
+
+            def shown(self, on):
+                if on:
+                    self.refresh()
+                    self.poll.start()
+                else:
+                    self.poll.stop()
+
+        class Shell(QObject):
+            """The windows, the navigation bar's keys, launching, the task switcher and Desktop mode."""
+            modeChanged = pyqtSignal()
+            settingsChanged = pyqtSignal()
+            switcherChanged = pyqtSignal()
+            home = pyqtSignal(bool)                 # Start came to the front (True: it already was: go to the top)
+            backInStart = pyqtSignal()              # Back while Start is in front: close what is open
+            openSearch = pyqtSignal()
+            openApps = pyqtSignal()
+            actionCenter = pyqtSignal(str)          # open the Action Center: "quick" or "full"; "" closes it
+            desktopChanged = pyqtSignal()
+
+            def __init__(self, apps_, tiles_, live_, notes_, quick_):
+                super().__init__()
+                self.apps, self.tiles, self.live, self.notes, self.quick = apps_, tiles_, live_, notes_, quick_
+                notes_.shell = quick_.shell = self
+                self._mode = 'start'
+                self._switcher = False
+                self._windows = []
+                self.start_win = self.nav_win = self.switch_win = self.status_win = self.ac_win = None
+                self.toast_win = None
+                self.ac_open = False
+                self.upright = None
+                self.x11 = None
+                self.settings = store('settings.json', {})
+                self.env = QProcessEnvironment()
+                for k, v in ORIG_ENV.items():
+                    self.env.insert(k, v)
+                self.strut_timer = QTimer(self)
+                self.strut_timer.setSingleShot(True)
+                self.strut_timer.setInterval(300)
+                self.strut_timer.timeout.connect(self.set_strut)
+                # Plasma's desktop: stopped while the shell is in front (PLASMA_UNITS, TRAY_APPS); self.held: the
+                # units the shell stopped (also in the PLASMA_OFF marker, for a restarted shell).
+                self.held = None
+                self.plasma_ok = True               # False after the notification name did not come: Plasma stays
+                self.off_timer = QTimer(self)
+                self.off_timer.setSingleShot(True)
+                self.off_timer.timeout.connect(self.plasma_off)
+                self.name_timer = QTimer(self)
+                self.name_timer.setSingleShot(True)
+                self.name_timer.setInterval(NAME_WAIT_S * 1000)
+                self.name_timer.timeout.connect(self.name_check)
+                self._desktopWait = False
+                self.desk_timer = QTimer(self)
+                self.desk_timer.setInterval(500)
+                self.desk_timer.timeout.connect(self.desktop_poll)
+                self.desk_t0 = 0.0
+                self.check_steps = []
+                if not test:
+                    try:
+                        self.x11 = X11()
+                    except OSError as e:
+                        log('X11: %s (no window management)' % e)
+                    self.plasma_init()
+                notes_.toastChanged.connect(self.on_toast)
+                lumia.message.connect(self.on_message)
+
+            # ---- properties
+            @pyqtProperty(str, notify=modeChanged)
+            def mode(self):
+                return self._mode
+
+            @pyqtProperty(bool, notify=settingsChanged)
+            def moreTiles(self):
+                return bool(self.settings.data.get('moreTiles', False))
+
+            @pyqtSlot(bool)
+            def setMoreTiles(self, on):
+                self.settings.data['moreTiles'] = bool(on)
+                self.settings.save()
+                log('settings: more tiles %s' % on)
+                self.settingsChanged.emit()
+
+            @pyqtProperty(int, constant=True)
+            def navHeight(self):
+                return NAV_HEIGHT
+
+            @pyqtProperty(int, constant=True)
+            def statusHeight(self):
+                return STATUS_HEIGHT
+
+            @pyqtProperty(bool, notify=desktopChanged)
+            def desktopStarting(self):
+                return self._desktopWait
+
+            @pyqtProperty(bool, constant=True)
+            def testRun(self):
+                return test
+
+            @pyqtProperty(bool, notify=switcherChanged)
+            def switcherOpen(self):
+                return self._switcher
+
+            @pyqtProperty('QVariantList', notify=switcherChanged)
+            def windows(self):
+                return self._windows
+
+            @pyqtSlot(int, int, result=int)
+            def columns(self, width, _rev=0):
+                return columns_for(width, self.moreTiles)
+
+            # ---- windows
+            @pyqtSlot(QObject, QObject, QObject, QObject, QObject, QObject)
+            def attach(self, start, nav, switcher, status, action, toast):
+                self.start_win, self.nav_win, self.switch_win = start, nav, switcher
+                self.status_win, self.ac_win, self.toast_win = status, action, toast
+                for w in (nav, status):
+                    for sig in (w.yChanged, w.heightChanged, w.widthChanged):
+                        sig.connect(lambda _v: self.strut_timer.start())
+                # The Action Center shows the app under it while it is pulled down: its window has an alpha channel
+                # (asked before Qt creates it; the other windows stay opaque).
+                fmt = action.requestedFormat()
+                fmt.setAlphaBufferSize(8)
+                action.setFormat(fmt)
+                start.activeChanged.connect(self.on_active)
+                start.visibleChanged.connect(lambda _v: self.update_upright())
+                QTimer.singleShot(0, lambda: self.show_shell('start'))
+
+            def show_dock(self, win, name):
+                win.setProperty('_q_xcb_wm_window_type', 0x4)     # Qt's xcb plugin: _NET_WM_WINDOW_TYPE_DOCK at create
+                win.create()
+                if self.x11:
+                    log('%s: %s' % (name, self.x11.make_dock(int(win.winId()))))
+                win.show()
+                self.strut_timer.start()
+
+            def show_nav(self):
+                self.show_dock(self.nav_win, 'navigation bar')
+                self.show_dock(self.status_win, 'status bar')
+
+            def set_strut(self):
+                if not self.x11:
+                    return
+                for win, name in ((self.nav_win, 'navigation bar'), (self.status_win, 'status bar')):
+                    if not (win and win.isVisible()):
+                        continue
+                    g = win.geometry()
+                    scr = win.screen().geometry()
+                    dpr = win.devicePixelRatio()
+                    x0, x1 = int(round(g.x() * dpr)), int(round((g.x() + g.width()) * dpr)) - 1
+                    if win is self.nav_win:
+                        px = int(round((scr.y() + scr.height() - g.y()) * dpr))
+                        self.x11.set_bottom_strut(int(win.winId()), px, x0, x1)
+                        log('%s: strut %d px at the bottom (x %d-%d)' % (name, px, x0, x1))
+                    else:
+                        px = int(round((g.y() + g.height() - scr.y()) * dpr))
+                        self.x11.set_top_strut(int(win.winId()), px, x0, x1)
+                        log('%s: strut %d px at the top (x %d-%d)' % (name, px, x0, x1))
+
+            def show_shell(self, why):
+                self._mode = 'start'
+                self.modeChanged.emit()
+                self.show_nav()
+                self.start_win.showMaximized()
+                QTimer.singleShot(400, self.settle_start)
+                self.apps.fresh()
+                log('start mode (%s)' % why)
+                self.update_upright()
+                self.plasma_off_later(PLASMA_OFF_BOOT_S if why == 'start' else PLASMA_OFF_BACK_S)
+
+            def settle_start(self):
+                if not self.x11:
+                    return
+                wid = int(self.start_win.winId())
+                self.x11.add_state(wid, '_NET_WM_STATE_SKIP_TASKBAR', '_NET_WM_STATE_SKIP_PAGER')
+                self.x11.activate(wid)
+                self.start_win.raise_()
+
+            def on_active(self):
+                if self.start_win.isActive():
+                    self.live.refresh()
+                    self.apps.fresh()
+                self.update_upright()
+
+            def update_upright(self):
+                """The shell is portrait only (as Windows 10 Mobile's Start on phones): while Start, the Action Center
+                or the switcher is in front, lumia-rotate keeps the screen upright; apps turn as before."""
+                if test or self.start_win is None:
+                    return
+                start_front = self._mode == 'start' and self.start_win.isVisible() and self.start_win.isActive()
+                up = bool(start_front or self.ac_open or self._switcher)
+                if up != self.upright:
+                    self.upright = up
+                    (write_marker if up else drop_marker)(UPRIGHT)
+
+            @pyqtSlot()
+            def desktopMode(self):
+                self.hideSwitcher()
+                self.closeActionCenter()
+                if self.held and not test:
+                    # Plasma's desktop was stopped: start it and keep Start up until its desktop window is there.
+                    self.off_timer.stop()
+                    self.plasma_on('the Desktop tile')
+                    self._desktopWait = True
+                    self.desktopChanged.emit()
+                    self.desk_t0 = time.monotonic()
+                    self.desk_timer.start()
+                    return
+                self.finish_desktop('')
+
+            def desktop_poll(self):
+                waited = time.monotonic() - self.desk_t0
+                if self.x11 and self.x11.has_desktop_window():
+                    self.finish_desktop('Plasma\'s desktop came after %.1f s' % waited)
+                elif waited > 40:
+                    self.finish_desktop('no desktop window after %.0f s' % waited)
+
+            def finish_desktop(self, why):
+                self.desk_timer.stop()
+                if self._desktopWait:
+                    self._desktopWait = False
+                    self.desktopChanged.emit()
+                self.off_timer.stop()
+                self.start_win.hide()
+                self.nav_win.hide()
+                if self.status_win is not None:
+                    self.status_win.hide()
+                if self.x11:
+                    self.x11.flush()
+                self._mode = 'desktop'
+                self.modeChanged.emit()
+                self.update_upright()
+                log('desktop mode%s: Start and the bars hidden; "Start screen" in the menu brings them back'
+                    % (' (%s)' % why if why else ''))
+
+            def bring_start(self):
+                """Start to the front; True if it already was."""
+                if test or self.start_win is None:
+                    return True
+                if self._desktopWait:
+                    return True
+                if self._mode != 'start':
+                    self.show_shell('back from the desktop')
+                    return False
+                was = self.start_win.isActive() and self.start_win.isVisible()
+                if not self.start_win.isVisible():
+                    self.start_win.showMaximized()
+                if self.x11:
+                    self.x11.activate(int(self.start_win.winId()))
+                self.start_win.raise_()
+                self.start_win.requestActivate()
+                return was
+
+            # ---- Plasma's desktop while the shell is in front
+            def plasma_init(self):
+                """A marker from an earlier shell (this one restarted after a crash): keep its list if Plasma's desktop
+                is still stopped, drop it if it runs."""
+                drop_marker(UPRIGHT)
+                held = read_marker(PLASMA_OFF)
+                if held is None:
+                    return
+                try:
+                    units = [u for u in json.loads(held) if isinstance(u, str)]
+                except ValueError:
+                    units = []
+                if self.unit_active('plasma-plasmashell.service') or not units:
+                    drop_marker(PLASMA_OFF)
+                else:
+                    self.held = units
+                    log('plasma: stopped by the shell before it restarted (%s)' % ' '.join(units))
+
+            def systemctl(self, *args, timeout=10):
+                try:
+                    r = subprocess.run(['systemctl', '--user'] + list(args), capture_output=True, text=True,
+                                       timeout=timeout, env=ORIG_ENV)
+                    return r.returncode, r.stdout
+                except (OSError, subprocess.SubprocessError) as e:
+                    return -1, str(e)
+
+            def unit_active(self, unit):
+                return self.systemctl('is-active', unit)[1].strip() == 'active'
+
+            def plasma_off_later(self, delay_s):
+                if test or self.held or not self.plasma_ok:
+                    return
+                if not self.settings.data.get('plasmaOff', True):
+                    log('plasma: kept running (settings.json plasmaOff false)')
+                    return
+                if self.notes.state == 'off':
+                    log('plasma: kept running: the shell is not in line for the notification service')
+                    return
+                self.off_timer.start(int(delay_s * 1000))
+
+            def plasma_off(self):
+                if self._mode != 'start' or self.held or test:
+                    return
+                rc, out = self.systemctl('list-units', '--type=service', '--state=active', '--no-legend', '--plain')
+                units = plasma_units_to_stop([ln.split()[0] for ln in out.splitlines() if ln.split()]) if rc == 0 \
+                    else []
+                if 'plasma-plasmashell.service' not in units:
+                    log('plasma: plasmashell is not running (%s): nothing to stop'
+                        % ('listed' if rc == 0 else out[:80]))
+                    return
+                write_marker(PLASMA_OFF, json.dumps(units))
+                rc, out = self.systemctl('stop', '--no-block', *units)
+                self.held = units
+                log('plasma: stopped while the shell is in front: %s (rc %d)' % (' '.join(units), rc))
+                if self.notes.state != 'ours':
+                    self.name_timer.start()
+
+            def name_check(self):
+                if self.held and self.notes.state != 'ours':
+                    log('plasma: the notification service did not come to the shell in %d s: Plasma\'s desktop starts '
+                        'again and stays' % NAME_WAIT_S)
+                    self.plasma_ok = False
+                    self.plasma_on('no notification service')
+
+            def plasma_on(self, why):
+                if not self.held:
+                    return
+                units, self.held = self.held, None
+                self.name_timer.stop()
+                rc, out = self.systemctl('start', '--no-block', *units)
+                drop_marker(PLASMA_OFF)
+                log('plasma: started again (%s): %s (rc %d)' % (why, ' '.join(units), rc))
+
+            # ---- the Action Center and the toasts
+            @pyqtSlot(bool)
+            def setActionCenter(self, on):
+                """The Action Center's QML: it shows (pulled down) or is closed."""
+                if on == self.ac_open:
+                    return
+                self.ac_open = on
+                if on:
+                    self.hideSwitcher()
+                    self.notes.end_toast('the Action Center opened')
+                    self.notes.touch()
+                    if self.ac_win is not None and not test:
+                        self.ac_win.show()
+                        self.ac_win.raise_()
+                elif self.ac_win is not None and not test:
+                    self.ac_win.hide()
+                self.quick.shown(on)
+                self.update_upright()
+                log('action center %s' % ('open' if on else 'closed'))
+
+            @pyqtSlot()
+            def closeActionCenter(self):
+                if self.ac_open:
+                    self.actionCenter.emit('')
+
+            def on_toast(self):
+                if test or self.toast_win is None:
+                    return
+                if self.notes.toast is not None and self._mode in ('start', 'desktop'):
+                    self.toast_win.show()
+                    self.toast_win.raise_()
+                else:
+                    self.toast_win.hide()
+
+            @pyqtSlot(list, str)
+            def launch_argv(self, argv, name):
+                """A command of the shell's own (a settings page): started as launch() starts an app."""
+                if test or not argv:
+                    log('launch %s (test run: not started)' % ' '.join(argv))
+                    return
+                full = list(argv)
+                if self.scopes_work():
+                    unit = 'app-%s-%d' % (re.sub(r'[^A-Za-z0-9_.-]', '_', argv[0])[:40], int(time.time() * 1000) %
+                                          100000000)
+                    full = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '--slice=app.slice',
+                            '--unit=' + unit, '--description=' + name, '--'] + full
+                p = QProcess()
+                p.setProgram(full[0])
+                p.setArguments(full[1:])
+                p.setWorkingDirectory(home)
+                p.setProcessEnvironment(self.env)
+                ok, pid = p.startDetached()
+                log('launch %s: %s (pid %s%s)' % (name, ' '.join(argv), pid, '' if ok else ', FAILED'))
+
+            # ---- the navigation bar
+            @pyqtSlot()
+            def startPressed(self):
+                self.hideSwitcher()
+                self.closeActionCenter()
+                was = self.bring_start()
+                self.home.emit(was)
+
+            @pyqtSlot()
+            def backPressed(self):
+                if self.ac_open:
+                    self.closeActionCenter()
+                    return
+                if self._switcher:
+                    self.hideSwitcher()
+                    return
+                if test or (self.start_win.isActive() and self.start_win.isVisible()):
+                    self.backInStart.emit()
+                    return
+                ok = self.x11.key(XF86_BACK) if self.x11 else False
+                log('back: XF86Back to the app in front (%s)' % ('sent' if ok else 'no XTest or no keycode'))
+
+            @pyqtSlot()
+            def backHeld(self):
+                self.showSwitcher()
+
+            @pyqtSlot()
+            def searchPressed(self):
+                self.hideSwitcher()
+                self.closeActionCenter()
+                self.bring_start()
+                self.openSearch.emit()
+
+            # ---- launching
+            def scopes_work(self):
+                """Can apps get their own systemd scope (the user's service manager answers)? Asked once: if not, apps
+                start as plain processes (they then end with the shell's autostart unit)."""
+                if getattr(self, '_scopes', None) is None:
+                    ok = False
+                    if shutil.which('systemd-run'):
+                        try:
+                            probe = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '--', 'true']
+                            ok = subprocess.run(probe, env=ORIG_ENV, timeout=10, stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.DEVNULL).returncode == 0
+                        except (OSError, subprocess.SubprocessError):
+                            ok = False
+                    self._scopes = ok
+                    log('launch: apps get their own systemd scope: %s' % ('yes' if ok else 'NO (plain processes)'))
+                return self._scopes
+
+            @pyqtSlot(str, result=bool)
+            def launch(self, did):
+                if did == DESKTOP_TILE:
+                    if test:
+                        log('launch: Desktop (test run: not switched)')
+                    else:
+                        self.desktopMode()
+                    return True
+                e = self.apps.entries.get(did)
+                if not e:
+                    log('launch %s: not installed' % did)
+                    return False
+                self.live.opened(did)
+                if test:
+                    log('launch %s: %s (test run: not started)' % (did, exec_argv(e)))
+                    return True
+                if self.x11:
+                    w = match_window(e, self.x11.windows(os.getpid()))
+                    if w:
+                        self.x11.activate(w['wid'])
+                        log('launch %s: its window %#x to the front' % (did, w['wid']))
+                        return True
+                argv = exec_argv(e)
+                if not argv:
+                    return False
+                unit = 'app-%s-%d' % (re.sub(r'[^A-Za-z0-9_.-]', '_', did)[:60], int(time.time() * 1000) % 100000000)
+                full = argv
+                if self.scopes_work():
+                    full = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '--slice=app.slice',
+                            '--unit=' + unit, '--description=' + e['name'], '--'] + argv
+                p = QProcess()
+                p.setProgram(full[0])
+                p.setArguments(full[1:])
+                wd = e.get('path') or home
+                p.setWorkingDirectory(wd if os.path.isdir(wd) else home)
+                p.setProcessEnvironment(self.env)
+                ok, pid = p.startDetached()
+                log('launch %s: %s (pid %s%s)' % (did, ' '.join(argv)[:120], pid, '' if ok else ', FAILED'))
+                return bool(ok)
+
+            # ---- the task switcher
+            def refresh_windows(self):
+                if test:
+                    self._windows = [{'wid': 1, 'title': 'Conversations', 'id': 'lumia-messaging',
+                                      'name': 'Messaging', 'icon': 'dialog-messages',
+                                      'glyph': GLYPHS['lumia-messaging']},
+                                     {'wid': 2, 'title': 'Home - Dolphin', 'id': 'org.kde.dolphin', 'name': 'Files',
+                                      'icon': 'system-file-manager', 'glyph': GLYPHS['org.kde.dolphin']},
+                                     {'wid': 3, 'title': 'Lumia 950 XL - Wikipedia', 'id': 'lumia-browser',
+                                      'name': 'Browser', 'icon': 'internet-web-browser',
+                                      'glyph': GLYPHS['lumia-browser']}]
+                    return
+                out = []
+                wins = self.x11.windows(os.getpid()) if self.x11 else []
+                for w in wins:
+                    item = {'wid': w['wid'], 'title': w['title'], 'id': '', 'name': w['cls'][-1] if w['cls'] else '',
+                            'icon': (w['cls'][0].lower() if w['cls'] else 'application-x-executable'), 'glyph': ''}
+                    for e in self.apps.entries.values():
+                        if e['id'] != DESKTOP_TILE and match_window(e, [w]):
+                            item.update(id=e['id'], name=e['name'], icon=e.get('icon', ''),
+                                        glyph=GLYPHS.get(e['id'], ''))
+                            break
+                    out.append(item)
+                self._windows = out
+
+            @pyqtSlot()
+            def showSwitcher(self):
+                self.refresh_windows()
+                self._switcher = True
+                if self.switch_win is not None and not test:
+                    self.switch_win.show()
+                    self.switch_win.raise_()
+                self.switcherChanged.emit()
+                self.update_upright()
+                log('task switcher: %d windows' % len(self._windows))
+
+            @pyqtSlot()
+            def hideSwitcher(self):
+                if not self._switcher:
+                    return
+                self._switcher = False
+                if self.switch_win is not None and not test:
+                    self.switch_win.hide()
+                self.switcherChanged.emit()
+                self.update_upright()
+
+            @pyqtSlot(int)
+            def activateWindow(self, wid):
+                self.hideSwitcher()
+                if self.x11 and wid:
+                    self.x11.activate(wid)
+                log('task switcher: window %#x to the front' % wid)
+
+            @pyqtSlot(int)
+            def closeWindow(self, wid):
+                if self.x11 and wid:
+                    self.x11.close(wid)
+                self._windows = [w for w in self._windows if w['wid'] != wid]
+                self.switcherChanged.emit()
+                log('task switcher: asked window %#x to close' % wid)
+
+            # ---- a later start of lumia-start
+            def on_message(self, raw):
+                try:
+                    words = json.loads(raw)
+                except ValueError:
+                    words = []
+                cmd = words[0] if words else 'show'
+                log('told: %s' % cmd)
+                if cmd == 'desktop':
+                    self.desktopMode()
+                elif cmd == 'search':
+                    self.searchPressed()
+                elif cmd == 'check':
+                    self.check()
+                else:
+                    self.startPressed()
+
+            # ---- the test boot's check of the real shell (lumia-apps-test runs "lumia-start check")
+            def check(self):
+                self.check_steps = [('start', lambda: self.startPressed(), 2500),
+                                    ('toast', self.check_notify, 2000),
+                                    ('actioncenter', lambda: self.actionCenter.emit('full'), 2500),
+                                    ('apps', lambda: (self.closeActionCenter(), self.openApps.emit()), 2000),
+                                    ('switcher', lambda: self.showSwitcher(), 2000),
+                                    ('desktop', lambda: (self.hideSwitcher(), self.desktopMode()), 3000),
+                                    ('back', lambda: self.startPressed(), 4000)]
+                self.check_i = 0
+                self.check_next()
+
+            def check_notify(self):
+                ok = QProcess.startDetached('notify-send', ['-a', 'lumia-start check', '-i', 'dialog-information',
+                                                            'Test notification',
+                                                            'lumia-start check: the shell shows this as a toast'])
+                log('check: notify-send %s; notification service: %s' % ('started' if ok else 'did not start',
+                                                                         self.notes.state))
+
+            def check_wait(self, name, wait, t0):
+                if self._desktopWait and time.monotonic() - t0 < 45:
+                    QTimer.singleShot(500, lambda: self.check_wait(name, wait, t0))
+                    return
+                QTimer.singleShot(wait, lambda: self.check_shot(name))
+
+            def check_next(self):
+                if self.check_i >= len(self.check_steps):
+                    self.hideSwitcher()
+                    self.startPressed()
+                    self.home.emit(True)
+                    try:
+                        with open(os.path.join(lumia_apps.TEST_DIR, 'start-check.done'), 'w') as f:
+                            f.write('%d\n' % len(self.check_steps))
+                    except OSError as e:
+                        log('check: %s' % e)
+                    log('check: done')
+                    return
+                name, act, wait = self.check_steps[self.check_i]
+                self.check_i += 1
+                act()
+                self.check_wait(name, wait, time.monotonic())
+
+            def check_shot(self, name):
+                if self.x11:
+                    log('check %s: work area %s; Start %s; bar %s; active %#x (Start %#x)' % (
+                        name, self.x11.work_area(), self.x11.describe(int(self.start_win.winId())),
+                        self.x11.describe(int(self.nav_win.winId())), self.x11.active(),
+                        int(self.start_win.winId())))
+                    log('check %s: status bar %s; plasmashell %s, held by the shell: %s; notifications %s, %d held, '
+                        'toast %s; action center %s; markers %s' % (
+                            name, self.x11.describe(int(self.status_win.winId())),
+                            'active' if self.unit_active('plasma-plasmashell.service') else 'not active',
+                            ' '.join(self.held) if self.held else 'nothing', self.notes.state, self.notes.count,
+                            (self.notes.toast or {}).get('summary', 'none'), 'open' if self.ac_open else 'closed',
+                            ' '.join(sorted(os.listdir(RUN_DIR))) if os.path.isdir(RUN_DIR) else 'none'))
+                try:
+                    img = QGuiApplication.primaryScreen().grabWindow(0).toImage()
+                    if self.ac_open and self.ac_win is not None and self.ac_win.isVisible():
+                        # The X server's grab of the screen leaves out the Action Center's window: a 32-bit (alpha)
+                        # window inside the 24-bit root (test boot 75e501dc). Its own render goes on top instead.
+                        from PyQt5.QtGui import QPainter
+                        over = self.ac_win.grabWindow()
+                        img.setDevicePixelRatio(1)
+                        over.setDevicePixelRatio(1)
+                        dpr = self.ac_win.devicePixelRatio()
+                        p = QPainter(img)
+                        p.drawImage(int(self.ac_win.x() * dpr), int(self.ac_win.y() * dpr), over)
+                        p.end()
+                    if img.width() > 800:
+                        from PyQt5.QtCore import Qt
+                        img = img.scaledToWidth(img.width() // 2, Qt.SmoothTransformation)
+                    os.makedirs(lumia_apps.TEST_DIR, exist_ok=True)
+                    path = os.path.join(lumia_apps.TEST_DIR, 'start-check-%02d-%s.jpg' % (self.check_i, name))
+                    log('check %s: screen %s %s' % (name, os.path.basename(path), img.save(path, 'JPG', 85)))
+                except Exception as e:
+                    log('check %s: screenshot failed: %s' % (name, e))
+                QTimer.singleShot(300, self.check_next)
+
+        apps = Apps()
+        tiles = Tiles(apps)
+        live = Live()
+        notes = Notifications(apps)
+        quick = Quick(notes)
+        shell = Shell(apps, tiles, live, notes, quick)
+        return {'apps': apps, 'tiles': tiles, 'live': live, 'notes': notes, 'quick': quick, 'shell': shell}
+
+    return make_backends
+
+
+def main(argv):
+    if '--selftest' in argv:
+        return selftest()
+    if '--session' in argv:
+        return session_main(argv)
+    words = [a for a in argv[1:] if not a.startswith('--')]
+    test = '--test-run' in argv or os.environ.get('LUMIA_APPS_TEST_RUN') == '1'
+    if not test and words and words[0] in ('desktop', 'check'):
+        done = os.path.join(lumia_apps.TEST_DIR, 'start-check.done') if words[0] == 'check' else None
+        if done:
+            try:
+                os.remove(done)
+            except OSError:
+                pass
+        return 0 if tell_running(words[:1], done, timeout=150) else 1
+    faulthandler.enable()                   # a crash prints the Python stack to stderr (the journal, the test log)
+    kind = 'test' if test else 'shell'
+    qml = os.path.join(QML_DIR, 'main.qml' if test else 'shell.qml')
+    return lumia_apps.run(APP, qml, make_backends_for(kind), TEST_STEPS, argv, icon='start-here-kde',
+                          show=test, exit_now=True, log_name='lumia-start-test' if test else None)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

@@ -236,7 +236,12 @@ ApplicationWindow {
 
     WebEngineProfile {
         id: normalProfile
+        // offTheRecord must be said: a WebEngineProfile made in QML starts off the record, and a storageName set
+        // afterwards doesn't change that (Qt 5.15). Without it no cookie reached the disk and every sign-in was
+        // gone at the next start (2026-12-25: the profile folder held only databases-off-the-record).
+        offTheRecord: false
         storageName: "lumia-browser"
+        persistentCookiesPolicy: WebEngineProfile.AllowPersistentCookies
         persistentStoragePath: browser.profileDir
         cachePath: browser.cacheDir
         onDownloadRequested: function (download) { win.startDownload(download, false) }
@@ -255,6 +260,8 @@ ApplicationWindow {
     Connections {
         target: browser
         function onOpenRequested(text) {
+            if (win.visibility === Window.Minimized || win.visibility === Window.Hidden)
+                win.showMaximized()
             win.raise()
             win.requestActivate()
             win.open(text)
@@ -265,6 +272,8 @@ ApplicationWindow {
         baseUA = normalProfile.httpUserAgent
         applyUA()
         lumia.note("engine: " + baseUA)
+        lumia.note("profile: off the record " + normalProfile.offTheRecord + ", cookies policy "
+                   + normalProfile.persistentCookiesPolicy + ", storage " + normalProfile.persistentStoragePath)
         var s = browser.session
         if (s.tabs && s.tabs.length) {
             for (var i = 0; i < s.tabs.length; i++)
@@ -347,7 +356,9 @@ ApplicationWindow {
                     }
                     TapArea {
                         anchors.fill: parent
-                        onTapped: { win.stopEditing(); win.current.load(modelData.url) }
+                        // stopEditing() empties this list and destroys this row: take what's needed first
+                        // (it logged "win is not defined" and loaded nothing, 2026-12-25).
+                        onTapped: { var w = win, u = modelData.url; w.stopEditing(); w.current.load(u) }
                     }
                 }
                 }
@@ -575,20 +586,40 @@ ApplicationWindow {
     readonly property string probeScript: "JSON.stringify({width: innerWidth, height: innerHeight, " +
         "scale: devicePixelRatio, touch: 'ontouchstart' in window, points: navigator.maxTouchPoints, " +
         "webgl: !!document.createElement('canvas').getContext('webgl'), ua: navigator.userAgent})"
+    // Every window state change goes to the log: minimizing ended the browser on the phone (2026-12-25, a
+    // segfault with YouTube open), and the log shows what came just before.
+    onVisibilityChanged: console.log("window: " + ["hidden", "auto", "windowed", "minimized", "maximized",
+                                                   "full screen"][visibility] + " (" + visibility + ")")
+    Timer {                     // the test run's "minimize" step: back after 2.5 s, before its screenshot
+        id: restoreTimer
+        interval: 2500
+        onTriggered: { win.showMaximized(); win.raise(); win.requestActivate() }
+    }
     readonly property string testPage: "<!DOCTYPE html><html><head><meta name='viewport' " +
         "content='width=device-width, initial-scale=1'><title>Browser test page</title><style>" +
         "body{font-family:sans-serif;margin:16px;line-height:1.4}h1{font-size:26px;font-weight:300}" +
         "input{font-size:16px;width:90%}</style></head><body><h1>Browser test page</h1><p id='o'></p>" +
         "<p>A Lumia 950 on Linux. Find on page looks for the word Lumia here, and Lumia here.</p>" +
         "<p><input placeholder='A text box'></p><p><a href='https://example.org/'>A link</a></p>" +
+        "<canvas id='c' width='300' height='90'></canvas><br><video id='v' width='300' height='90' muted " +
+        "playsinline></video>" +
         "<script>document.getElementById('o').textContent='Width ' + innerWidth + ' px at scale ' + " +
-        "devicePixelRatio + ', touch ' + ('ontouchstart' in window)</script></body></html>"
+        "devicePixelRatio + ', touch ' + ('ontouchstart' in window);" +
+        // a moving canvas, and a video made from it (no file, no download): the minimize step runs over both
+        "var c=document.getElementById('c'),x=c.getContext('2d'),t=0;function f(){t++;" +
+        "x.fillStyle='hsl('+(t%360)+',60%,40%)';x.fillRect(0,0,300,90);x.fillStyle='#fff';" +
+        "x.font='24px sans-serif';x.fillText('frame '+t,16,55);requestAnimationFrame(f)}f();" +
+        "try{var v=document.getElementById('v');v.srcObject=c.captureStream(30);v.play().catch(function(e)" +
+        "{console.log('test page: video '+e)})}catch(e){console.log('test page: video '+e)}" +
+        "document.addEventListener('visibilitychange',function(){console.log('test page: '+" +
+        "document.visibilityState+' at frame '+t)})</script></body></html>"
     function testStep(step) {
         switch (step) {
         case "newtab": break
         // A data: address, not loadHtml(): after loadHtml() WebEngineView.url stays empty (Qt 5.15), so the tab
         // counted as blank and kept its new tab page on top (first browser run on the phone, 2026-12-24).
         case "page": current.load("data:text/html;charset=utf-8," + encodeURIComponent(testPage)); break
+        case "minimize": win.showMinimized(); restoreTimer.start(); break
         case "menu": menu.open = true; break
         case "find": menu.open = false; startFind(); findField.text = "Lumia"; break
         case "favorite": stopFind(); browser.addFavorite(current.address, current.view.title)

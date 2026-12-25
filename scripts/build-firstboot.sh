@@ -59,16 +59,20 @@ install -D -m 644 $K/lumia-osk-boot.service      $W/overlay/etc/systemd/system/l
 install -D -m 644 $K/lumia-osk-autostart.desktop $W/overlay/etc/xdg/autostart/lumia-osk.desktop
 install -D -m 644 $K/lumia-osk.desktop           $W/overlay/usr/local/share/applications/lumia-osk.desktop
 install -D -m 644 $K/lumia-osk-env.sh            $W/overlay/etc/xdg/plasma-workspace/env/lumia-osk.sh   # Qt apps report focus (auto-show)
-# Lumia apps (extras/README.md; 2026-12-24): lumia-browser, lumia-phone, lumia-messaging and lumia-people, our own Qt
-# Quick apps laid out like Windows 10 Mobile's Edge, Phone, Messaging and People (structure and labels read from the
-# FFU), and lumia-apps-boot.service for D:\linux\apps.flag (one test run). Our own code only; no Microsoft file is
-# copied.
+# Lumia apps (extras/README.md; 2026-12-24): lumia-browser, lumia-phone, lumia-messaging, lumia-people and
+# lumia-glance, our own Qt Quick apps laid out like Windows 10 Mobile's Edge, Phone, Messaging, People and Glance
+# screen (structure and labels read from the FFU), and lumia-apps-boot.service for D:\linux\apps.flag (one test run)
+# and noglance.flag. The desktop starts lumia-glance in the background (autostart). Our own code only; no Microsoft
+# file is copied.
+# lumia-start (2026-12-25): the Windows Mobile shell (Start with live tiles, all apps, the navigation bar, the task
+# switcher, a Desktop tile) on top of Plasma. SDDM logs into its session (zzz-lumia-start.conf, read after
+# zz-lumia.conf), whose autostart runs it; D:\linux\nostart.flag keeps it off.
 A=$SRC/extras/apps
 AL=$W/overlay/usr/local/lib/lumia-apps
 install -D -m 644 $A/lumia_apps.py $AL/lumia_apps.py
 install -D -m 644 $A/modem.py      $AL/modem.py
 for f in $A/qml/Metro/*; do install -D -m 644 $f $AL/qml/Metro/$(basename $f); done
-for a in browser phone messaging people; do
+for a in browser phone messaging people glance start; do
     install -D -m 644 $A/$a/lumia-$a $AL/$a/lumia-$a
     for f in $A/$a/qml/*.qml; do install -D -m 644 $f $AL/$a/qml/$(basename $f); done
     install -D -m 644 $A/system/lumia-$a.desktop $W/overlay/usr/local/share/applications/lumia-$a.desktop
@@ -78,6 +82,11 @@ install -D -m 644 $A/system/lumia-apps-log          $W/overlay/usr/local/sbin/lu
 install -D -m 644 $A/system/lumia-apps-boot.service $W/overlay/etc/systemd/system/lumia-apps-boot.service
 install -D -m 644 $A/system/lumia-apps-test         $W/overlay/usr/local/bin/lumia-apps-test
 install -D -m 644 $A/system/lumia-apps-test.desktop $W/overlay/etc/xdg/autostart/lumia-apps-test.desktop
+install -D -m 644 $A/system/lumia-glance-autostart.desktop $W/overlay/etc/xdg/autostart/lumia-glance.desktop
+install -D -m 644 $A/start/qml/icons.js                     $AL/start/qml/icons.js
+install -D -m 644 $A/system/lumia-start-autostart.desktop   $W/overlay/etc/xdg/autostart/lumia-start.desktop
+install -D -m 644 $A/system/lumia-start.xsession.desktop    $W/overlay/usr/share/xsessions/lumia-start.desktop
+install -D -m 644 $A/system/zzz-lumia-start.conf            $W/overlay/etc/sddm.conf.d/zzz-lumia-start.conf
 cd $W/overlay
 find . -type f -exec sed -i 's/\r$//' {} +
 find . -type d -exec chmod 755 {} +
@@ -108,7 +117,7 @@ python3 -I $SRC/extras/tools/qt-names-check.py usr/local/bin/lumia-osk $(echo $M
 ln -sf /etc/systemd/system/lumia-apps-boot.service etc/systemd/system/multi-user.target.wants/
 chmod 755 usr/local/bin/lumia-apps-test
 bash -n usr/local/bin/lumia-apps-test
-for a in browser phone messaging people; do         # the Lumia apps: launchers, logic self-tests, Qt names
+for a in browser phone messaging people glance start; do  # the Lumia apps: launchers, logic self-tests, Qt names
     chmod 755 usr/local/lib/lumia-apps/$a/lumia-$a
     ln -sf ../lib/lumia-apps/$a/lumia-$a usr/local/bin/lumia-$a
     python3 -B usr/local/lib/lumia-apps/$a/lumia-$a --selftest | tee /dev/stderr | grep -q '^selftest: 0 checks failed'

@@ -1,0 +1,1506 @@
+#!/usr/bin/python3
+"""lumia-glance: the glance screen, laid out like Windows 10 Mobile's Glance screen (extras/apps; our own code).
+
+From the phone's FFU: the settings app (MainOS\\PROGRAMS\\CommonFiles\\Xaps\\glancescreen.appx, NokiaCorporation.
+glancescreen 4.1.146, "Glance screen"; its strings read with extras/tools/pri.py) and the service that draws the
+glance (Windows\\System32\\NlpmService.dll, read for its strings only). What the phone does:
+- when the screen goes off, NlpmService draws the time, the date, status icons, notification icons with their
+  counts and one app's details into the panel's own memory and puts the panel in a low-power mode (3-bit colour,
+  only some rows lit); it redraws once a minute, turns itself off while the proximity sensor is covered, and wakes
+  the phone on a (double) tap or the power key;
+- the settings (Software\\OEM\\Nokia\\lpm): Mode (Off, 30 seconds, 15 minutes, Always on), "Always show glance
+  screen when charging", Content (Date, Notification icons, Detailed app status: Off, Title only, Detailed,
+  Background photo), Night mode (Off, Red, Green, Blue, Hide glance screen) with a Start time and an End time.
+None of Microsoft's files is used; the fonts are the image's Noto Sans.
+
+Here, on the X11 desktop, lumia-glance is two programs in one file:
+- lumia-glance (the desktop starts it, /etc/xdg/autostart): stays in the background without a window. When the
+  screen goes off (KDE's idle time: it watches the DSI connector's dpms in sysfs once a second), it puts a black
+  window over everything (override-redirect), lowers the brightness through KDE (PowerDevil's
+  setBrightnessSilent), switches the screen on (xset dpms force on) and keeps KDE from switching it off while the
+  glance shows (PolicyAgent AddInhibition, screen settings). The power key (lumia-powerkey asks it over
+  $XDG_RUNTIME_DIR/lumia-glance/ctl while the screen is on) shows the glance at once, without the panel going
+  dark. A double tap or the power key wakes the phone: the window goes, the brightness comes back, KDE's idle
+  count starts again (xset s reset). After the glance's time it switches the screen off for real (xset dpms force
+  off). The glance moves a little every minute (an OLED panel keeps what stays lit too long).
+  Desktop notifications: dbus-monitor --binary watches the session bus for org.freedesktop.Notifications.Notify
+  calls, their replies (the id) and NotificationClosed signals; Plasma still shows and keeps them as before. The
+  glance shows the ones that came while nobody was using the phone (not those that came while the screen was on
+  and in use: the session's idle time is under 20 s), one icon per app with a count, and the newest in detail.
+  They are dropped once the phone has been in use for 15 s, and when Plasma closes them (dismissed or withdrawn).
+- lumia-glance --settings: the "Glance screen" settings page; a change is told to the running one ("reload").
+The panel's own low-power mode (what NlpmService uses) is not used: the screen stays on, at a low brightness, with
+black (unlit on OLED) around the text.
+Off switch: D:\\linux\\noglance.flag (lumia-apps-boot; it stays until deleted), or Mode Off in the settings.
+Log: ~/.cache/lumia-glance/glance.log (the background one; no notification text in it).
+
+Usage: lumia-glance [--settings] [--demo]
+       lumia-glance --test-run    the settings and glance pages with made-up notifications, screenshots, and one
+                                  real notification sent and closed through Plasma (D:\\linux\\apps.flag boot)
+       lumia-glance --selftest    the logic, without Qt
+"""
+
+import faulthandler
+import glob
+import html
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import struct
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for d in ('/usr/local/lib/lumia-apps', os.path.join(HERE, '..')):
+    if os.path.isfile(os.path.join(d, 'lumia_apps.py')):
+        sys.path.insert(0, d)
+        break
+import lumia_apps                       # noqa: E402
+
+APP = 'lumia-glance'
+QML_DIR = os.path.join(HERE, 'qml')
+if not os.path.isdir(QML_DIR):
+    QML_DIR = '/usr/local/lib/lumia-apps/glance/qml'
+
+MODES = {'off': 0, '30s': 30, '15m': 900, 'always': None}      # seconds the glance shows; None: until woken
+DETAILS = ('off', 'title', 'detailed')
+NIGHTS = ('off', 'red', 'green', 'blue', 'hide')
+NIGHT_COLORS = {'red': '#ff3b30', 'green': '#34e05a', 'blue': '#4a90ff'}
+DEFAULTS = {'mode': '15m', 'charging': False, 'date': True, 'icons': True, 'detail': 'detailed',
+            'night': 'off', 'nightStart': '22:00', 'nightEnd': '07:00', 'doubleTap': True}
+GLANCE_LEVEL = 0.16                     # brightness while the glance shows, of the maximum
+NIGHT_LEVEL = 0.08
+MIN_LEVEL = 3                           # brightness 0 is black on this panel
+AWAKE_CLEAR_S = 15                      # in use this long: the glance's notifications count as seen
+IDLE_SEEN_S = 20                        # a notification that comes while the phone is in use is not kept
+REENTRY = (3, 60)                       # at most 3 glances in 60 s after KDE switched the screen off
+OFF_GRACE_S = 6
+MAX_NOTES = 60
+DESKTOP_DIRS = ('~/.local/share/applications', '/usr/local/share/applications', '/usr/share/applications')
+NOGLANCE = '/run/lumia-apps/noglance'
+POWER_SUPPLY = '/sys/class/power_supply'
+CONNECTORS = '/sys/class/drm/card*-DSI-*/dpms'
+
+TEST_STEPS = [('settings', 1500), ('mode', 1200), ('night', 1200), ('time', 1200), ('glance', 1500),
+              ('glance-title', 1200), ('glance-night', 1200), ('glance-empty', 1200), ('notify', 3000),
+              ('notify-seen', 1500), ('notify-close', 2500), ('notify-closed', 1200), ('settings-end', 1000)]
+
+
+# ---------------------------------------------------------------- D-Bus messages (the wire format, no Qt)
+
+class WireError(ValueError):
+    pass
+
+
+ALIGN = {'y': 1, 'b': 4, 'n': 2, 'q': 2, 'i': 4, 'u': 4, 'x': 8, 't': 8, 'd': 8, 'h': 4, 's': 4, 'o': 4, 'g': 1,
+         'a': 4, '(': 8, '{': 8, 'v': 1}
+FIXED = {'y': 'B', 'b': 'I', 'n': 'h', 'q': 'H', 'i': 'i', 'u': 'I', 'x': 'q', 't': 'Q', 'd': 'd', 'h': 'I'}
+TYPES = {1: 'method_call', 2: 'method_return', 3: 'error', 4: 'signal'}
+FIELDS = {1: 'path', 2: 'interface', 3: 'member', 4: 'error', 5: 'reply_serial', 6: 'destination', 7: 'sender',
+          8: 'signature', 9: 'fds'}
+MAX_PART = 64 << 20
+
+
+def type_end(sig, i):
+    """The index just after the complete type that starts at SIG[I]."""
+    try:
+        c = sig[i]
+        if c == 'a':
+            return type_end(sig, i + 1)
+        if c in '({':
+            close = ')' if c == '(' else '}'
+            j = i + 1
+            while sig[j] != close:
+                j = type_end(sig, j)
+            if j == i + 1:
+                raise WireError('empty struct in %r' % sig)
+            return j + 1
+    except IndexError:
+        raise WireError('signature %r ends early' % sig)
+    if c not in ALIGN:
+        raise WireError('type %r in %r' % (c, sig))
+    return i + 1
+
+
+def split_sig(sig):
+    out, i = [], 0
+    while i < len(sig):
+        j = type_end(sig, i)
+        out.append(sig[i:j])
+        i = j
+    return out
+
+
+class Reader:
+    """Values from a whole message in DATA; positions (and so alignment) count from the message's first byte."""
+
+    def __init__(self, data, endian, pos):
+        self.d, self.e, self.pos = data, endian, pos
+
+    def align(self, n):
+        self.pos = (self.pos + n - 1) // n * n
+
+    def take(self, n):
+        if n < 0 or self.pos + n > len(self.d):
+            raise WireError('message ends early')
+        b = self.d[self.pos:self.pos + n]
+        self.pos += n
+        return b
+
+    def u32(self):
+        return struct.unpack(self.e + 'I', self.take(4))[0]
+
+    def value(self, t):
+        c = t[0]
+        if c not in ALIGN:
+            raise WireError('type %r' % c)
+        self.align(ALIGN[c])
+        if c in FIXED:
+            f = FIXED[c]
+            v = struct.unpack(self.e + f, self.take(struct.calcsize(f)))[0]
+            return bool(v) if c == 'b' else v
+        if c in 'so':
+            n = self.u32()
+            s = self.take(n + 1)
+            return s[:-1].decode('utf-8', 'replace')
+        if c == 'g':
+            n = self.take(1)[0]
+            return self.take(n + 1)[:-1].decode('ascii', 'replace')
+        if c == 'v':
+            sig = self.value('g')
+            if len(split_sig(sig)) != 1:
+                raise WireError('variant signature %r' % sig)
+            return self.value(sig)
+        if c == 'a':
+            n = self.u32()
+            if n > MAX_PART:
+                raise WireError('array of %d bytes' % n)
+            et = t[1:]
+            self.align(ALIGN[et[0]])
+            end = self.pos + n
+            if end > len(self.d):
+                raise WireError('array ends past the message')
+            if et == 'y':
+                return bytes(self.take(n))
+            if et[0] == '{':
+                out = {}
+                while self.pos < end:
+                    k, v = self.value(et)
+                    out[k] = v
+            else:
+                out = []
+                while self.pos < end:
+                    out.append(self.value(et))
+            if self.pos != end:
+                raise WireError('array length')
+            return out
+        return tuple(self.value(p) for p in split_sig(t[1:-1]))      # ( or {
+
+
+def endian_of(b):
+    e = {0x6c: '<', 0x42: '>'}.get(b)
+    if e is None:
+        raise WireError('not a D-Bus message (first byte 0x%02x)' % b)
+    return e
+
+
+def message_size(buf, off=0):
+    """The size of the message at BUF[OFF:], or None while its first 16 bytes aren't all there."""
+    if len(buf) - off < 16:
+        return None
+    e = endian_of(buf[off])
+    body = struct.unpack_from(e + 'I', buf, off + 4)[0]
+    fields = struct.unpack_from(e + 'I', buf, off + 12)[0]
+    if body > MAX_PART or fields > MAX_PART:
+        raise WireError('message of %d + %d bytes' % (fields, body))
+    return (16 + fields + 7) // 8 * 8 + body
+
+
+def parse_message(data, want_body=lambda m: True):
+    """One whole message: {type, flags, serial, path, interface, member, sender, destination, reply_serial,
+    signature, body}. The body (a list of values) is read only if want_body(header) says so, else it is None."""
+    e = endian_of(data[0])
+    if data[3] != 1:
+        raise WireError('protocol version %d' % data[3])
+    body_len, serial = struct.unpack_from(e + 'II', data, 4)
+    r = Reader(data, e, 12)
+    m = {'type': TYPES.get(data[1], data[1]), 'flags': data[2], 'serial': serial, 'body': None}
+    for code, val in r.value('a(yv)'):
+        if code in FIELDS:
+            m[FIELDS[code]] = val
+    r.align(8)
+    if r.pos + body_len != len(data):
+        raise WireError('body length')
+    if body_len and m.get('signature') and want_body(m):
+        m['body'] = [r.value(t) for t in split_sig(m['signature'])]
+        if r.pos != len(data):
+            raise WireError('body is longer than its signature')
+    return m
+
+
+class Writer:
+    """The reverse of Reader, for the self-test."""
+
+    def __init__(self, endian):
+        self.e, self.b = endian, bytearray()
+
+    def pad(self, n):
+        while len(self.b) % n:
+            self.b.append(0)
+
+    def value(self, t, v):
+        c = t[0]
+        self.pad(ALIGN[c])
+        if c in FIXED:
+            self.b += struct.pack(self.e + FIXED[c], v if c == 'd' else int(v))
+        elif c in 'so':
+            s = v.encode()
+            self.b += struct.pack(self.e + 'I', len(s)) + s + b'\0'
+        elif c == 'g':
+            s = v.encode()
+            self.b += bytes([len(s)]) + s + b'\0'
+        elif c == 'v':
+            self.value('g', v[0])
+            self.value(v[0], v[1])
+        elif c == 'a':
+            et = t[1:]
+            at = len(self.b)
+            self.b += b'\0\0\0\0'
+            self.pad(ALIGN[et[0]])
+            start = len(self.b)
+            if et == 'y':
+                self.b += bytes(v)
+            else:
+                for item in (v.items() if et[0] == '{' else v):
+                    self.value(et, item)
+            struct.pack_into(self.e + 'I', self.b, at, len(self.b) - start)
+        else:
+            for p, x in zip(split_sig(t[1:-1]), v):
+                self.value(p, x)
+
+
+def build_message(typ, serial, fields, signature='', body=(), big=False):
+    """A message as bytes; FIELDS: [(code, (signature, value))]."""
+    e = '>' if big else '<'
+    bw = Writer(e)
+    for t, v in zip(split_sig(signature), body):
+        bw.value(t, v)
+    w = Writer(e)
+    w.b += bytes([ord('B' if big else 'l'), typ, 0, 1]) + struct.pack(e + 'II', len(bw.b), serial)
+    w.value('a(yv)', list(fields) + ([(8, ('g', signature))] if signature else []))
+    w.pad(8)
+    return bytes(w.b + bw.b)
+
+
+class Stream:
+    """Splits dbus-monitor --binary output into messages."""
+
+    def __init__(self):
+        self.buf = bytearray()
+
+    def feed(self, data):
+        self.buf += data
+        out = []
+        while True:
+            n = message_size(self.buf)
+            if n is None or len(self.buf) < n:
+                return out
+            out.append(bytes(self.buf[:n]))
+            del self.buf[:n]
+
+
+# ---------------------------------------------------------------- notifications (no Qt)
+
+TAG = re.compile(r'<[^>]*>')
+SPACE = re.compile(r'\s+')
+ICON_WORDS = [(('mail', 'thunderbird', 'evolution'), 'mail-unread'),
+              (('messag', 'sms', 'chat', 'telegram', 'signal', 'whatsapp', 'discord', 'element', 'matrix',
+                'konversation', 'neochat', 'spectral'), 'dialog-messages'),
+              (('phone', 'call', 'dialer'), 'call-missed'),
+              (('calendar', 'kalendar', 'korganizer', 'merkuro', 'remind', 'appointment'), 'view-calendar'),
+              (('alarm', 'clock', 'timer'), 'chronometer'),
+              (('kdeconnect',), 'kdeconnect')]
+
+
+def clean(text, limit=300):
+    """Notification text as plain text: the body may have simple markup (<b>, <a href>, &amp;)."""
+    t = html.unescape(TAG.sub('', text or ''))
+    t = SPACE.sub(' ', t).strip()
+    return t if len(t) <= limit else t[:limit - 1].rstrip() + '\u2026'
+
+
+def desktop_icon(entry, dirs=DESKTOP_DIRS):
+    """The Icon= of ENTRY.desktop (hints' desktop-entry), or ''."""
+    if not entry or '/' in entry:
+        return ''
+    for d in dirs:
+        for name in (entry, entry.lower()):
+            try:
+                with open(os.path.join(os.path.expanduser(d), name + '.desktop'), encoding='utf-8',
+                          errors='replace') as f:
+                    for line in f:
+                        if line.startswith('Icon='):
+                            return line[5:].strip()
+            except OSError:
+                continue
+    return ''
+
+
+def icon_names(app, icon, entry, dirs=DESKTOP_DIRS):
+    """Theme icon names for a notification's app, best first, for a one-colour glyph (Glyph: the first with line
+    art wins): its own icon, its desktop entry's, one picked by words in its name, then a plain bell."""
+    names = []
+    for n in (icon, entry, desktop_icon(entry, dirs)):
+        if n and '/' not in n and ',' not in n and not n.startswith('file:'):
+            names.append(n)
+    words = ('%s %s' % (app, entry)).lower()
+    for keys, n in ICON_WORDS:
+        if any(k in words for k in keys):
+            names.append(n)
+            break
+    names.append('notifications')
+    return ','.join(dict.fromkeys(names))
+
+
+class Notes:
+    """The notifications the glance shows: Notify calls seen on the bus, their ids from Plasma's replies, removed
+    when Plasma closes them (dismissed by the user, or withdrawn by the app)."""
+
+    def __init__(self, dirs=DESKTOP_DIRS):
+        self.items = []
+        self.pending = {}                   # (caller, serial) -> item, until Plasma's reply gives its id
+        self.dirs = dirs
+
+    def notify(self, m, now, seen=False):
+        body = m.get('body') or []
+        if m.get('signature') != 'susssasa{sv}i' or len(body) != 8:
+            return None
+        app, replaces, icon, summary, text, _actions, hints, _timeout = body
+        if hints.get('transient') is True:
+            return None
+        entry = str(hints.get('desktop-entry') or '')
+        item = {'app': clean(app, 60) or 'Notification', 'icon': icon_names(app, icon, entry, self.dirs),
+                'summary': clean(summary), 'body': clean(text), 'time': now, 'id': None, 'seen': seen,
+                'key': entry or app}
+        old = [x for x in self.items if replaces and x['id'] == replaces]
+        if old:
+            item['id'] = replaces
+            for x in old:
+                self.items.remove(x)
+        self.items.append(item)
+        del self.items[:-MAX_NOTES]
+        if m.get('sender') is not None:
+            self.pending[(m['sender'], m['serial'])] = item
+            while len(self.pending) > 200:
+                self.pending.pop(next(iter(self.pending)))
+        return item
+
+    def returned(self, m):
+        item = self.pending.pop((m.get('destination'), m.get('reply_serial')), None)
+        body = m.get('body') or []
+        if item is not None and m.get('signature') == 'u' and body:
+            item['id'] = body[0]
+        return item
+
+    def closed(self, m):
+        """NotificationClosed(id, reason): 2 dismissed, 3 closed by the app. 1 (expired) is a popup that timed out
+        and stays in Plasma's history, so it stays here too."""
+        body = m.get('body') or []
+        if m.get('signature') != 'uu' or len(body) != 2 or body[1] not in (2, 3):
+            return 0
+        n = len(self.items)
+        self.items = [x for x in self.items if x['id'] != body[0]]
+        return n - len(self.items)
+
+    def wants_body(self, m):
+        if m.get('type') == 'method_return':
+            return (m.get('destination'), m.get('reply_serial')) in self.pending
+        return m.get('member') in ('Notify', 'NotificationClosed')
+
+    def seen_all(self):
+        self.items = []
+
+    def shown(self):
+        return [x for x in self.items if not x['seen']]
+
+    def groups(self):
+        """One entry per app, newest first: {app, icon, count}."""
+        out = {}
+        for x in self.shown():
+            g = out.pop(x['key'], None) or {'app': x['app'], 'icon': x['icon'], 'count': 0}
+            g['count'] += 1
+            g['app'], g['icon'] = x['app'], x['icon']
+            out[x['key']] = g                   # moved to the end: the newest last
+        return list(reversed(list(out.values())))
+
+    def latest(self):
+        s = self.shown()
+        if not s:
+            return {}
+        x = s[-1]
+        return {'app': x['app'], 'icon': x['icon'], 'summary': x['summary'], 'body': x['body'], 'time': x['time']}
+
+
+def demo_notes(notes, now):
+    """Made-up notifications for --demo and the test run."""
+    calls = [('Messaging', 'lumia-messaging', 'Anna Lindqvist', 'Running late, see you at seven'),
+             ('KMail', 'org.kde.kmail2', 'Your order has shipped', 'Track your parcel online'),
+             ('Phone', 'lumia-phone', 'Missed call', 'Mark Okafor, mobile'),
+             ('Messaging', 'lumia-messaging', 'Lea Brandt', 'Are we still on for lunch tomorrow? I can book '
+                                                             'the place by the river if you like.')]
+    for i, (app, entry, summary, body) in enumerate(calls):
+        m = {'type': 'method_call', 'member': 'Notify', 'serial': i + 1, 'sender': ':demo',
+             'signature': 'susssasa{sv}i', 'body': [app, 0, '', summary, body, [], {'desktop-entry': entry}, -1]}
+        notes.notify(m, now - (len(calls) - i) * 300)
+
+
+# ---------------------------------------------------------------- settings and status (no Qt)
+
+def minutes(hhmm, default=0):
+    m = re.match(r'^(\d{1,2}):(\d{2})$', str(hhmm or ''))
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        return default
+    return int(m.group(1)) * 60 + int(m.group(2))
+
+
+def normalize(d):
+    s = dict(DEFAULTS)
+    for k, v in (d or {}).items():
+        if k in DEFAULTS and type(v) is type(DEFAULTS[k]):
+            s[k] = v
+    if s['mode'] not in MODES:
+        s['mode'] = DEFAULTS['mode']
+    if s['detail'] not in DETAILS:
+        s['detail'] = DEFAULTS['detail']
+    if s['night'] not in NIGHTS:
+        s['night'] = 'off'
+    for k in ('nightStart', 'nightEnd'):
+        if minutes(s[k], -1) < 0:
+            s[k] = DEFAULTS[k]
+    return s
+
+
+def in_night(s, now_min):
+    if s['night'] == 'off':
+        return False
+    a, b = minutes(s['nightStart']), minutes(s['nightEnd'])
+    if a == b:
+        return False
+    return a <= now_min < b if a < b else now_min >= a or now_min < b
+
+
+def policy(s, now_min, plugged):
+    """What the glance does now: {show, timeout (s; None: until woken), color, level (of max brightness), night}.
+    Night mode overrides the charging setting (the phone's own note)."""
+    night = in_night(s, now_min)
+    if s['mode'] == 'off' or (night and s['night'] == 'hide'):
+        return {'show': False, 'timeout': 0, 'color': '#ffffff', 'level': 0, 'night': night}
+    timeout = MODES[s['mode']]
+    if plugged and s['charging'] and not night:
+        timeout = None
+    return {'show': True, 'timeout': timeout, 'color': NIGHT_COLORS[s['night']] if night else '#ffffff',
+            'level': NIGHT_LEVEL if night else GLANCE_LEVEL, 'night': night}
+
+
+def read(path, default=None):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def battery(root=POWER_SUPPLY):
+    """{percent (-1: none), charging, plugged} from the kernel's power supplies."""
+    pct, charging, plugged = -1, False, False
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        names = []
+    for n in names:
+        p = os.path.join(root, n)
+        typ = read(p + '/type', '')
+        if typ == 'Battery':
+            cap = read(p + '/capacity', '')
+            if pct < 0 and cap.isdigit():
+                pct = min(100, int(cap))
+            st = read(p + '/status', '')
+            charging = charging or st == 'Charging'
+            plugged = plugged or st in ('Charging', 'Full')
+        elif read(p + '/online', '0') == '1':
+            plugged = True
+    return {'percent': pct, 'charging': charging, 'plugged': plugged}
+
+
+def battery_icon(b):
+    if b['percent'] < 0:
+        return 'battery-missing,battery'
+    step = min(100, max(0, int(round(b['percent'] / 10.0)) * 10))
+    name = 'battery-%03d' % step
+    return '%s%s,%s,battery' % (name, '-charging' if b['charging'] else '', name)
+
+
+def screen_state(pattern=CONNECTORS):
+    """True (on), False (off) or None (no connector), from the DSI connector's dpms."""
+    for p in sorted(glob.glob(pattern)):
+        v = read(p)
+        if v:
+            return v == 'On'
+    return None
+
+
+class XIdle:
+    """Seconds since the last key press or touch, from X's screen saver extension (libXss: milliseconds, as
+    KIdleTime reads it), or None. Not org.freedesktop.ScreenSaver.GetSessionIdleTime: the spec says seconds, but
+    KDE's answer is KIdleTime's milliseconds."""
+
+    def __init__(self, libs=('libX11.so.6', 'libXss.so.1')):
+        self.dpy = self.root = self.info = None
+        self.why = ''
+        try:
+            import ctypes
+
+            class Info(ctypes.Structure):     # XScreenSaverInfo
+                _fields_ = [('window', ctypes.c_ulong), ('state', ctypes.c_int), ('kind', ctypes.c_int),
+                            ('til_or_since', ctypes.c_ulong), ('idle', ctypes.c_ulong),
+                            ('event_mask', ctypes.c_ulong)]
+            x11, xss = ctypes.CDLL(libs[0]), ctypes.CDLL(libs[1])
+            x11.XOpenDisplay.restype = ctypes.c_void_p
+            x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            x11.XDefaultRootWindow.restype = ctypes.c_ulong
+            x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            xss.XScreenSaverQueryInfo.restype = ctypes.c_int
+            xss.XScreenSaverQueryInfo.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(Info)]
+            dpy = x11.XOpenDisplay(None)
+            if not dpy:
+                self.why = 'no X display'
+                return
+            self.query = xss.XScreenSaverQueryInfo
+            self.dpy, self.root, self.info = dpy, x11.XDefaultRootWindow(dpy), Info()
+        except (OSError, AttributeError) as e:
+            self.why = str(e)[:120]
+
+    def seconds(self):
+        if not self.dpy:
+            return None
+        try:
+            import ctypes
+            if not self.query(self.dpy, self.root, ctypes.byref(self.info)):
+                return None
+            return self.info.idle / 1000.0
+        except (OSError, ValueError):
+            return None
+
+
+def time_format(fmt):
+    """(12-hour?, the format without AM/PM, seconds or time zone) from a locale's short time format. The phone's
+    locale (C) gives "HH:mm:ss" (test boot 2026-12-25: the glance showed seconds)."""
+    twelve = 'ap' in fmt.lower()
+    rest = re.sub(r'\s*[aA][pP]\s*', ' ', fmt)
+    rest = re.sub(r'[:.]s+(\.z+)?|\s*t+', '', rest).strip()
+    return twelve, rest or 'h:mm'
+
+
+def minute_text(m, twelve):
+    """A time of day in minutes as the settings page shows it: 10:00 PM or 22:00."""
+    h, mm = divmod(m % 1440, 60)
+    if twelve:
+        return '%d:%02d %s' % (h % 12 or 12, mm, 'AM' if h < 12 else 'PM')
+    return '%02d:%02d' % (h, mm)
+
+
+def selftest():
+    fails = []
+
+    def check(what, got, want):
+        if got != want:
+            fails.append('%s: got %r, want %r' % (what, got, want))
+
+    # The wire format: a Notify call both ways round, its reply, NotificationClosed, split at any byte.
+    hints = {'urgency': ('y', 1), 'desktop-entry': ('s', 'org.kde.kdeconnect'), 'x': ('(iiibiiay)', (2, 2, 8,
+                                                                                                    True, 8, 4,
+                                                                                                    b'\1' * 16))}
+    body = ['KDE Connect', 0, '', 'Anna &amp; Co', 'Hi <b>there</b>\nsecond line', ['default', 'Open'], hints, -1]
+    for big in (False, True):
+        raw = build_message(1, 7, [(1, ('o', '/org/freedesktop/Notifications')),
+                                   (2, ('s', 'org.freedesktop.Notifications')), (3, ('s', 'Notify')),
+                                   (6, ('s', ':1.12')), (7, ('s', ':1.45'))], 'susssasa{sv}i', body, big)
+        check('size %s' % big, message_size(raw), len(raw))
+        m = parse_message(raw)
+        check('header %s' % big, (m['type'], m['member'], m['sender'], m['serial']),
+              ('method_call', 'Notify', ':1.45', 7))
+        check('body %s' % big, m['body'][:6], body[:6])
+        check('hints %s' % big, (m['body'][6]['urgency'], m['body'][6]['x'][6]), (1, b'\1' * 16))
+        check('timeout %s' % big, m['body'][7], -1)
+        check('no body %s' % big, parse_message(raw, lambda h: False)['body'], None)
+    reply = build_message(2, 3, [(5, ('u', 7)), (6, ('s', ':1.45')), (7, ('s', ':1.12'))], 'u', [42])
+    closed = build_message(4, 9, [(1, ('o', '/org/freedesktop/Notifications')),
+                                  (2, ('s', 'org.freedesktop.Notifications')), (3, ('s', 'NotificationClosed')),
+                                  (7, ('s', ':1.12'))], 'uu', [42, 2])
+    s = Stream()
+    parts = []
+    data = raw + reply + closed
+    for i in range(0, len(data), 5):
+        parts += s.feed(data[i:i + 5])
+    check('stream split', [len(p) for p in parts], [len(raw), len(reply), len(closed)])
+    check('stream left over', len(s.buf), 0)
+    for bad, why in ((b'X' + raw[1:], 'first byte'), (raw[:40], 'short')):
+        try:
+            parse_message(bad)
+            fails.append('bad message accepted: ' + why)
+        except (WireError, struct.error):
+            pass
+    try:
+        split_sig('a{sv')
+        fails.append('bad signature accepted')
+    except WireError:
+        pass
+    check('signature split', split_sig('susssasa{sv}i'), ['s', 'u', 's', 's', 's', 'as', 'a{sv}', 'i'])
+
+    # Notifications: id from the reply, replace, close reasons, transient, grouping, seen.
+    n = Notes(dirs=())
+    it = n.notify(parse_message(raw), 1000.0)
+    check('notify', (it['app'], it['summary'], it['body']), ('KDE Connect', 'Anna & Co', 'Hi there second line'))
+    check('icon names', it['icon'], 'org.kde.kdeconnect,kdeconnect,notifications')
+    n.returned(parse_message(reply))
+    check('id from reply', it['id'], 42)
+    rep = parse_message(raw)
+    rep['body'][1], rep['body'][3], rep['serial'] = 42, 'Anna (2)', 8
+    n.notify(rep, 1001.0)
+    check('replaced', [(x['id'], x['summary']) for x in n.items], [(42, 'Anna (2)')])
+    check('expired kept', n.closed({'signature': 'uu', 'body': [42, 1]}), 0)
+    check('dismissed removed', n.closed(parse_message(closed)), 1)
+    tr = parse_message(raw)
+    tr['body'][6] = {'transient': True}
+    check('transient skipped', n.notify(tr, 1002.0), None)
+    demo_notes(n, 2000.0)
+    check('groups', [(g['app'], g['count']) for g in n.groups()], [('Messaging', 2), ('Phone', 1), ('KMail', 1)])
+    check('latest', n.latest()['summary'], 'Lea Brandt')
+    check('mail icon', n.groups()[2]['icon'], 'org.kde.kmail2,mail-unread,notifications')
+    n.notify(dict(rep, serial=99), 2001.0, seen=True)
+    check('seen not shown', n.latest()['summary'], 'Lea Brandt')
+    n.seen_all()
+    check('cleared', (n.groups(), n.latest()), ([], {}))
+    check('clean', clean('<a href="x">link</a> &lt;3   ok'), 'link <3 ok')
+    check('clean long', len(clean('x' * 500)), 300)
+    check('wants body', (n.wants_body({'type': 'method_call', 'member': 'Notify'}),
+                         n.wants_body({'type': 'method_return', 'destination': ':9', 'reply_serial': 1})),
+          (True, False))
+
+    # Settings and what the glance does.
+    s = normalize({'mode': 'never', 'detail': 'title', 'night': 'red', 'nightStart': '25:00', 'date': 'yes'})
+    check('normalize', (s['mode'], s['detail'], s['night'], s['nightStart'], s['date']),
+          ('15m', 'title', 'red', '22:00', True))
+    check('night across midnight', [in_night(s, m) for m in (21 * 60 + 59, 22 * 60, 3 * 60, 7 * 60)],
+          [False, True, True, False])
+    s2 = dict(s, nightStart='13:00', nightEnd='14:30')
+    check('night in the day', [in_night(s2, m) for m in (12 * 60, 13 * 60, 14 * 60 + 29, 14 * 60 + 30)],
+          [False, True, True, False])
+    check('policy day', policy(s, 12 * 60, False), {'show': True, 'timeout': 900, 'color': '#ffffff',
+                                                    'level': GLANCE_LEVEL, 'night': False})
+    check('policy night', (policy(s, 23 * 60, False)['color'], policy(s, 23 * 60, False)['level']),
+          ('#ff3b30', NIGHT_LEVEL))
+    s3 = dict(s, charging=True)
+    check('charging keeps it on', policy(s3, 12 * 60, True)['timeout'], None)
+    check('night overrides charging', policy(s3, 23 * 60, True)['timeout'], 900)
+    check('hide at night', policy(dict(s, night='hide'), 23 * 60, False)['show'], False)
+    check('mode off', policy(dict(s, mode='off'), 12 * 60, False)['show'], False)
+    check('always', policy(dict(s, mode='always'), 12 * 60, False)['timeout'], None)
+    check('time format 12', time_format('h:mm AP'), (True, 'h:mm'))
+    check('time format 24', time_format('HH:mm'), (False, 'HH:mm'))
+    check('time format C', time_format('HH:mm:ss'), (False, 'HH:mm'))
+    check('time format zone', time_format('h:mm:ss AP t'), (True, 'h:mm'))
+    check('time format dot', time_format('H.mm.ss'), (False, 'H.mm'))
+    check('minute text', [minute_text(m, t) for m, t in ((0, True), (30, False), (22 * 60, True), (725, True))],
+          ['12:00 AM', '00:30', '10:00 PM', '12:05 PM'])
+    check('battery icon', battery_icon({'percent': 76, 'charging': True}),
+          'battery-080-charging,battery-080,battery')
+    check('battery none', battery_icon({'percent': -1, 'charging': False}), 'battery-missing,battery')
+    check('idle without libXss', XIdle(libs=('libX11-missing.so.6', 'libXss-missing.so.1')).seconds(), None)
+
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix='lumia-glance-test-')
+    try:
+        for name, files in (('battery', {'type': 'Battery', 'capacity': '57', 'status': 'Discharging'}),
+                            ('usb', {'type': 'USB', 'online': '1'})):
+            os.makedirs(os.path.join(tmp, 'ps', name))
+            for k, v in files.items():
+                with open(os.path.join(tmp, 'ps', name, k), 'w') as f:
+                    f.write(v + '\n')
+        check('battery read', battery(os.path.join(tmp, 'ps')), {'percent': 57, 'charging': False,
+                                                                 'plugged': True})
+        os.makedirs(os.path.join(tmp, 'card0-DSI-1'))
+        with open(os.path.join(tmp, 'card0-DSI-1', 'dpms'), 'w') as f:
+            f.write('Off\n')
+        check('screen off', screen_state(os.path.join(tmp, 'card*-DSI-*', 'dpms')), False)
+        check('no connector', screen_state(os.path.join(tmp, 'nothing*', 'dpms')), None)
+        with open(os.path.join(tmp, 'org.example.Chat.desktop'), 'w') as f:
+            f.write('[Desktop Entry]\nName=Chat\nIcon=org.example.chat\n')
+        check('desktop icon', icon_names('Chat', '', 'org.example.Chat', (tmp,)),
+              'org.example.Chat,org.example.chat,dialog-messages,notifications')
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    for f in fails:
+        print('selftest FAIL ' + f)
+    print('selftest: %d checks failed' % len(fails))
+    return 1 if fails else 0
+
+
+# ---------------------------------------------------------------- Qt side
+
+def make_backends_for(kind):
+    """kind: 'daemon' (the background glance), 'settings' or 'test'."""
+
+    def make_backends(lumia, log, args):
+        from PyQt5.QtCore import (QCoreApplication, QLocale, QMetaType, QObject, QProcess, QTimer, pyqtProperty,
+                                  pyqtSignal, pyqtSlot)
+        from PyQt5.QtDBus import (QDBusArgument, QDBusConnection, QDBusInterface, QDBusMessage,
+                                  QDBusServiceWatcher)
+        from PyQt5.QtNetwork import QLocalServer, QLocalSocket
+
+        rundir = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/run/user/%d' % os.getuid(), 'lumia-glance')
+        ctl_path = os.path.join(rundir, 'ctl')
+        cache = os.path.expanduser('~/.cache/' + APP)
+        mono = time.monotonic
+
+        def uint(v):
+            """V as a D-Bus uint (KDE's inhibition calls take one; a plain int would be sent as int32)."""
+            try:
+                return QDBusArgument(v, QMetaType.UInt)
+            except Exception:
+                return v
+
+        def file_log(msg):
+            log(msg)
+            if kind != 'daemon':
+                return
+            try:
+                with open(os.path.join(cache, 'glance.log'), 'a') as f:
+                    f.write('%s up %s  %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'),
+                                                (read('/proc/uptime', '?') or '?').split()[0], msg))
+            except OSError:
+                pass
+
+        class Glance(QObject):
+            settingsChanged = pyqtSignal()
+            notesChanged = pyqtSignal()
+            showingChanged = pyqtSignal()
+            statusChanged = pyqtSignal()
+
+            def __init__(self):
+                super().__init__()
+                self.kind = kind
+                self.path = None if kind == 'test' else os.path.join(lumia_apps.data_dir(APP), 'settings.json')
+                self.store = lumia_apps.JsonStore(self.path, {})
+                self.s = normalize(self.store.data)
+                self.notes = Notes()
+                self.bus = QDBusConnection.sessionBus()
+                self.ifaces = {}
+                self.failed_calls = set()
+                self.idle = None
+                self.procs = set()
+                self._showing = False
+                self.state = 'awake'
+                self.last_on = None
+                self.awake_since = mono()
+                self.expect_off = 0.0
+                self.entries = []
+                self.saved = None                  # brightness to restore
+                self.cookie = None                 # KDE inhibition while the glance shows
+                self.win = None
+                self.pol = policy(self.s, self.now_min(), False)
+                self._battery = battery()
+                self._shift = [0, 0]
+                self._daemon = ''
+                self.twelve, self.fmt = time_format(QLocale().timeFormat(QLocale.ShortFormat))
+                self.mon = None
+                self.mon_gen = 0
+                self.stream = Stream()
+                self.mon_fails = []
+                self.stopping = False
+                self.test_note = None
+                self.test_sent = 0.0
+                self.minute = QTimer(self)
+                self.minute.timeout.connect(self.on_minute)
+                if kind == 'daemon':
+                    self.start_daemon()
+                elif kind == 'test':
+                    demo_notes(self.notes, time.time())
+                    self.start_monitor('test run')
+                else:
+                    if lumia.demo:
+                        demo_notes(self.notes, time.time())
+                    QTimer.singleShot(300, self.ask_daemon_state)
+
+            # ---- shared
+            def now_min(self):
+                t = time.localtime()
+                return t.tm_hour * 60 + t.tm_min
+
+            def iface(self, service, path, name):
+                key = (service, path, name)
+                i = self.ifaces.get(key)
+                if i is None or not i.isValid():
+                    i = QDBusInterface(service, path, name, self.bus)
+                    self.ifaces[key] = i
+                return i
+
+            def call(self, iface, method, *args):
+                """The first value of a D-Bus reply, True for an empty one, None on an error (logged)."""
+                if not iface.isValid():
+                    return None
+                try:
+                    r = iface.call(method, *args)
+                except Exception as e:          # a PyQt type problem: logged, never fatal to the glance
+                    file_log('D-Bus %s not called: %s' % (method, e))
+                    return None
+                if r.type() == QDBusMessage.ErrorMessage:
+                    if method not in self.failed_calls:        # once per method: some are asked every 10 s
+                        self.failed_calls.add(method)
+                        file_log('D-Bus %s failed: %s' % (method, r.errorMessage()[:160]))
+                    self.ifaces = {k: v for k, v in self.ifaces.items() if v is not iface}
+                    return None
+                a = r.arguments()
+                return a[0] if a else True
+
+            def update_status(self):
+                self._battery = battery()
+                self.pol = policy(self.s, self.now_min(), self._battery['plugged'])
+                if self._showing:
+                    self._shift = [random.randint(-10, 10), random.randint(-28, 28)]
+                self.statusChanged.emit()
+
+            # ---- notifications
+            def start_monitor(self, why):
+                """(Re)start the one dbus-monitor; a restart that was due from an older one is dropped."""
+                if self.stopping:
+                    return
+                self.mon_gen += 1
+                old = self.mon
+                if old is not None and old.state() != QProcess.NotRunning:
+                    old.finished.disconnect()
+                    old.kill()
+                    old.waitForFinished(1000)
+                owner = ''
+                r = self.bus.interface().serviceOwner('org.freedesktop.Notifications')
+                if r.isValid():
+                    owner = r.value()
+                rules = ["type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
+                         "type='signal',interface='org.freedesktop.Notifications',member='NotificationClosed'"]
+                if owner:
+                    rules.append("type='method_return',sender='%s'" % owner)
+                self.stream = Stream()
+                self.mon = QProcess(self)
+                prog, argv = 'dbus-monitor', ['--session', '--binary'] + rules
+                if shutil.which('stdbuf'):             # each message as it comes, not in 4 KB lumps
+                    prog, argv = 'stdbuf', ['-o0', 'dbus-monitor'] + argv
+                p = self.mon
+                p.readyReadStandardOutput.connect(self.on_monitor)
+                p.readyReadStandardError.connect(
+                    lambda: file_log('dbus-monitor: ' + bytes(p.readAllStandardError()).decode(
+                        errors='replace').strip()[:300]))
+                p.finished.connect(lambda *a: self.monitor_done(p))
+                self.mon.start(prog, argv)
+                file_log('notification watch started (%s; server %s)' % (why, owner or 'not running yet'))
+
+            def monitor_done(self, p):
+                if self.stopping or p is not self.mon:
+                    return
+                now = mono()
+                self.mon_fails = [t for t in self.mon_fails if now - t < 60] + [now]
+                wait = 60000 if len(self.mon_fails) >= 5 else 3000
+                file_log('dbus-monitor ended (exit %s); again in %d s' % (p.exitCode(), wait // 1000))
+                gen = self.mon_gen
+                QTimer.singleShot(wait, lambda: self.mon_gen == gen and self.start_monitor('restart'))
+
+            def restart_monitor(self, why):
+                self.start_monitor(why)
+
+            def on_monitor(self):
+                try:
+                    msgs = self.stream.feed(bytes(self.mon.readAllStandardOutput()))
+                    changed = False
+                    for raw in msgs:
+                        m = parse_message(raw, self.notes.wants_body)
+                        if m['type'] == 'method_call' and m.get('member') == 'Notify':
+                            item = self.notes.notify(m, time.time(), self.seen_now())
+                            if item is not None:
+                                changed = True
+                                file_log('notification from %s (%s)' % (item['app'], 'seen: phone in use'
+                                                                          if item['seen'] else 'kept'))
+                                if item['summary'] == 'Glance test' and self.test_note is None:
+                                    self.test_note = item
+                        elif m['type'] == 'method_return':
+                            item = self.notes.returned(m)
+                            if item is not None and kind == 'test':
+                                log('notification id %s from the server' % item['id'])
+                        elif m['type'] == 'signal' and m.get('member') == 'NotificationClosed':
+                            n = self.notes.closed(m)
+                            if n:
+                                changed = True
+                                file_log('notification closed (reason %s)' % (m['body'] or ['?', '?'])[1])
+                    if changed:
+                        self.notesChanged.emit()
+                except (WireError, struct.error, ValueError) as e:
+                    file_log('unreadable dbus-monitor output (%s): watch restarted' % e)
+                    self.restart_monitor('bad output')
+
+            def seen_now(self):
+                """Whether a notification coming now is seen on the screen (the phone in use)."""
+                if kind != 'daemon' or self._showing or self.state != 'awake':
+                    return False
+                idle = self.idle.seconds()
+                return idle is not None and idle < IDLE_SEEN_S
+
+            # ---- the background glance
+            def start_daemon(self):
+                QCoreApplication.instance().setQuitOnLastWindowClosed(False)
+                os.makedirs(cache, exist_ok=True)
+                os.makedirs(rundir, mode=0o755, exist_ok=True)
+                try:
+                    if os.path.getsize(os.path.join(cache, 'glance.log')) > 256 * 1024:
+                        os.replace(os.path.join(cache, 'glance.log'), os.path.join(cache, 'glance.log.old'))
+                except OSError:
+                    pass
+                for f in ('showing',):
+                    try:
+                        os.remove(os.path.join(rundir, f))
+                    except OSError:
+                        pass
+                file_log('lumia-glance start (pid %d): mode %s, night %s, double tap %s'
+                         % (os.getpid(), self.s['mode'], self.s['night'], self.s['doubleTap']))
+                self.idle = XIdle()
+                t = self.idle.seconds()
+                file_log('idle time from libXss: %s' % ('%.1f s' % t if t is not None else
+                                                         'unavailable (%s): every notification goes on the glance'
+                                                         % (self.idle.why or 'query')))
+                st = lumia_apps.JsonStore(os.path.join(cache, 'state.json'), {}).data
+                if st.get('dimmed') and isinstance(st.get('saved'), int):
+                    file_log('the last run left the brightness low: back to %d' % st['saved'])
+                    self.set_brightness(st['saved'])
+                    self.write_state(False, None)
+                self.ctl = QLocalServer(self)
+                QLocalServer.removeServer(ctl_path)
+                if self.ctl.listen(ctl_path):
+                    self.ctl.newConnection.connect(self.on_ctl)
+                else:
+                    file_log('control socket %s: %s (the power key will not show the glance)'
+                             % (ctl_path, self.ctl.errorString()))
+                self.poll = QTimer(self)
+                self.poll.timeout.connect(self.tick)
+                self.poll.start(1000)
+                self.awake_timer = QTimer(self)
+                self.awake_timer.timeout.connect(self.awake_check)
+                self.awake_timer.start(10000)
+                self.glance_timer = QTimer(self)
+                self.glance_timer.setSingleShot(True)
+                self.glance_timer.timeout.connect(lambda: self.end_glance('its time is up'))
+                self.minute.start(60000)
+                self.watcher = QDBusServiceWatcher('org.freedesktop.Notifications', self.bus,
+                                                   QDBusServiceWatcher.WatchForOwnerChange, self)
+                self.watcher.serviceOwnerChanged.connect(
+                    lambda name, old, new: self.restart_monitor('server %s -> %s' % (old or '-', new or '-')))
+                self.start_monitor('start')
+                on = screen_state()
+                file_log('screen %s (DSI connector dpms)' % {True: 'on', False: 'off', None: 'unknown: no DSI '
+                                                             'connector, only the power key shows the glance'}[on])
+
+            def write_state(self, dimmed, saved):
+                st = lumia_apps.JsonStore(os.path.join(cache, 'state.json'), {})
+                st.data = {'dimmed': dimmed, 'saved': saved}
+                try:
+                    st.save()
+                except OSError:
+                    pass
+
+            def brightness_iface(self):
+                return self.iface('org.kde.Solid.PowerManagement',
+                                  '/org/kde/Solid/PowerManagement/Actions/BrightnessControl',
+                                  'org.kde.Solid.PowerManagement.Actions.BrightnessControl')
+
+            def set_brightness(self, v):
+                return self.call(self.brightness_iface(), 'setBrightnessSilent', int(v))
+
+            def dim(self, level):
+                i = self.brightness_iface()
+                if self.saved is None:
+                    cur = self.call(i, 'brightness')
+                    if not isinstance(cur, int) or cur < 0:
+                        file_log('brightness unknown: the glance shows at the current brightness')
+                        return
+                    self.saved = cur
+                top = self.call(i, 'brightnessMax')
+                if not isinstance(top, int) or top <= 0:
+                    return
+                v = max(MIN_LEVEL, int(round(top * level)))
+                if v < self.saved:
+                    self.write_state(True, self.saved)
+                    self.set_brightness(v)
+
+            def undim(self):
+                if self.saved is not None:
+                    self.set_brightness(self.saved)
+                    self.write_state(False, None)
+                    self.saved = None
+
+            def inhibit(self):
+                if self.cookie is not None:
+                    return
+                c = self.call(self.iface('org.kde.Solid.PowerManagement.PolicyAgent',
+                                         '/org/kde/Solid/PowerManagement/PolicyAgent',
+                                         'org.kde.Solid.PowerManagement.PolicyAgent'), 'AddInhibition',
+                              uint(4), 'Glance screen', 'Showing the glance screen')
+                if isinstance(c, int):
+                    self.cookie = ('agent', c)
+                    return
+                c = self.call(self.iface('org.freedesktop.ScreenSaver', '/ScreenSaver',
+                                         'org.freedesktop.ScreenSaver'), 'Inhibit', 'lumia-glance',
+                              'Showing the glance screen')
+                if isinstance(c, int):
+                    self.cookie = ('saver', c)
+                else:
+                    file_log('KDE was not asked to keep the screen on (no inhibition)')
+
+            def release(self):
+                if self.cookie is None:
+                    return
+                how, c = self.cookie
+                self.cookie = None
+                if how == 'agent':
+                    self.call(self.iface('org.kde.Solid.PowerManagement.PolicyAgent',
+                                         '/org/kde/Solid/PowerManagement/PolicyAgent',
+                                         'org.kde.Solid.PowerManagement.PolicyAgent'), 'ReleaseInhibition',
+                              uint(c))
+                else:
+                    self.call(self.iface('org.freedesktop.ScreenSaver', '/ScreenSaver',
+                                         'org.freedesktop.ScreenSaver'), 'UnInhibit',
+                              uint(c))
+
+            def xset(self, *args, then=None):
+                p = QProcess(self)
+                self.procs.add(p)
+                t0 = mono()
+
+                def done(*_a):
+                    file_log('xset %s: exit %s, %.0f ms' % (' '.join(args), p.exitCode(), (mono() - t0) * 1000))
+                    self.procs.discard(p)
+                    p.deleteLater()
+                    if then:
+                        then()
+
+                def failed(err):
+                    if err == QProcess.FailedToStart:
+                        file_log('xset %s did not start' % ' '.join(args))
+                        self.procs.discard(p)
+                        if then:
+                            then()
+                p.finished.connect(done)
+                p.errorOccurred.connect(failed)
+                p.start('xset', list(args))
+
+            def set_showing(self, v):
+                if v == self._showing:
+                    return
+                self._showing = v
+                f = os.path.join(rundir, 'showing')
+                try:
+                    if v:
+                        open(f, 'w').close()
+                    else:
+                        os.remove(f)
+                except OSError:
+                    pass
+                self.showingChanged.emit()
+
+            def enter(self, why, from_dark):
+                self.update_status()
+                if self.win is not None:
+                    try:
+                        self.win.setPersistentSceneGraph(True)
+                        self.win.setPersistentOpenGLContext(True)
+                    except (AttributeError, RuntimeError):
+                        pass
+                self.state = 'glance'
+                if from_dark:                       # dim while the panel is still off, then light it
+                    self.dim(self.pol['level'])
+                    self.inhibit()
+                    self.set_showing(True)
+                    QTimer.singleShot(250, lambda: self.xset('dpms', 'force', 'on'))
+                else:
+                    # The power key: the glance at once, then the D-Bus calls (PowerDevil took up to 1 s to
+                    # answer them on the phone, test boot 2026-12-25, and the power key waited for that).
+                    self.set_showing(True)
+                    QTimer.singleShot(0, self.settle)
+                if self.pol['timeout'] is None:
+                    self.glance_timer.stop()
+                else:
+                    self.glance_timer.start(self.pol['timeout'] * 1000)
+                file_log('glance shown (%s): for %s, %s, %d notification(s)'
+                         % (why, 'ever' if self.pol['timeout'] is None else '%d s' % self.pol['timeout'],
+                            'night ' + self.s['night'] if self.pol['night'] else 'day',
+                            len(self.notes.shown())))
+
+            def settle(self):
+                if not self._showing:
+                    return
+                t = mono()
+                self.dim(self.pol['level'])
+                self.inhibit()
+                ms = (mono() - t) * 1000
+                if ms > 300:
+                    file_log('dimming and the inhibition took %.0f ms' % ms)
+
+            def wake(self, why):
+                if not self._showing:
+                    return
+                self.glance_timer.stop()
+                self.set_showing(False)
+                self.undim()
+                self.release()
+                self.xset('s', 'reset')
+                self.state = 'awake'
+                self.awake_since = mono()
+                file_log('woken (%s)' % why)
+
+            def end_glance(self, why):
+                """The screen goes off for real: first off, then the window goes (no desktop flash)."""
+                if not self._showing:
+                    return
+                self.glance_timer.stop()
+                self.release()
+                self.expect_off = mono() + OFF_GRACE_S
+                self.state = 'dark'
+                file_log('glance ends (%s): screen off' % why)
+
+                def after():
+                    self.set_showing(False)
+                    self.undim()               # applied when the panel comes on again
+                self.xset('dpms', 'force', 'off', then=after)
+
+            def tick(self):
+                on = screen_state()
+                if on is None or on == self.last_on:
+                    return
+                first = self.last_on is None
+                self.last_on = on
+                now = mono()
+                if first:
+                    self.state = 'awake' if on else 'dark'
+                    return
+                if not on:
+                    if now < self.expect_off:
+                        return                          # our own
+                    if self._showing:
+                        file_log('the screen was switched off while the glance showed: glance ends')
+                        self.glance_timer.stop()
+                        self.release()
+                        self.set_showing(False)
+                        self.undim()
+                        self.state = 'dark'
+                        return
+                    self.state = 'dark'
+                    self.update_status()
+                    if not self.pol['show']:
+                        file_log('screen off (KDE): no glance now (mode %s, night %s)'
+                                 % (self.s['mode'], self.s['night']))
+                        return
+                    self.entries = [t for t in self.entries if now - t < REENTRY[1]]
+                    if len(self.entries) >= REENTRY[0]:
+                        file_log('screen off (KDE): %d glances in %d s already, it stays off'
+                                 % (len(self.entries), REENTRY[1]))
+                        return
+                    self.entries.append(now)
+                    self.enter("KDE's idle time", from_dark=True)
+                elif self.state == 'dark':
+                    self.state = 'awake'
+                    self.awake_since = now
+                    file_log('screen on (power key or another key)')
+
+            def awake_check(self):
+                if self.state != 'awake' or mono() - self.awake_since < AWAKE_CLEAR_S or not self.notes.items:
+                    return
+                idle = self.idle.seconds()
+                if idle is None or idle < AWAKE_CLEAR_S:
+                    n = len(self.notes.items)
+                    self.notes.seen_all()
+                    self.notesChanged.emit()
+                    file_log('phone in use: %d notification(s) off the glance' % n)
+
+            def on_minute(self):
+                was = dict(self.pol)
+                self.update_status()
+                if not self._showing:
+                    return
+                if not self.pol['show']:
+                    self.end_glance('night mode hides it now')
+                    return
+                if self.pol['level'] != was['level']:
+                    self.dim(self.pol['level'])
+                if self.pol['timeout'] is None:
+                    self.glance_timer.stop()
+                elif not self.glance_timer.isActive():
+                    self.glance_timer.start(self.pol['timeout'] * 1000)
+
+            def power_key(self):
+                if self._showing:
+                    self.wake('power key')
+                    return 'wake'
+                if screen_state() is False:
+                    self.xset('dpms', 'force', 'on')
+                    self.xset('s', 'reset')
+                    return 'on'
+                self.update_status()
+                if self.pol['show']:
+                    self.enter('power key', from_dark=False)
+                    return 'glance'
+                self.expect_off = mono() + OFF_GRACE_S
+                self.state = 'dark'
+                self.xset('dpms', 'force', 'off')
+                return 'off'
+
+            def command(self, cmd):
+                if cmd == 'power':
+                    return self.power_key()
+                if cmd == 'reload':
+                    self.s = normalize(lumia_apps.JsonStore(self.path, {}).data)
+                    self.settingsChanged.emit()
+                    self.on_minute()
+                    file_log('settings: mode %s, night %s (%s-%s), double tap %s, detail %s'
+                             % (self.s['mode'], self.s['night'], self.s['nightStart'], self.s['nightEnd'],
+                                self.s['doubleTap'], self.s['detail']))
+                    return 'ok'
+                if cmd == 'show':
+                    if not self._showing and screen_state() is not False:
+                        self.enter('asked', from_dark=False)
+                    return 'ok'
+                if cmd == 'wake':
+                    self.wake('asked')
+                    return 'ok'
+                if cmd == 'state':
+                    return json.dumps({'state': self.state, 'showing': self._showing,
+                                       'notes': len(self.notes.shown()), 'mode': self.s['mode']})
+                return 'unknown'
+
+            def on_ctl(self):
+                while self.ctl.hasPendingConnections():
+                    c = self.ctl.nextPendingConnection()
+                    c.readyRead.connect(lambda c=c: self.ctl_read(c))
+                    c.disconnected.connect(c.deleteLater)
+
+            def ctl_read(self, c):
+                while c.canReadLine():
+                    cmd = bytes(c.readLine()).decode(errors='replace').strip()
+                    reply = self.command(cmd)
+                    if cmd != 'state':
+                        file_log('asked "%s": %s' % (cmd, reply))
+                    c.write((reply + '\n').encode())
+                    c.flush()
+
+            # ---- the settings app
+            def tell_daemon(self, cmd):
+                s = QLocalSocket()
+                s.connectToServer(ctl_path)
+                if not s.waitForConnected(500):
+                    return None
+                s.write((cmd + '\n').encode())
+                s.waitForBytesWritten(500)
+                reply = None
+                if s.waitForReadyRead(1500):
+                    reply = bytes(s.readLine()).decode(errors='replace').strip()
+                s.disconnectFromServer()
+                return reply
+
+            def ask_daemon_state(self):
+                if os.path.exists(NOGLANCE):
+                    msg = 'Glance screen is switched off for this boot (noglance.flag).'
+                elif self.tell_daemon('state') is None:
+                    msg = "Glance screen isn't running. It starts with the desktop: sign out and in again."
+                else:
+                    msg = ''
+                if msg != self._daemon:
+                    self._daemon = msg
+                    self.statusChanged.emit()
+
+            def stop(self):
+                self.stopping = True
+                if kind == 'daemon' and self._showing:
+                    self.glance_timer.stop()
+                    self.undim()
+                    self.release()
+                    self.set_showing(False)
+                if self.mon is not None and self.mon.state() != QProcess.NotRunning:
+                    self.mon.kill()
+                    self.mon.waitForFinished(1000)
+                if kind == 'daemon':
+                    file_log('lumia-glance stop')
+
+            # ---- QML
+            @pyqtProperty(bool, notify=showingChanged)
+            def showing(self):
+                return self._showing
+
+            @pyqtProperty('QVariantMap', notify=settingsChanged)
+            def settings(self):
+                return dict(self.s)
+
+            @pyqtSlot(str, 'QVariant')
+            def setOption(self, key, value):
+                if hasattr(value, 'toVariant'):
+                    value = value.toVariant()
+                if key not in DEFAULTS or type(value) is not type(DEFAULTS[key]) or self.s.get(key) == value:
+                    return
+                self.s = normalize(dict(self.s, **{key: value}))
+                self.store.data = dict(self.s)
+                self.store.save()
+                self.settingsChanged.emit()
+                self.update_status()
+                if kind == 'settings':
+                    r = self.tell_daemon('reload')
+                    log('%s = %r; the running glance: %s' % (key, value, r or 'not reached'))
+                    self.ask_daemon_state()
+
+            @pyqtProperty('QVariantList', notify=notesChanged)
+            def groups(self):
+                return self.notes.groups()[:5]
+
+            @pyqtProperty('QVariantMap', notify=notesChanged)
+            def latest(self):
+                return self.notes.latest()
+
+            @pyqtProperty('QVariantMap', notify=statusChanged)
+            def battery(self):
+                b = dict(self._battery)
+                b['icon'] = battery_icon(b)
+                return b
+
+            @pyqtProperty(str, notify=statusChanged)
+            def color(self):
+                return self.pol['color']
+
+            @pyqtProperty(int, notify=statusChanged)
+            def shiftX(self):
+                return self._shift[0]
+
+            @pyqtProperty(int, notify=statusChanged)
+            def shiftY(self):
+                return self._shift[1]
+
+            @pyqtProperty(bool, constant=True)
+            def clock12(self):
+                return self.twelve
+
+            @pyqtProperty(str, constant=True)
+            def timeFormat(self):
+                return self.fmt
+
+            @pyqtProperty(str, notify=statusChanged)
+            def daemonStatus(self):
+                return self._daemon
+
+            @pyqtSlot(str)
+            def wakeUp(self, why):
+                if kind == 'daemon':
+                    self.wake(why)
+
+            @pyqtSlot(QObject)
+            def attachWindow(self, w):
+                self.win = w
+
+            @pyqtSlot(str, result=str)
+            def minuteText(self, hhmm):
+                return minute_text(minutes(hhmm), self.twelve)
+
+            # ---- the test run
+            @pyqtSlot(str, result=str)
+            def testAction(self, what):
+                """Test-run steps that need the bus: send a real notification, check it arrived, close it."""
+                if what == 'demo':
+                    self.notes = Notes()
+                    demo_notes(self.notes, time.time())
+                elif what == 'clear':
+                    self.notes.seen_all()
+                elif what == 'send':
+                    self.notes.seen_all()
+                    self.test_note = None
+                    self.test_sent = time.time()
+                    QProcess.startDetached('notify-send', ['-a', 'Glance test', '-i', 'dialog-messages',
+                                                           'Glance test', 'Sent by the glance test run'])
+                    log('test notification sent with notify-send')
+                elif what == 'seen':
+                    n = self.test_note
+                    res = ('caught: id %s, %.1f s after sending' % (n['id'], n['time'] - self.test_sent) if n
+                           else 'NOT caught (dbus-monitor saw no Notify call)')
+                    log('test notification ' + res)
+                    self.notesChanged.emit()
+                    return res
+                elif what == 'close':
+                    n = self.test_note
+                    if n and n['id']:
+                        r = self.call(self.iface('org.freedesktop.Notifications', '/org/freedesktop/Notifications',
+                                                 'org.freedesktop.Notifications'), 'CloseNotification',
+                                      uint(n['id']))
+                        log('test notification closed through Plasma: %s' % r)
+                    else:
+                        log('test notification not closed: no id')
+                elif what == 'closed':
+                    n = self.test_note
+                    gone = n is not None and n not in self.notes.items
+                    res = 'removed after NotificationClosed' if gone else 'still listed (no NotificationClosed seen)'
+                    log('test notification ' + res)
+                    return res
+                self.notesChanged.emit()
+                self.update_status()
+                return 'ok'
+
+            @pyqtSlot(str, 'QVariant')
+            def testSet(self, key, value):
+                """Test run: settings in memory only (the store has no file then)."""
+                if hasattr(value, 'toVariant'):
+                    value = value.toVariant()
+                self.s = normalize(dict(self.s, **{key: value}))
+                self.settingsChanged.emit()
+                self.update_status()
+
+            @pyqtSlot(bool)
+            def testNight(self, on):
+                """Test run: the night look whatever the time."""
+                self.pol = dict(self.pol, color=NIGHT_COLORS.get(self.s['night'], '#ff3b30') if on else '#ffffff')
+                self.statusChanged.emit()
+
+        g = Glance()
+        QCoreApplication.instance().aboutToQuit.connect(g.stop)
+        if kind == 'daemon':
+            # Logout sends SIGTERM: quit through Qt so stop() puts the brightness back (Python handles the signal
+            # at the next 1 s poll).
+            signal.signal(signal.SIGTERM, lambda *a: QCoreApplication.instance().quit())
+        return {'glance': g}
+
+    return make_backends
+
+
+def main(argv):
+    if '--selftest' in argv:
+        return selftest()
+    test = '--test-run' in argv or os.environ.get('LUMIA_APPS_TEST_RUN') == '1'
+    if test:
+        kind = 'test'
+    elif '--settings' in argv:
+        kind = 'settings'
+    else:
+        kind = 'daemon'
+        if os.path.exists(NOGLANCE):
+            print('lumia-glance: off for this boot (%s, from D:\\linux\\noglance.flag)' % NOGLANCE, file=sys.stderr)
+            return 0
+    faulthandler.enable()                   # a crash prints the Python stack to stderr (the journal, the test log)
+    qml = os.path.join(QML_DIR, 'daemon.qml' if kind == 'daemon' else 'main.qml')
+    return lumia_apps.run(APP, qml, make_backends_for(kind), TEST_STEPS, argv, icon='clock',
+                          show=kind != 'daemon', instance=APP if kind == 'daemon' else APP + '-settings',
+                          exit_now=True, log_name=APP + '-background' if kind == 'daemon' else APP)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

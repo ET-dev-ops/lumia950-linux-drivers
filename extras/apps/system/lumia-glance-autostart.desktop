@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Glance screen
+Comment=Lumia glance screen: starts with the desktop, without a window; shows the time and notifications when the screen goes off
+Exec=/usr/local/bin/lumia-glance
+Icon=clock
+Terminal=false
+NoDisplay=true
+X-KDE-autostart-phase=2

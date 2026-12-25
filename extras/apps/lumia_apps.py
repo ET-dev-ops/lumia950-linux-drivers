@@ -541,13 +541,19 @@ def qt_classes():
     return IconProvider, Lumia, single_instance, serve, TestRun
 
 
-def run(name, qml_file, make_backends, test_steps, argv, webengine=False, icon=''):
+def run(name, qml_file, make_backends, test_steps, argv, webengine=False, icon='', show=True, instance=None,
+        exit_now=False, log_name=None):
     """Start app NAME with QML_FILE. make_backends(lumia, log, args) returns {context name: object}. A
-    --test-run argument (or LUMIA_APPS_TEST_RUN=1) runs TEST_STEPS [(step, wait ms)] and quits."""
+    --test-run argument (or LUMIA_APPS_TEST_RUN=1) runs TEST_STEPS [(step, wait ms)] and quits. SHOW False: the
+    QML shows its windows itself (a test run still shows the root). INSTANCE: the single-instance name (default
+    NAME), for two programs that share NAME's data; LOG_NAME: their log's name (default NAME). EXIT_NOW: when the
+    event loop ends (after the aboutToQuit handlers), the process ends at once, without Qt Quick's teardown
+    (lumia-glance's test run crashed there on the phone, 2026-12-25: a null call in libQt5Quick after its last
+    step)."""
     test = '--test-run' in argv or os.environ.get('LUMIA_APPS_TEST_RUN') == '1'
     demo = test or '--demo' in argv
     args = [a for a in argv[1:] if not a.startswith('--')]
-    log = Log(name, to_file=test or mode() == 'test')
+    log = Log(log_name or name, to_file=test or mode() == 'test')
     log_errors(log)
     cfg = prepare(name, webengine)
     from PyQt5.QtCore import QUrl
@@ -559,7 +565,7 @@ def run(name, qml_file, make_backends, test_steps, argv, webengine=False, icon='
     app.setApplicationName(name)
     app.setOrganizationName('lumia')
     app.setDesktopFileName(name)
-    server = None if test else single_instance(name, args, log)
+    server = None if test else single_instance(instance or name, args, log)
     if server is None and not test:
         return 0
     lumia = Lumia(app, name, log, cfg, test, demo)
@@ -585,13 +591,21 @@ def run(name, qml_file, make_backends, test_steps, argv, webengine=False, icon='
     win = roots[0]
     log('loaded in %.2f s (%s, scale %s)' % (time.monotonic() - t0, os.path.basename(qml_file),
                                              os.environ.get('QT_SCALE_FACTOR')))
-    win.showMaximized()
+    if show or test:
+        win.showMaximized()
     keep = [lumia, backends, server, engine]
     if test:
         tr = TestRun(app, engine, win, win, name, test_steps, log)
         keep.append(tr)
         tr.start()
     rc = app.exec_()
+    if exit_now:
+        for f in (sys.stdout, sys.stderr):
+            try:
+                f.flush()
+            except (OSError, ValueError):
+                pass
+        os._exit(rc)
     # The QML goes first, while the backends and the app still exist: Python would otherwise free the backends
     # first and the bindings would read null (the browser's first run on the phone logged 5 such TypeErrors at
     # exit). Deleting the engine also ends the web views before the app, as Qt WebEngine wants.

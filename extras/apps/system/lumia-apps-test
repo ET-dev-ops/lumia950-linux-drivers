@@ -2,9 +2,13 @@
 # Test run of the Lumia apps on a D:\linux\apps.flag boot (lumia-apps-boot): started by the desktop session's
 # autostart (lumia-apps-test.desktop, whose TryExec is /run/lumia-apps/test-run, there only on that boot). Runs
 # each app with --test-run one after the other: it opens its pages with demo data (no calls or texts; the browser
-# shows a page of its own, no web site; People uses made-up contacts in a temporary folder), saves a screenshot of
-# each page and logs, then quits. Everything goes to /run/lumia-apps/test, which lumia-apps-log copies to
-# D:\linux\logs\apps-HHMMSS\.
+# shows a page of its own, no web site; People uses made-up contacts in a temporary folder; Glance shows made-up
+# notifications, and sends one real one through Plasma that it closes again; Start shows the phone's apps with demo
+# live tiles and launches nothing), saves a screenshot of each page and logs, then quits. Before them, if the Start
+# screen (lumia-start) runs, it checks itself: Start, a real notification as a toast, the Action Center, all apps,
+# the task switcher, the desktop and back, with its windows' types, states and struts, Plasma's state and the
+# notification server in its log and a screenshot of the whole screen at each step. Everything goes to
+# /run/lumia-apps/test, which lumia-apps-log copies to D:\linux\logs\apps-HHMMSS\.
 R=/run/lumia-apps
 T=$R/test
 [ "$(cat $R/mode 2>/dev/null)" = test ] || exit 0
@@ -14,7 +18,17 @@ exec >> $T/runner.log 2>&1
 up() { cut -d' ' -f1 /proc/uptime; }
 echo "runner: $(date), uptime $(up) s, display $DISPLAY, session $XDG_SESSION_TYPE, user $(id -u)"
 sleep 45                                    # the desktop, the keyboard and Wi-Fi settle first
-for app in lumia-phone lumia-messaging lumia-people lumia-browser; do
+echo "session: $DESKTOP_SESSION"
+if [ -S "${TMPDIR:-/tmp}/lumia-start-$(id -u)" ]; then
+    echo "== lumia-start check (the running shell): start at $(up) s"
+    timeout -k 10 180 /usr/local/bin/lumia-start check > $T/lumia-start-check.stderr.txt 2>&1
+    RC=$?
+    echo "== lumia-start check: exit $RC; $(cat $T/start-check.done 2>/dev/null || echo 'no done file')"
+    sleep 3
+else
+    echo "== lumia-start: no shell running"
+fi
+for app in lumia-start lumia-phone lumia-messaging lumia-people lumia-glance lumia-browser; do
     echo "== $app: start at $(up) s; memory: $(free -m | awk '/^Mem/ {print $3 " MB used, " $7 " MB available"}')"
     START=$(date +%s)
     timeout -k 10 300 /usr/local/bin/$app --test-run > $T/$app.stderr.txt 2>&1
@@ -22,5 +36,6 @@ for app in lumia-phone lumia-messaging lumia-people lumia-browser; do
     echo "== $app: exit $RC after $(( $(date +%s) - START )) s; $(cat $T/$app.done 2>/dev/null || echo 'no done file')"
     sleep 3
 done
+cp ~/.cache/lumia-glance/glance.log $T/glance-background.log 2>/dev/null   # the background glance's own log
 echo "runner: done at $(up) s"
 : > $T/all.done

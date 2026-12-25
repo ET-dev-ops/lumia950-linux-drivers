@@ -53,7 +53,14 @@ How it works:
   apply its saved layout late after login). At most one turn every 2 s; after 3 turns in a row that did not take,
   it waits 60 s. No turn while X has the screen switched off (the power key, lumia-powerkey, or KDE's idle time;
   2026-12-21): a mode set would light the panel again while X counts it as off. Checked with xset q only while a
-  turn is due, at most every 2 s; the turn follows once the screen is on.
+  turn is due, at most every 2 s; the turn follows once the screen is on. Nor while the glance screen shows
+  (lumia-glance, 2026-12-25: /run/user/UID/lumia-glance/showing exists): it stays the way it was until the phone
+  is woken.
+- lumia-start, the Windows Mobile shell (extras/apps/start, 2026-12-25; user: "the shell brakes when the phone goes in
+  landscape maybe lock the shell to portrait"): while its Start, Action Center or task switcher is in front
+  (/run/user/UID/lumia-start/upright exists) the screen is turned upright and stays so; apps turn as before. Its
+  rotation lock quick action (/run/user/UID/lumia-start/rotation-lock) stops turns. While it has Plasma's desktop
+  stopped (/run/user/UID/lumia-start/plasma-off) the desktop is found by kwin_x11 instead of plasmashell.
 - systemd restarts it after a failure (at most 5 starts in 5 minutes; exit code 3, a refusal, is not restarted) and
   kills it if its loop stops answering the watchdog for 30 s.
 
@@ -124,6 +131,13 @@ SESSION_SETTLE_S = 8
 SCREEN_CHECK_S = 5
 APPLY_GAP_S = 2
 DARK_CHECK_S = 2
+GLANCE_SHOWING = '/run/user/%d/lumia-glance/showing'   # lumia-glance shows its glance screen (extras/apps/glance)
+# lumia-start, the Windows Mobile shell (extras/apps/start), 2026-12-25: its Start, Action Center or task switcher is in
+# front (the shell is portrait only: the screen is kept upright); its rotation lock quick action is on (no turns); it
+# has Plasma's desktop stopped (the session is found by kwin_x11).
+SHELL_UPRIGHT = '/run/user/%d/lumia-start/upright'
+SHELL_ROTATION_LOCK = '/run/user/%d/lumia-start/rotation-lock'
+SHELL_PLASMA_OFF = '/run/user/%d/lumia-start/plasma-off'
 FAILS_BEFORE_WAIT, FAIL_WAIT_S = 3, 60
 READBACK_TRIES, READBACK_GAP_S = 3, 0.5
 READ_FAIL_LIMIT = 25    # 5 s of failed readings: stop (systemd restarts it)
@@ -304,23 +318,29 @@ def read_environ(pid):
 
 
 def find_session():
-    """{pid, uid, gid, user, env} of the running Plasma session, or None."""
-    for pid in sorted(p for p in os.listdir(PROC) if p.isdigit()):
-        if read('%s/%s/comm' % (PROC, pid)) != 'plasmashell':
-            continue
-        try:
-            env = read_environ(pid)
-            st = os.stat('%s/%s' % (PROC, pid))
-            user = pwd.getpwuid(st.st_uid)
-        except (OSError, KeyError):
-            continue
-        if env.get('DISPLAY') and env.get('DBUS_SESSION_BUS_ADDRESS'):
+    """{pid, comm, uid, gid, user, env} of the running Plasma session, or None: its plasmashell, or its kwin_x11 while
+    lumia-start has Plasma's desktop stopped (SHELL_PLASMA_OFF)."""
+    pids = sorted(p for p in os.listdir(PROC) if p.isdigit())
+    for comm in ('plasmashell', 'kwin_x11'):
+        for pid in pids:
+            if read('%s/%s/comm' % (PROC, pid)) != comm:
+                continue
+            try:
+                env = read_environ(pid)
+                st = os.stat('%s/%s' % (PROC, pid))
+                user = pwd.getpwuid(st.st_uid)
+            except (OSError, KeyError):
+                continue
+            if comm == 'kwin_x11' and not os.path.exists(SHELL_PLASMA_OFF % st.st_uid):
+                continue
+            if not (env.get('DISPLAY') and env.get('DBUS_SESSION_BUS_ADDRESS')):
+                continue
             keep = {k: env[k] for k in SESSION_VARS if k in env}
             keep.setdefault('XAUTHORITY', os.path.join(user.pw_dir, '.Xauthority'))
             keep['HOME'] = user.pw_dir
             keep['PATH'] = USER_PATH
-            return {'pid': pid, 'uid': st.st_uid, 'gid': st.st_gid, 'user': user.pw_name, 'home': user.pw_dir,
-                    'env': keep}
+            return {'pid': pid, 'comm': comm, 'uid': st.st_uid, 'gid': st.st_gid, 'user': user.pw_name,
+                    'home': user.pw_dir, 'env': keep}
     return None
 
 
@@ -380,6 +400,7 @@ class Rotator:
         self.turns = self.failed = self.read_err_total = 0
         self.last_report = None
         self.dark, self.dark_t = False, None
+        self.shell_state = (False, False)
 
     def screen(self, why):
         """Reads the screen's rotation back; logs it when it changed outside this service."""
@@ -520,6 +541,11 @@ class Rotator:
         if self.dark_t is not None and now - self.dark_t < DARK_CHECK_S:
             return self.dark
         self.dark_t = now
+        if os.path.exists(GLANCE_SHOWING % self.session['uid']):
+            if not self.dark:
+                self.log('the glance screen shows (lumia-glance): turns wait until the phone is woken')
+            self.dark = True
+            return True
         rc, out = -1, ''
         try:
             r = as_user(self.session, ['xset', 'q'])
@@ -561,7 +587,7 @@ class Rotator:
                      % (g[0], g[1], g[2], m, c or 'no way up', self.orient, self.rot))
 
         if self.session and not os.path.exists('%s/%s' % (PROC, self.session['pid'])):
-            self.log('the desktop is gone (plasmashell %s ended)' % self.session['pid'])
+            self.log('the desktop is gone (%s %s ended)' % (self.session['comm'], self.session['pid']))
             self.session = None
             self.out = self.rot = self.screen_t = None
         if not self.session and now >= self.next_session:
@@ -569,8 +595,9 @@ class Rotator:
             self.session = find_session()
             if self.session:
                 self.session_t = now
-                self.log('desktop found (user %s, DISPLAY %s); turning the screen from %d s on'
-                         % (self.session['user'], self.session['env'].get('DISPLAY'), SESSION_SETTLE_S))
+                self.log('desktop found (%s, user %s, DISPLAY %s); turning the screen from %d s on'
+                         % (self.session['comm'], self.session['user'], self.session['env'].get('DISPLAY'),
+                            SESSION_SETTLE_S))
         if self.save_check and now >= self.save_check[1]:
             if self.session:
                 self.log_saved(self.save_check[0])
@@ -581,9 +608,21 @@ class Rotator:
             self.screen('at the start')
         elif now - self.screen_t >= SCREEN_CHECK_S:
             self.screen('changed by something else')
-        if not self.orient or not self.out or self.rot is None:
+        if not self.out or self.rot is None:
             return
-        want = ROTATION_OF[self.orient]
+        uid = self.session['uid']
+        shell = (os.path.exists(SHELL_UPRIGHT % uid), os.path.exists(SHELL_ROTATION_LOCK % uid))
+        if shell != self.shell_state:
+            self.shell_state = shell
+            self.log('lumia-start: %s' % ('its Start, Action Center or switcher is in front: the screen stays upright'
+                                          if shell[0] else 'the rotation lock is on: no turns' if shell[1]
+                                          else 'apps in front, no rotation lock: the screen turns with the phone'))
+        if shell[0]:
+            want = 'none'
+        elif shell[1] or not self.orient:
+            return
+        else:
+            want = ROTATION_OF[self.orient]
         if want != self.rot and now >= self.wait_until and (self.last_apply is None or now - self.last_apply >= APPLY_GAP_S):
             if not self.screen_dark(now):
                 self.turn(want)

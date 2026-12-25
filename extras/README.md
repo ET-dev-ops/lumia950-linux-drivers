@@ -13,10 +13,12 @@ similar files under `extras/`.
 | `keyboard/` | `lumia-osk`, the on-screen keyboard for the phone, with its boot switch, test log and desktop entries |
 | `tools/emoji-table.py` | Makes the keyboard's emoji list from Unicode's `emoji-test.txt` (run by the build) |
 | `tools/qt-names-check.py` | Checks that every Qt name the keyboard and the apps use exists in the image's PyQt5 (run by the build) |
-| `apps/` | `lumia-browser`, `lumia-phone`, `lumia-messaging` and `lumia-people`: our own apps laid out like the phone's Edge, Phone, Messaging and People |
+| `apps/` | `lumia-browser`, `lumia-phone`, `lumia-messaging`, `lumia-people` and `lumia-glance`: our own apps laid out like the phone's Edge, Phone, Messaging, People and Glance screen; `lumia-start`, the Windows Mobile shell (Start with live tiles, all apps, the navigation bar) |
 | `tools/appx.py` | Lists and unpacks an app package (`.appx`, `.appxbundle`): the main package, en-US and one scale |
 | `tools/pri.py` | Reads an app's resources (`resources.pri`, format `mrm_pri2`): every string in en-US, and the files inside it |
 | `tools/xbf.py` | Reads the string and type tables of compiled XAML (`.xbf` v2): a page's controls, names and styles |
+| `tools/peres.py` | Lists and copies out the resources of a DLL or EXE (the shell's compiled UIX markup and constants) |
+| `tools/uibconst.py` | Reads a compiled UIX constants file (`UIB`): every size and count of Start, for each screen |
 
 ## The RM-1104 FFU, opened up (`H:\RM-1104-extracted\`)
 
@@ -304,6 +306,68 @@ own, not a web site. `lumia-apps-log` copies everything to `D:\linux\logs\apps-H
 `lumia-*.log` (steps, warnings, the browser's page probe: width, scale, touch, WebGL, user agent),
 `lumia-*-NN-step.jpg`, `lumia-*.stderr.txt`, `runner.log` and `journal.txt`.
 
+## Glance screen (`apps/glance/`)
+
+`lumia-glance` shows the time, the date, the battery and your notifications while the phone is asleep, in one colour
+on black, like Windows 10 Mobile's Glance screen. On the OLED panel only the lit pixels use power.
+
+**What came from the FFU.** Glance on the phone is three parts:
+- `glancescreen.appx`: the settings app. Its strings give the options: Mode (Off, 30 seconds, 15 minutes, Always on),
+  "Always show glance screen when charging", Content (Date, Notification icons, Detailed app status: Off, Title only,
+  Detailed), and Night mode (Off, Red, Green, Blue, Hide glance screen) with a start and an end time.
+- `NlpmService.dll`: the service that draws the glance into the panel's own memory. Its strings give the layout (the
+  clock, a row of status icons, an app's details, a row of notification icons) and the behaviour (the proximity
+  sensor turns it off, a tap wakes the phone, the picture moves a little to save the panel).
+- `HKLM\Software\OEM\Nokia\lpm`: the defaults (glance off after 30 s on battery; double-tap to wake).
+
+No Microsoft file is used. The Windows service used the panel's low-power mode; this one doesn't (see below).
+
+**How it works.** It starts with the desktop (`/etc/xdg/autostart/lumia-glance.desktop`) and stays in the background
+without a window. When the screen would go off, the glance comes up instead:
+- **Power button** while the screen is on: `lumia-powerkey` asks `lumia-glance` first (a `power` line on
+  `$XDG_RUNTIME_DIR/lumia-glance/ctl`). If it doesn't answer within 2 s, the power button switches the screen off as
+  before.
+- **Idle:** when Plasma switches the screen off (System Settings, Power Management), `lumia-glance` turns it back on
+  at low brightness and shows the glance.
+
+The glance is a black window above everything at 16% brightness (8% in night mode). It moves a few pixels every
+minute so no pixel stays lit in one place. It ends when the time chosen in Mode runs out, and then the screen goes off.
+A double tap or the power button wakes the phone. While the glance shows, Plasma's screen-off timer is held
+(PowerDevil's inhibition), the screen doesn't rotate (`lumia-rotate`), and touches go only to the glance window.
+
+**Notifications** are the desktop's own. `lumia-glance` listens on the session bus (`dbus-monitor`) to the
+notifications that apps send to Plasma and to Plasma's "closed" signals. It doesn't replace Plasma's notifications
+or change them. A notification shows on the glance if it came while the phone was put away (no touch or key for
+20 s) and you haven't closed it in Plasma. The glance shows one icon per app with a count, and the newest
+notification's app, title and text. The text is hidden when Detailed app status is Title only. All of them are cleared
+15 s after you wake the phone and use it. Transient notifications (volume, brightness) aren't shown.
+
+**Settings:** the app menu, Settings, Glance screen (`lumia-glance --settings`), saved in
+`~/.local/share/lumia-glance/settings.json`: Mode, charging, Date, Notification icons, Detailed app status, Night
+mode and its times, and Double-tap to wake. Defaults: 15 minutes, date, icons, detailed, night mode off.
+
+Night mode Red, Green or Blue dims the glance and draws it in that colour during the set time. Hide glance screen
+switches the screen off as before. Night mode overrides "when charging". A change applies to the background glance
+at once.
+
+**Log:** `~/.cache/lumia-glance/glance.log` (each glance: why it came, when it ended; notifications as app and length,
+never their text; D-Bus failures, once each).
+
+**Boot switch: `D:\linux\noglance.flag`** (stays until deleted). `lumia-apps-boot` makes `/run/lumia-apps/noglance`;
+`lumia-glance` then doesn't start, and the power button and Plasma work as before.
+
+**Not done: the panel's low-power mode.** On Windows, the panel draws the glance from its own memory in 8 colours
+while the phone's display engine sleeps. Under Linux the whole display chain stays on while the glance shows, so it
+uses more power than on Windows. The panel driver would need the panel's idle-mode commands, which need hardware
+tests first.
+
+**Tests:** `--selftest` (run by the build) checks the D-Bus message reader on made-up messages in both byte orders
+and in small pieces, notification grouping, replacement and closing, the settings and night times, and the battery
+and screen readers. The test boot (`apps.flag`) also runs `lumia-glance --test-run`. It shows the settings and the
+glance with made-up notifications and saves screenshots. It also sends one real notification through Plasma, checks
+that the glance received it, closes it and checks that it's gone. `glance-background.log` in the logs folder is the
+background glance's own log.
+
 ### How the apps were read from the FFU
 
 The packages are in `MainOS\PROGRAMS\CommonFiles\Xaps\`: `MicrosoftEdge.appx`, `Comms.Apps.Calls.appxbundle` (Phone),
@@ -328,3 +392,189 @@ in the tables, and by eye.
 
 The apps use the short labels the Windows apps used (Favorites, Speed dial, Type a message), and their own wording
 for longer hints.
+
+## Start: the Windows Mobile shell (`apps/start/`)
+
+`lumia-start` makes the phone start like a Windows 10 Mobile phone. After the boot, the first thing on screen is
+Start: live tiles, all apps one swipe to the left, Back, Start and Search along the bottom, and the status bar along
+the top, which the Action Center pulls down from. Manjaro and KDE Plasma stay underneath: power management, networking,
+the keyboard and every app run as before. The shell shows the notifications itself, and Plasma's desktop is stopped
+while the shell is in front. A Desktop tile shows the Plasma desktop with every app still running, and "Start screen"
+in the application menu brings Start back.
+
+**What came from the FFU.** These came from files in `H:\RM-1104-extracted\` (`tools/peres.py` unpacked the DLLs'
+resources to `H:\RM-1104-extracted\Shell\`; `tools/uibconst.py` read the constants):
+- `Windows\System32\Layouts\DefaultLayouts.xml`, the default Start layout (US, single SIM, 6 columns):
+  - small tiles for Phone and Messaging; medium tiles for Calendar, Mail, People, Edge, Photos, Store, Music and
+    Video; Cortana and Weather wide;
+  - a folder holding Alarms, Calculator, File Explorer, OneDrive and Settings;
+  - small Office tiles.
+  - Tile sizes are 1x1, 2x2, 4x2 and 4x4 cells.
+- `startmenu.dll`, Start and the app list as compiled UIX markup:
+  - the pages STARTPAGE and APPLICATIONSPAGE;
+  - the grid, its drag and drop, and the jump list;
+  - the live tile templates (MetroCount, Calendar, People, Flip, Cycle, MusicVideo, Folder and more).
+- `StartAssets1440x2560.dll` and `UIXMobileAssets1440x2560.dll`, the constants for each screen size. The 1080x1920s20
+  values, divided by 3, give the sizes used here (360x640 logical pixels at scale 4):
+  - 6 cells per row on a large phone;
+  - app list: icons 39, names 15, left padding 17, 13 between icon and name, 3 apps under "Recently added";
+  - jump list: 72 px letter tiles with a 27 px font;
+  - live tiles: a 25 px count and 8 px tile margins.
+- The tile art at 1440x2560: small 147 px, medium 314, wide 648, so tiles are 20 px (5 here) apart.
+- `ShellChrome.dll`, the system chrome:
+  - the navigation bar: Back, Start, Search; Back held opens the task switcher;
+  - the status bar;
+  - the task switcher's cards with a close button.
+
+No Microsoft file is used. The glyphs come from the Breeze icon theme, or are our own drawing (Start's four squares,
+the battery). There is no Microsoft font, picture or code.
+
+**How it fits into Plasma.**
+- **Session.** SDDM logs into "Windows Mobile shell (Plasma X11)" (`/usr/share/xsessions/lumia-start.desktop`). This
+  is Plasma with `DESKTOP_SESSION=lumia-start`. `/etc/sddm.conf.d/zzz-lumia-start.conf` makes it the autologin session
+  and overrides `zz-lumia.conf`. The desktop's autostart runs `lumia-start --session`, which starts the shell only in
+  that session. It starts the shell again after a crash, up to 3 times in 5 minutes; after that the desktop stays
+  plain Plasma. "Plasma (X11)" is still a choice at the login screen.
+- **Start** is a normal window, maximized, kept out of the task bar. Apps open over it, and the Start button brings
+  it back.
+- **The navigation bar** is a dock window along the bottom, kept above other windows and never focused. Its strut
+  covers Plasma's panel, so maximized apps end above it. The keyboard opens above it.
+  - **Back** sends the Back key (XF86Back) to the app in front. Firefox, Dolphin and other KDE apps go back. In Start,
+    it closes what is open (the jump list, the search, the app list, editing).
+  - **Back held** opens the task switcher. It shows a card per open window, newest first: tap to switch, × to close.
+  - **Start**: from an app, Start as you left it; in Start, the top of the tiles.
+  - **Search** opens all apps with the search box.
+- **Apps** are the desktop's own menu entries: `~/.local/share/applications` and the `applications` folders of
+  `$XDG_DATA_DIRS`.
+  - It follows the Desktop Entry rules: NoDisplay, Hidden, OnlyShowIn and NotShowIn for KDE, TryExec. It uses the
+    name in your language and the theme icon.
+  - The list is read again when those folders change, so apps that pamac installs or removes appear or go by
+    themselves. New apps show under "Recently added" for 14 days.
+  - An app starts in its own systemd scope (as Plasma starts apps), with the session's environment. It keeps running
+    if the shell stops.
+  - A tile of an app that already has a window brings that window up.
+- **The Desktop tile** hides Start and the bar. Plasma's desktop and panel are there, with every app still running.
+  Come back with "Start screen" in the application menu (or `lumia-start` in a terminal).
+
+**Tiles.**
+- **Sizes and layout.** Tiles are small, medium, wide or large. They are placed in order, each at the first free
+  place, 6 cells across (8 with "Show more tiles": hold an empty place on Start). In landscape there are more
+  columns and the tiles keep their size.
+- **Editing.** Hold a tile to edit:
+  - the selected tile gets an unpin button (top right) and a resize button (bottom right: medium, small, wide,
+    large);
+  - drag it to move it;
+  - tap another tile to select it, and tap an empty place, Back or Start to finish.
+  - "Pin to Start" is on a hold in all apps.
+  - The layout is kept in `~/.local/share/lumia-start/tiles.json`.
+- **Live tiles**, read every 30 s while Start is in front; they move only then:
+
+| Tile | Template | Shows |
+|---|---|---|
+| Phone | MetroCount | Missed calls since Phone was last opened from Start (`lumia-phone`'s call history) |
+| Messaging | MetroCount, Flip | Unread messages; on medium and wide tiles the newest one slides up now and then |
+| People | People | A mosaic of your contacts' initials, one changing every 3 s |
+| Calendar (KOrganizer, Kalendar, or the clock settings) | Calendar | Today's day and date |
+| Photos (Gwenview) | Cycle | The newest pictures in `~/Pictures`, one after another |
+| Browser (`lumia-browser`) | Flip | The last page you visited (title and site) |
+| Desktop | | Shows the Plasma desktop |
+
+- **Default layout.** The first start maps the FFU's layout to the apps here and leaves out what isn't installed:
+  - Phone, Messaging, Terminal and Files small;
+  - Calendar, Mail (or Glance), People medium;
+  - Desktop wide, where Cortana was;
+  - Browser, Photos, Store (pamac), Music, Video (Firefox) and Settings medium;
+  - Calculator, Okular, Kate and Spectacle small.
+
+**All apps.**
+- A search box searches names, generic names, keywords and categories. Enter starts the first match.
+- "Recently added" shows the newest 3, with Expand and Clear.
+- Then every app under its letter. Tap a letter for the jump list (4 across), and tap a letter there to go to it.
+
+**The Action Center and notifications.**
+- **The status bar** runs along the top in every app (a dock with a strut, like the navigation bar). Pull a finger
+  down from it and the Action Center comes down with it, as on the phone (ShellChrome's slide-down panel):
+  - a short pull stops at the quick row: the first 4 quick actions and the handle;
+  - a long pull opens it to the navigation bar: the date, the quick actions (Expand shows them all), your
+    notifications by app, and Clear all;
+  - the handle at the bottom drags it; Back, Start, or a tap below it closes it. A tap on the status bar opens it.
+- **Quick actions.** These come from the FFU's quick action list, in its order, and only the ones the phone can do:
+
+  | Quick action | Tap | Hold opens |
+  |---|---|---|
+  | All settings | System Settings | System Settings |
+  | Wi-Fi | Wi-Fi on or off (NetworkManager); shows the network's name | Connections |
+  | Bluetooth | The adapter on or off (BlueZ) | Bluetooth |
+  | Brightness | 25, 50, 75, 100 % in turn (PowerDevil) | Energy saving |
+  | Airplane mode | All radios off; off again restores what was on | Connections |
+  | Rotation lock | The screen stops turning with the phone | Display |
+  | Quiet hours | No toasts (notifications still go to the Action Center) | Notifications |
+
+  Left out: Location, VPN, Mobile hotspot, Cellular, Camera, Flashlight and Battery saver (no driver, or nothing
+  to switch on this phone), and Connect, Project and Note.
+- **Notifications.** The shell is the desktop's notification server (`org.freedesktop.Notifications`), in place of
+  Plasma's:
+  - a new notification shows as a toast at the top for 6 seconds: tap to open it, flick it right or up to put it
+    away (it stays in the Action Center);
+  - in the Action Center: tap to open (the app's action, or the app), swipe right to dismiss;
+  - an app's own timeout, or a "transient" notification, removes it by itself;
+  - Glance shows the same notifications.
+- **Plasma's desktop is off while the shell is in front.** This makes the shell smoother and frees about 540 MB.
+  - **What stops:** Plasma's desktop and panel (`plasmashell`), its tray helpers (`xembedsniproxy`,
+    `gmenudbusmenuproxy`) and the tray-only apps (firewall applet, matray, pamac tray).
+  - **When:** 20 s after the boot's Start, and 2 s after coming back from the desktop.
+  - **What keeps running:** KWin, power management, networking, the keyboard and every app.
+  - **The Desktop tile** starts Plasma's desktop again. It shows "Starting the desktop…" until the desktop is up.
+  - **If the notification service doesn't come to the shell within 10 s,** Plasma's desktop starts again and stays.
+  - **If the shell gives up after crashes,** Plasma's desktop starts again.
+  - To keep Plasma running, set `"plasmaOff": false` in `~/.local/share/lumia-start/settings.json`.
+- **Portrait only.** Start, the Action Center and the task switcher stay upright, as Start did on Windows 10 Mobile
+  phones. When you come back to Start from an app held sideways, the screen turns upright. Apps still turn with the
+  phone.
+- **What came from the FFU for this:**
+  - **ShellChrome.dll:** the Action Center's markup. Its states (closed, "quick", maximized), the handle, the
+    "squish" of the panel, and the pinned and expanded quick actions.
+  - **The toasts:** the dismiss threshold and the flick away.
+  - **NocenterCm.dll:** the notification list. Groups by app, the dismisser, "Clear all", "No notifications".
+  - **QuickActionsDataModel.dll and the registry's `ActionCenter\Quick Actions\All`** (read with a small hive
+    reader): the quick actions, their titles and types.
+  - **What wasn't found:** the sizes. They aren't in the constants files as Start's were, so they're our own.
+- **System services:** `lumia-rotate` keeps the screen upright while
+  `/run/user/UID/lumia-start/upright` exists, and makes no turns while `.../rotation-lock` exists.
+  `lumia-rotate` and `lumia-powerkey` find the session through `kwin_x11` while `.../plasma-off` exists.
+
+**Switch, files and tests.**
+
+| Flag | Lasts | Effect |
+|---|---|---|
+| `D:\linux\nostart.flag` | until you delete it | The shell does not start; the session is plain Plasma |
+| `D:\linux\apps.flag` | one boot | The apps' test run (as for the other apps); with the shell running, it also checks itself first (below) |
+
+| File | Goes to |
+|---|---|
+| `start/lumia-start`, `start/qml/` | `/usr/local/lib/lumia-apps/start/`, with `/usr/local/bin/lumia-start` |
+| `system/lumia-start.xsession.desktop` | `/usr/share/xsessions/lumia-start.desktop` |
+| `system/zzz-lumia-start.conf` | `/etc/sddm.conf.d/` |
+| `system/lumia-start-autostart.desktop` | `/etc/xdg/autostart/lumia-start.desktop` |
+| `system/lumia-start.desktop` (the menu entry "Start screen") | `/usr/local/share/applications/` |
+
+- `lumia-start --selftest`: the logic without Qt. It covers desktop entries, the menu rules, Exec lines, search,
+  letters, "Recently added", the tile packing, the default layout, the live tile readers, matching windows to apps,
+  the notification list (replace, transient, groups), the quick actions' readings and the Plasma units it stops.
+  The build runs it.
+- `lumia-start --test-run`: one window with Start, the bar, the switcher, a toast and the Action Center. It uses the
+  phone's real apps, demo live data and notifications, and an in-memory layout, and launches nothing. On an
+  `apps.flag` boot it saves a screenshot of each step.
+- `lumia-start check`: on an `apps.flag` boot, before the test runs, the running shell goes through:
+  - Start;
+  - a real notification (`notify-send`, as a toast);
+  - the Action Center;
+  - all apps and the switcher;
+  - the desktop (starting Plasma's desktop again) and back.
+
+  At each step it logs its windows' types, states and struts, the work area, whether Plasma's desktop runs, the
+  notification service and the markers. It also saves a screenshot of the whole screen.
+
+**Not yet:** choosing which quick actions are pinned, quick replies in toasts, the volume flyout (no sound card yet),
+pictures of the windows in the task switcher, a music tile, tile folders, and live counts for other apps'
+notifications.

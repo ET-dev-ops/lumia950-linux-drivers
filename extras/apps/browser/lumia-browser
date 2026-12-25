@@ -21,6 +21,7 @@ Usage: lumia-browser [URL | words to search]     (a second start opens it in the
        lumia-browser --test-run | --selftest
 """
 
+import faulthandler
 import os
 import re
 import shutil
@@ -50,8 +51,8 @@ SCHEMES = ('http', 'https', 'file', 'about', 'data', 'ftp', 'view-source', 'chro
 CHROMIUM_FLAGS = '--enable-features=OverlayScrollbar --enable-smooth-scrolling --touch-events=enabled'
 HISTORY_MAX = 5000
 
-TEST_STEPS = [('newtab', 4000), ('page', 5000), ('menu', 1500), ('find', 2000), ('favorite', 1200),
-              ('address', 1500), ('tabs', 2500), ('private', 2500), ('hub-favorites', 1500),
+TEST_STEPS = [('newtab', 4000), ('page', 5000), ('minimize', 6000), ('menu', 1500), ('find', 2000),
+              ('favorite', 1200), ('address', 1500), ('tabs', 2500), ('private', 2500), ('hub-favorites', 1500),
               ('hub-history', 1500), ('hub-downloads', 1200), ('settings', 1500), ('clear', 1200), ('main', 1500)]
 
 
@@ -528,6 +529,7 @@ def make_backends(lumia, log, args):
 def main(argv):
     if '--selftest' in argv:
         return selftest()
+    faulthandler.enable()                   # a crash prints the Python stack to stderr (the journal, the test log)
     cfg = lumia_apps.config(APP)
     os.environ.setdefault('QTWEBENGINE_CHROMIUM_FLAGS', cfg.get('chromium_flags', CHROMIUM_FLAGS))
     try:            # Chromium's sandbox needs user namespaces (the kernel has them); without, run unsandboxed
