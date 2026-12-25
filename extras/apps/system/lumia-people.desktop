@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=People
+GenericName=Contacts
+Comment=Contacts and groups, laid out like Windows 10 Mobile's People (vCards in KDE's address book folder)
+Exec=/usr/local/bin/lumia-people
+Icon=office-address-book
+Terminal=false
+Categories=Office;ContactManagement;Qt;
+StartupWMClass=lumia-people
+Keywords=contacts;address book;people;vcard;

@@ -13,7 +13,7 @@ similar files under `extras/`.
 | `keyboard/` | `lumia-osk`, the on-screen keyboard for the phone, with its boot switch, test log and desktop entries |
 | `tools/emoji-table.py` | Makes the keyboard's emoji list from Unicode's `emoji-test.txt` (run by the build) |
 | `tools/qt-names-check.py` | Checks that every Qt name the keyboard and the apps use exists in the image's PyQt5 (run by the build) |
-| `apps/` | `lumia-browser`, `lumia-phone` and `lumia-messaging`: our own apps laid out like the phone's Edge, Phone and Messaging |
+| `apps/` | `lumia-browser`, `lumia-phone`, `lumia-messaging` and `lumia-people`: our own apps laid out like the phone's Edge, Phone, Messaging and People |
 | `tools/appx.py` | Lists and unpacks an app package (`.appx`, `.appxbundle`): the main package, en-US and one scale |
 | `tools/pri.py` | Reads an app's resources (`resources.pri`, format `mrm_pri2`): every string in en-US, and the files inside it |
 | `tools/xbf.py` | Reads the string and type tables of compiled XAML (`.xbf` v2): a page's controls, names and styles |
@@ -234,9 +234,9 @@ python extras/tools/fingerkb.py list H:/RM-1104-extracted/MainOS/Windows/System3
 python extras/tools/fingerkb.py show H:/RM-1104-extracted/MainOS/Windows/System32/FingerKB.dll en-US.Default
 ```
 
-## Browser, Phone and Messaging (`apps/`)
+## Browser, Phone, Messaging and People (`apps/`)
 
-Three apps for the phone, laid out like Windows 10 Mobile's Microsoft Edge, Phone and Messaging. They are our own
+Four apps for the phone, laid out like Windows 10 Mobile's Microsoft Edge, Phone, Messaging and People. They are our own
 Qt Quick apps (PyQt5, Qt Quick Controls 2's Universal style). The Windows apps themselves can't run here: they are
 ARM UWP programs, Edge is built on EdgeHTML, and Microsoft's files don't go onto the phone. What came from the FFU is
 the design: each page's controls, the command bars, the sizes and the labels.
@@ -246,6 +246,7 @@ the design: each page's controls, the command bars, the sizes and the labels.
 | `lumia-browser` ("Browser") | Address bar at the bottom (back, address box with progress and refresh, tabs, "..."), "..." menu with the hub icons, tabs page (cards, InPrivate, Close all tabs), hub (Favorites, Reading list, History, Downloads), new tab page ("Where to next?", top sites), find on page, Settings, Clear browsing data | Qt WebEngine 5.15 (Chromium 87) |
 | `lumia-phone` ("Phone") | History and Speed dial tabs, dial pad with contact matches (also by letters), call screen (incoming, keypad tones, End call), phone book, call details | ModemManager |
 | `lumia-messaging` ("Messaging") | Conversations, a conversation with bubbles and the reply box, New message ("To:"), search | ModemManager |
+| `lumia-people` ("People") | Contacts (search, letter tiles and the letter grid, Select to delete several) and Groups tabs, a contact's card (Profile and History), edit page (Edit name, labels, Add more, dates), groups, Settings (filter, sort, name order, import) | vCard files |
 
 **What doesn't work yet.** The modem and the audio don't work under Linux on this phone (`HARDWARE-STATUS.md`), so
 Phone can't call and Messaging can't send or receive texts. Both show why in a strip under the header ("No modem:
@@ -259,9 +260,20 @@ There is no reading view. Clearing cookies and saved website data takes effect t
 Qt WebEngine's QML side can't delete cookies while it runs. Chromium's sandbox stays on: the kernel has user
 namespaces. Browser isn't made the default browser; choose it in System Settings if you want it.
 
+**People** keeps its contacts as vCard files in `~/.local/share/kpeoplevcard`, the folder KDE's address book reads,
+so Phone, Messaging and the desktop see the same people. It reads vCard 2.1, 3.0 and 4.0 (one card or many in a
+file) and writes 3.0 or 4.0. When it saves a card it changes only the fields it shows. Every other line (photos,
+accounts' own fields) stays as it was. It doesn't save over a card that another app changed while it was open.
+Delete moves a card to `~/.local/share/lumia-people/deleted` instead of erasing it. Groups are the cards'
+`CATEGORIES`. Email on a group writes to all of them at once (Messaging takes one person at a time). Share contact
+saves `NAME.vcf` in `~/Downloads`, and Settings, Import contacts adds the cards in a `.vcf` file from there. Photos
+in cards are shown; the app doesn't add or change them. Windows' What's New tab and its accounts (Outlook,
+Skype, the SIM) are left out: they need online accounts.
+
 **Data:** `~/.local/share/lumia-browser` (history.db, favorites, reading list, downloads list, open tabs, settings,
 `profile/` for cookies and site data), `~/.cache/lumia-browser`, `~/.local/share/lumia-phone` (call history, speed
-dial), `~/.local/share/lumia-messaging/messages.db`. Contacts are the desktop's vCards in `~/.local/share/kpeoplevcard`
+dial), `~/.local/share/lumia-messaging/messages.db`, `~/.local/share/lumia-people` (options, deleted cards),
+`~/.cache/lumia-people` (photos taken out of cards). Contacts are the desktop's vCards in `~/.local/share/kpeoplevcard`
 (KDE's address book); "Save" on the dial pad adds one there.
 
 **Size.** The apps run at a scale of 4: 1440x2560 is 360x640 logical pixels, the size the Windows 10 Mobile layouts
@@ -275,18 +287,20 @@ were drawn for. The rest of the desktop uses 2. `~/.config/lumia-apps.conf` can 
   (a second start hands a URL or number to the running app), the test run.
 - `modem.py`: the ModemManager line, and the demo line.
 - `qml/Metro/`: the shared controls (command bar, page header, pivot, person picture, press feedback).
-- `browser/`, `phone/`, `messaging/`: each app's Python (its data and logic) and its QML pages.
+- `browser/`, `phone/`, `messaging/`, `people/`: each app's Python (its data and logic) and its QML pages.
 - `system/`: desktop entries, and the test boot's files (below).
 
 **Checks at build time.** `scripts/build-firstboot.sh` runs each app's `--selftest`: the address box's URL-or-search
 rule, the user agent, history days and top sites, call grouping, dial-pad matching by letters, SMS part counting, the
-message store, vCard parsing, number matching and tel:/sms: links. It also runs `tools/qt-names-check.py` on the
-Python files. The QML can't be checked without Qt; the test boot does that.
+message store, vCard parsing, number matching, tel:/sms: links, and People's vCard reading and writing (2.1
+quoted-printable, folded lines, labels, dates, unknown lines kept, cards changed on disk, delete as a move). It also
+runs `tools/qt-names-check.py` on the Python files. The QML can't be checked without Qt; the test boot does that.
 
 **Test boot: `D:\linux\apps.flag`** (one boot; `lumia-apps-boot` deletes it). About 45 s after the desktop starts,
-`lumia-apps-test` runs Phone, Messaging and Browser one after another with `--test-run`. Each one opens its pages
-with demo data, saves a screenshot of each page and logs every QML warning, then quits. No call or text is made, and
-the browser shows a page of its own, not a web site. `lumia-apps-log` copies everything to `D:\linux\logs\apps-HHMMSS\`:
+`lumia-apps-test` runs Phone, Messaging, People and Browser one after another with `--test-run`. Each one opens its
+pages with demo data, saves a screenshot of each page and logs every QML warning, then quits. No call or text is made,
+People uses made-up contacts in a temporary folder (not the real address book), and the browser shows a page of its
+own, not a web site. `lumia-apps-log` copies everything to `D:\linux\logs\apps-HHMMSS\`:
 `lumia-*.log` (steps, warnings, the browser's page probe: width, scale, touch, WebGL, user agent),
 `lumia-*-NN-step.jpg`, `lumia-*.stderr.txt`, `runner.log` and `journal.txt`.
 
@@ -297,8 +311,8 @@ The packages are in `MainOS\PROGRAMS\CommonFiles\Xaps\`: `MicrosoftEdge.appx`, `
 `H:\RM-1104-extracted\Apps\`. A bundle holds the main package plus language and scale packages; the tool takes the
 main one, en-US and the largest scale.
 
-Each package's `resources.pri` holds its strings and, in Phone and Messaging, its compiled XAML pages. `tools/pri.py`
-reads the `mrm_pri2` format:
+Each package's `resources.pri` holds its strings and, in Phone, Messaging and People, its compiled XAML pages.
+`tools/pri.py` reads the `mrm_pri2` format:
 - the name tree (`[mrm_hschemaex]`);
 - the qualifier sets, to pick the en-US value (`[mrm_decn_info]`);
 - the resource map (`[mrm_res_map2_]`), including its large table, needed when there are more than 65535 values (Edge);

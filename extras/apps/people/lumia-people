@@ -1,0 +1,1166 @@
+#!/usr/bin/python3
+"""lumia-people: the People app, laid out like Windows 10 Mobile's People (extras/apps; our own code).
+
+From the phone's own app (Comms.Apps.People in the FFU, read with extras/tools/pri.py and xbf.py):
+- the main page: PEOPLE over a pivot (MainPageHub) with Contacts and Groups. Its third section, What's new, is a
+  feed from social network accounts, which Linux doesn't have here, so it is left out;
+- the contact list (ContactListSectionControl, ContactListControl): a Search box, "Showing: all", the contacts
+  under letter tiles, a tap on a tile for the grid of letters (SemanticZoom), a hold for Edit and Delete; the
+  command bar's New and Select, and "..." for Refresh and Settings; while selecting, Delete and Cancel;
+- the contact card (ContactPage, ContactDashboardControl, ContactSlabsControl): the name, a large picture, the
+  Profile and History pivot items, a row for each way to reach the person ("Call Mobile", "Message", "Email
+  Work", "Map Home", "View website") and plain rows for the rest (Company, Birthday, Notes); a hold copies;
+  the bar's Edit, and "..." for Share contact and Delete;
+- editing (ContactEditPage, ContactEditNameDetailsPage): the picture, Name with Edit name (First name, Middle
+  name, Last name, Title, Suffix, Nickname), each field under its label (tap the label to change it), Add more
+  with Phone, Email, Address and Other ("Add a field"); Save and Cancel, and "Save changes?" on leaving;
+- groups (GroupsHubSection, GroupPage, GroupEditPage): "NAME THE GROUP", members, Email the group, Edit;
+- Settings (SettingsPage, ContactSettingsControl, ContactListFilterDialog): Sort contact list by (First Name, Last
+  Name), Display names by (First Last, Last, First), Filter contact list ("Hide contacts without phone
+  numbers"); the SIM rows are replaced by Import contacts (a .vcf file from Downloads);
+- the short labels and dialog titles; the longer hints are in our own words.
+
+Contacts are the vCards in ~/.local/share/kpeoplevcard (KDE's address book, which Phone and Messaging read too);
+each new contact is a .vcf file of its own. Editing rewrites only the fields this app shows (name, nickname,
+phones, emails, addresses, company, job title, website, birthday, anniversary, notes, groups = CATEGORIES) and
+keeps every other line of the card as it was (photo, UID, X-... fields). A card changed on disk since it was read
+is not overwritten. Delete moves the card to ~/.local/share/lumia-people/deleted/ instead of erasing it.
+--test-run and --demo use a temporary folder with made-up contacts: the real address book is never touched.
+
+Usage: lumia-people [--demo]
+       lumia-people --test-run    open every page, save screenshots, quit (D:\\linux\\apps.flag boot)
+       lumia-people --selftest    the logic, without Qt
+"""
+
+import base64
+import hashlib
+import json
+import os
+import quopri
+import re
+import shutil
+import sys
+import tempfile
+import time
+import unicodedata
+import uuid
+from urllib.parse import quote
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for d in ('/usr/local/lib/lumia-apps', os.path.join(HERE, '..')):
+    if os.path.isfile(os.path.join(d, 'lumia_apps.py')):
+        sys.path.insert(0, d)
+        break
+import lumia_apps                       # noqa: E402
+
+APP = 'lumia-people'
+QML = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'qml', 'main.qml')
+if not os.path.isfile(QML):
+    QML = '/usr/local/lib/lumia-apps/people/qml/main.qml'
+
+PHONE_LABELS = ['Mobile', 'Home', 'Work', 'Home fax', 'Work fax', 'Pager', 'Other']
+EMAIL_LABELS = ['Personal', 'Work', 'Other']
+ADDRESS_LABELS = ['Home', 'Work', 'Other']
+OTHER_FIELDS = ['Company', 'Job title', 'Website', 'Birthday', 'Anniversary', 'Notes']
+MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October',
+          'November', 'December']
+# The properties this app edits; every other line of a card is kept as it was. Single-valued ones: only the
+# first is edited, later ones are kept.
+LISTS = ('TEL', 'EMAIL', 'ADR', 'CATEGORIES')
+SINGLES = ('FN', 'N', 'NICKNAME', 'ORG', 'TITLE', 'URL', 'BDAY', 'ANNIVERSARY', 'X-ANNIVERSARY', 'NOTE')
+
+TEST_STEPS = [('contacts', 1500), ('jump', 1200), ('search', 1200), ('menu', 1200), ('contact', 1500),
+              ('contact-history', 1200), ('contact-menu', 1200), ('edit', 1500), ('edit-name', 1200),
+              ('add-field', 1200), ('date', 1200), ('new', 1500), ('saved', 1500), ('select', 1500),
+              ('groups', 1200), ('group', 1200), ('group-edit', 1500), ('settings', 1500), ('filter', 1200),
+              ('main', 1000)]
+
+
+# ---------------------------------------------------------------- vCard text
+
+def unfold(text):
+    """The logical lines of vCard text: folded lines (CRLF + space) joined, and vCard 2.1's quoted-printable soft
+    line breaks ('=' at the end of a line) too."""
+    lines = []
+    for raw in re.split(r'\r\n|\r|\n', text):
+        if lines and lines[-1].endswith('=') and 'QUOTED-PRINTABLE' in lines[-1].split(':', 1)[0].upper():
+            lines[-1] = lines[-1][:-1] + raw
+        elif lines and raw[:1] in (' ', '\t'):
+            lines[-1] += raw[1:]
+        else:
+            lines.append(raw)
+    return [ln for ln in lines if ln.strip()]
+
+
+def split_params(s):
+    """'TYPE=CELL,VOICE;PREF=1' (or vCard 2.1's 'CELL;VOICE') -> {'TYPE': ['CELL', 'VOICE'], 'PREF': ['1']}"""
+    out = {}
+    for p in re.findall(r'(?:[^;"]|"[^"]*")+', s or ''):
+        k, eq, v = p.partition('=')
+        if not eq:
+            k, v = 'TYPE', p
+        out.setdefault(k.strip().upper(), []).extend(x.strip().strip('"') for x in v.split(',') if x.strip())
+    return out
+
+
+def parse_line(line):
+    """'item1.TEL;TYPE=CELL:+1 555' -> (group, NAME, params, raw params, value)"""
+    head, _, value = line.partition(':')
+    name, _, raw = head.partition(';')
+    group = ''
+    if '.' in name:
+        group, name = name.split('.', 1)
+    return group, name.strip().upper(), split_params(raw), raw, value
+
+
+def decode_value(params, value):
+    """VALUE with vCard 2.1's quoted-printable encoding undone (in its CHARSET)."""
+    if 'QUOTED-PRINTABLE' in [e.upper() for e in params.get('ENCODING', [])] + \
+            [t.upper() for t in params.get('TYPE', [])]:
+        data = quopri.decodestring(value.encode('latin-1', 'replace'))
+        cs = (params.get('CHARSET') or ['utf-8'])[0]
+        try:
+            return data.decode(cs, 'replace')
+        except LookupError:
+            return data.decode('utf-8', 'replace')
+    return value
+
+
+def split_struct(value, sep=';'):
+    """VALUE split on SEP where it isn't escaped, each part unescaped (\\n is a new line)."""
+    parts, cur, i = [], [], 0
+    while i < len(value):
+        ch = value[i]
+        if ch == '\\' and i + 1 < len(value):
+            nxt = value[i + 1]
+            cur.append('\n' if nxt in 'nN' else nxt)
+            i += 2
+            continue
+        if sep is not None and ch == sep:
+            parts.append(''.join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    parts.append(''.join(cur))
+    return parts
+
+
+def unescape(value):
+    return split_struct(value, None)[0]
+
+
+def escape(s):
+    return (s or '').replace('\\', '\\\\').replace('\n', '\\n').replace(',', '\\,').replace(';', '\\;')
+
+
+def fold(line):
+    """A content line folded at 75 characters (CRLF + a space)."""
+    out = []
+    while len(line) > 75:
+        out.append(line[:75])
+        line = ' ' + line[75:]
+    out.append(line)
+    return '\r\n'.join(out)
+
+
+def phone_label(types):
+    t = {x.upper() for x in types}
+    if 'FAX' in t:
+        return 'Work fax' if 'WORK' in t else 'Home fax'
+    if 'PAGER' in t:
+        return 'Pager'
+    if 'CELL' in t:
+        return 'Mobile'
+    if 'HOME' in t:
+        return 'Home'
+    if 'WORK' in t:
+        return 'Work'
+    return 'Other'
+
+
+def email_label(types):
+    t = {x.upper() for x in types}
+    return 'Personal' if 'HOME' in t else 'Work' if 'WORK' in t else 'Other'
+
+
+def address_label(types):
+    t = {x.upper() for x in types}
+    return 'Home' if 'HOME' in t else 'Work' if 'WORK' in t else 'Other'
+
+
+PHONE_TYPES = {'Mobile': 'CELL', 'Home': 'HOME', 'Work': 'WORK', 'Home fax': 'HOME,FAX', 'Work fax': 'WORK,FAX',
+               'Pager': 'PAGER', 'Other': 'VOICE'}
+EMAIL_TYPES = {'Personal': 'HOME', 'Work': 'WORK', 'Other': ''}
+ADDRESS_TYPES = {'Home': 'HOME', 'Work': 'WORK', 'Other': ''}
+
+
+def parse_date(value):
+    """(year or 0, month, day) from 1990-05-17, 19900517, --0517, --05-17 or 1990-05-17T00:00:00Z; None if not."""
+    v = (value or '').strip().split('T')[0]
+    m = re.match(r'^(\d{4})-?(\d{2})-?(\d{2})$', v) or re.match(r'^--()(\d{2})-?(\d{2})$', v)
+    if not m:
+        return None
+    y, mo, d = int(m.group(1) or 0), int(m.group(2)), int(m.group(3))
+    if not (1 <= mo <= 12 and 1 <= d <= 31):
+        return None
+    return y, mo, d
+
+
+def make_date(y, mo, d):
+    return '%04d-%02d-%02d' % (y, mo, d) if y else '--%02d%02d' % (mo, d)
+
+
+def date_text(value):
+    """'May 17, 1990', 'May 17', or the text as it is."""
+    p = parse_date(value)
+    if not p:
+        return value or ''
+    y, mo, d = p
+    return '%s %d, %d' % (MONTHS[mo - 1], d, y) if y else '%s %d' % (MONTHS[mo - 1], d)
+
+
+def parse_card(text):
+    """A card's fields (as this app edits them) and the lines it keeps untouched."""
+    c = {'version': '3.0', 'uid': '', 'fn': '', 'name': {'first': '', 'middle': '', 'last': '', 'prefix': '',
+         'suffix': ''}, 'nickname': '', 'phones': [], 'emails': [], 'addresses': [], 'company': '', 'org_rest': '',
+         'title': '', 'website': '', 'birthday': '', 'anniversary': '', 'notes': '', 'categories': [],
+         'photo': None, 'keep': [], 'had_n': False}
+    seen = set()
+    for line in unfold(text):
+        group, name, params, raw, value = parse_line(line)
+        if name in ('BEGIN', 'END'):
+            continue
+        if name == 'VERSION':
+            c['version'] = value.strip()
+            continue
+        if name == 'UID':
+            c['uid'] = value.strip()
+        if name == 'PHOTO' and c['photo'] is None:
+            c['photo'] = (params, value.strip())
+        if name not in LISTS and (name not in SINGLES or name in seen or
+                                  (name == 'X-ANNIVERSARY' and 'ANNIVERSARY' in seen)):
+            c['keep'].append(line)
+            continue
+        seen.add(name)
+        value = decode_value(params, value)
+        types = params.get('TYPE', [])
+        entry = {'label0': '', 'params': raw, 'group': group}
+        if name == 'TEL':
+            v = value.strip()
+            if v.lower().startswith('tel:'):
+                v = v[4:]
+            entry.update(label=phone_label(types), value=unescape(v))
+            entry['label0'] = entry['label']
+            if entry['value']:
+                c['phones'].append(entry)
+        elif name == 'EMAIL':
+            entry.update(label=email_label(types), value=unescape(value.strip()))
+            entry['label0'] = entry['label']
+            if entry['value']:
+                c['emails'].append(entry)
+        elif name == 'ADR':
+            p = (split_struct(value) + [''] * 7)[:7]
+            entry.update(label=address_label(types), pobox=p[0], ext=p[1], street=p[2], city=p[3], region=p[4],
+                         code=p[5], country=p[6])
+            entry['label0'] = entry['label']
+            if any(p):
+                c['addresses'].append(entry)
+        elif name == 'CATEGORIES':
+            for g in split_struct(value, ','):
+                if g.strip() and g.strip() not in c['categories']:
+                    c['categories'].append(g.strip())
+        elif name == 'FN':
+            c['fn'] = unescape(value).strip()
+        elif name == 'N':
+            p = (split_struct(value) + [''] * 5)[:5]
+            c['name'] = {'last': p[0].strip(), 'first': p[1].strip(), 'middle': p[2].strip(),
+                         'prefix': p[3].strip(), 'suffix': p[4].strip()}
+            c['had_n'] = True
+        elif name == 'NICKNAME':
+            c['nickname'] = unescape(value).strip()
+        elif name == 'ORG':
+            p = split_struct(value)
+            c['company'] = p[0].strip()
+            c['org_rest'] = ';'.join(escape(x) for x in p[1:])
+        elif name == 'TITLE':
+            c['title'] = unescape(value).strip()
+        elif name == 'URL':
+            c['website'] = unescape(value).strip()
+        elif name == 'BDAY':
+            c['birthday'] = value.strip()
+        elif name in ('ANNIVERSARY', 'X-ANNIVERSARY'):
+            c['anniversary'] = value.strip()
+        elif name == 'NOTE':
+            c['notes'] = unescape(value)
+    if not c['had_n'] and c['fn']:               # FN only: first and last from it, for sorting and editing
+        words = c['fn'].split()
+        c['name']['first'] = ' '.join(words[:-1]) if len(words) > 1 else c['fn']
+        c['name']['last'] = words[-1] if len(words) > 1 else ''
+    return c
+
+
+def full_name(n):
+    return ' '.join(x for x in (n.get('prefix'), n.get('first'), n.get('middle'), n.get('last'), n.get('suffix'))
+                    if x and x.strip())
+
+
+def card_text(c):
+    """The vCard text of card C: the kept lines in their order, then the fields this app edits."""
+    version = c.get('version') or '3.0'
+    if version.startswith('2'):              # rewritten as 3.0: plain UTF-8, TYPE= parameters
+        version = '3.0'
+    v4 = version.startswith('4')
+    out = ['BEGIN:VCARD', 'VERSION:' + version]
+    out += c.get('keep', [])
+    n = c['name']
+    fn = full_name(n) or c.get('fn') or c.get('company') or ''
+    if not fn:
+        fn = (c['phones'][0]['value'] if c['phones'] else c['emails'][0]['value'] if c['emails'] else '')
+    out.append('FN:' + escape(fn))
+    out.append('N:' + ';'.join(escape(n.get(k, '')) for k in ('last', 'first', 'middle', 'prefix', 'suffix')))
+    if c.get('nickname'):
+        out.append('NICKNAME:' + escape(c['nickname']))
+
+    def params(e, types, keep_ok=True):
+        if keep_ok and e.get('params') is not None and e.get('label') == e.get('label0') and \
+                not (c.get('version') or '').startswith('2'):
+            p = ';'.join(x for x in e['params'].split(';')
+                         if x and not x.upper().startswith(('ENCODING=', 'CHARSET=', 'VALUE=')))
+            return (e.get('group') + '.' if e.get('group') else ''), (';' + p if p else '')
+        return '', (';TYPE=' + types if types else '')
+
+    for e in c['phones']:
+        if e.get('value', '').strip():
+            g, p = params(e, PHONE_TYPES.get(e.get('label'), 'VOICE'))
+            out.append('%sTEL%s:%s' % (g, p, e['value'].strip()))
+    for e in c['emails']:
+        if e.get('value', '').strip():
+            t = EMAIL_TYPES.get(e.get('label'), '')
+            if not v4:
+                t = 'INTERNET' + (',' + t if t else '')
+            g, p = params(e, t)
+            out.append('%sEMAIL%s:%s' % (g, p, e['value'].strip()))
+    for e in c['addresses']:
+        parts = [e.get(k, '') for k in ('pobox', 'ext', 'street', 'city', 'region', 'code', 'country')]
+        if any(x.strip() for x in parts):
+            g, p = params(e, ADDRESS_TYPES.get(e.get('label'), ''))
+            out.append('%sADR%s:%s' % (g, p, ';'.join(escape(x) for x in parts)))
+    if c.get('company'):
+        out.append('ORG:' + escape(c['company']) + (';' + c['org_rest'] if c.get('org_rest') else ''))
+    if c.get('title'):
+        out.append('TITLE:' + escape(c['title']))
+    if c.get('website'):
+        out.append('URL:' + c['website'].strip())
+    if c.get('birthday'):
+        out.append('BDAY:' + c['birthday'])
+    if c.get('anniversary'):
+        out.append(('ANNIVERSARY:' if v4 else 'X-ANNIVERSARY:') + c['anniversary'])
+    if c.get('notes', '').strip():
+        out.append('NOTE:' + escape(c['notes'].strip()))
+    if c.get('categories'):
+        out.append('CATEGORIES:' + ','.join(escape(g) for g in c['categories']))
+    out.append('END:VCARD')
+    return '\r\n'.join(fold(x) for x in out) + '\r\n'
+
+
+# ---------------------------------------------------------------- names, sorting, search
+
+def display_name(c, order='first_last'):
+    n = c['name']
+    if order == 'last_first' and n.get('last') and (n.get('first') or n.get('middle')):
+        return '%s, %s' % (n['last'], ' '.join(x for x in (n.get('first'), n.get('middle')) if x))
+    return (c.get('fn') or full_name(n) or c.get('company') or
+            (c['phones'][0]['value'] if c['phones'] else '') or
+            (c['emails'][0]['value'] if c['emails'] else '') or 'Unnamed contact')
+
+
+def sort_key(c, by='first'):
+    n = c['name']
+    if by == 'last' and (n.get('last') or n.get('first')):
+        s = ' '.join(x for x in (n.get('last'), n.get('first'), n.get('middle')) if x)
+    else:
+        s = ' '.join(x for x in (n.get('first'), n.get('middle'), n.get('last')) if x) or display_name(c)
+    return s.strip().lower()
+
+
+def letter(key):
+    """The letter tile a sort key goes under: A-Z (accents stripped), another alphabet's letter, or #."""
+    ch = unicodedata.normalize('NFKD', key[:1]).encode('ascii', 'ignore').decode().upper() if key else ''
+    if ch.isalpha():
+        return ch
+    if key[:1].isalpha():
+        return key[:1].upper()
+    return '#'
+
+
+def letter_order(ch):
+    return (0, '') if ch == '#' else (1, ch) if 'A' <= ch <= 'Z' else (2, ch)
+
+
+def matches(c, text):
+    """A name word starting with TEXT, a number containing its digits, or an email or company containing it."""
+    t = (text or '').strip().lower()
+    if not t:
+        return True
+    words = ' '.join([display_name(c), c.get('nickname', ''), c.get('company', '')]).lower().split()
+    if any(w.startswith(t) for w in words) or display_name(c).lower().startswith(t):
+        return True
+    d = re.sub(r'\D', '', t)
+    if d and any(d in re.sub(r'\D', '', p['value']) for p in c['phones']):
+        return True
+    return any(t in e['value'].lower() for e in c['emails'])
+
+
+def address_text(a):
+    line2 = ' '.join(x for x in (a.get('city'), a.get('region'), a.get('code')) if x)
+    return '\n'.join(x for x in (a.get('street'), line2, a.get('country')) if x and x.strip())
+
+
+def slabs(c):
+    """The contact card's rows: the ways to reach the person, then the rest."""
+    out = []
+    mobiles = [p for p in c['phones'] if p['label'] == 'Mobile'] or c['phones'][:1]
+    for p in c['phones']:
+        if 'fax' in p['label']:
+            out.append({'kind': 'info', 'title': p['label'], 'value': p['value'], 'copy': p['value']})
+            continue
+        out.append({'kind': 'call', 'title': 'Call ' + p['label'] if p['label'] != 'Other' else 'Call',
+                    'value': p['value'], 'uri': 'tel:' + p['value'], 'icon': 'call-start', 'copy': p['value']})
+    for p in mobiles:
+        if 'fax' not in p['label']:
+            out.append({'kind': 'message', 'title': 'Message', 'value': p['value'],
+                        'uri': 'sms:' + re.sub(r'[^\d+]', '', p['value']), 'icon': 'mail-message,dialog-messages',
+                        'copy': p['value']})
+    for e in c['emails']:
+        out.append({'kind': 'email', 'title': 'Email ' + e['label'], 'value': e['value'],
+                    'uri': 'mailto:' + e['value'], 'icon': 'mail-message-new,mail-send', 'copy': e['value']})
+    for a in c['addresses']:
+        t = address_text(a)
+        out.append({'kind': 'map', 'title': 'Map ' + a['label'], 'value': t,
+                    'uri': 'https://www.openstreetmap.org/search?query=' + quote(t.replace('\n', ', ')),
+                    'icon': 'mark-location,map-flat', 'copy': t})
+    if c.get('website'):
+        w = c['website']
+        out.append({'kind': 'web', 'title': 'View website', 'value': w,
+                    'uri': w if re.match(r'^[a-z][a-z0-9+.-]*:', w, re.I) else 'https://' + w,
+                    'icon': 'internet-web-browser,globe', 'copy': w})
+    for title, value in (('Company', c.get('company')), ('Job title', c.get('title')),
+                         ('Nickname', c.get('nickname')), ('Birthday', date_text(c.get('birthday'))),
+                         ('Anniversary', date_text(c.get('anniversary')))):
+        if value:
+            out.append({'kind': 'info', 'title': title, 'value': value, 'copy': value})
+    if c.get('notes', '').strip():
+        out.append({'kind': 'note', 'title': 'Notes', 'value': c['notes'].strip(), 'copy': c['notes'].strip()})
+    if c.get('categories'):
+        out.append({'kind': 'info', 'title': 'Groups', 'value': ', '.join(c['categories']),
+                    'copy': ', '.join(c['categories'])})
+    return out
+
+
+def when_text(t, now=None):
+    """3:42 PM today, Yesterday, a weekday within a week, else 12/20/2026 (as the Phone app)."""
+    now = now or time.time()
+    lt, ln = time.localtime(t), time.localtime(now)
+    day = time.mktime((ln.tm_year, ln.tm_mon, ln.tm_mday, 0, 0, 0, 0, 0, -1))
+    if t >= day:
+        return time.strftime('%I:%M %p', lt).lstrip('0')
+    if t >= day - 86400:
+        return 'Yesterday'
+    if t >= day - 6 * 86400:
+        return time.strftime('%A', lt)
+    return '%d/%d/%d' % (lt.tm_mon, lt.tm_mday, lt.tm_year)
+
+
+def call_rows(c, history, now=None):
+    """The calls with C's numbers in a Phone history list, newest first."""
+    out = []
+    for e in history:
+        for p in c['phones']:
+            if lumia_apps.same_number(p['value'], e.get('number', '')):
+                kind = 'Missed call' if e.get('missed') else 'Incoming' if e.get('incoming') else 'Outgoing'
+                s = int(e.get('duration', 0))
+                dur = '' if e.get('missed') or not s else ', %d:%02d' % (s // 60, s % 60)
+                out.append({'title': kind, 'detail': '%s, %s%s' % (p['label'], when_text(e['start'], now), dur),
+                            'missed': bool(e.get('missed')), 'number': p['value']})
+                break
+    return out
+
+
+# ---------------------------------------------------------------- the address book (a folder of .vcf files)
+
+class ChangedOnDisk(Exception):
+    pass
+
+
+class Book:
+    """The cards in DIRECTORY. A card's key is 'FILE:INDEX' (a file may hold several cards)."""
+
+    def __init__(self, directory, deleted, photos):
+        self.dir, self.deleted, self.photos = directory, deleted, photos
+        self.cards = {}
+        self.blocks = {}
+        self.stamp = None
+
+    def files(self):
+        try:
+            return sorted(f for f in os.listdir(self.dir) if f.lower().endswith('.vcf'))
+        except OSError:
+            return []
+
+    def load(self, force=False):
+        files = self.files()
+        stamp = []
+        for f in files:
+            try:
+                st = os.stat(os.path.join(self.dir, f))
+                stamp.append((f, st.st_mtime_ns, st.st_size))
+            except OSError:
+                pass
+        if stamp == self.stamp and not force:
+            return self.cards
+        cards, blocks = {}, {}
+        for f, _, _ in stamp:
+            try:
+                with open(os.path.join(self.dir, f), encoding='utf-8', errors='replace', newline='') as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+            found = re.findall(r'BEGIN:VCARD.*?END:VCARD[^\r\n]*', text, re.S | re.I)
+            blocks[f] = found
+            for i, b in enumerate(found):
+                c = parse_card(b)
+                c['key'] = '%s:%d' % (f, i)
+                c['photo_file'] = self.photo_file(c)
+                cards[c['key']] = c
+        self.cards, self.blocks, self.stamp = cards, blocks, stamp
+        return cards
+
+    def photo_file(self, c):
+        """A cached image file of the card's PHOTO (embedded data), or ''."""
+        if not c.get('photo') or not self.photos:
+            return ''
+        params, value = c['photo']
+        data = None
+        m = re.match(r'^data:image/(\w+);base64,(.*)$', value, re.S | re.I)
+        try:
+            if m:
+                data = base64.b64decode(m.group(2))
+            elif [e for e in params.get('ENCODING', []) if e.upper() in ('B', 'BASE64')]:
+                data = base64.b64decode(value)
+        except ValueError:
+            return ''
+        if not data:
+            return ''
+        ext = '.png' if data[:4] == b'\x89PNG' else '.jpg'
+        path = os.path.join(self.photos, hashlib.sha1(data).hexdigest()[:16] + ext)
+        if not os.path.exists(path):
+            try:
+                os.makedirs(self.photos, exist_ok=True)
+                with open(path + '.new', 'wb') as f:
+                    f.write(data)
+                os.replace(path + '.new', path)
+            except OSError:
+                return ''
+        return path
+
+    def _read_blocks(self, f):
+        with open(os.path.join(self.dir, f), encoding='utf-8', errors='replace', newline='') as fh:
+            return re.findall(r'BEGIN:VCARD.*?END:VCARD[^\r\n]*', fh.read(), re.S | re.I)
+
+    def _write(self, f, blocks):
+        path = os.path.join(self.dir, f)
+        with open(path + '.new', 'w', encoding='utf-8', newline='') as fh:
+            fh.write(''.join(b if b.endswith('\n') else b + '\r\n' for b in blocks))
+        os.replace(path + '.new', path)
+
+    def _check(self, key):
+        f, i = key.rsplit(':', 1)
+        i = int(i)
+        current = self._read_blocks(f)
+        if i >= len(current) or current[i] != self.blocks.get(f, [None] * (i + 1))[i]:
+            raise ChangedOnDisk(key)
+        return f, i, current
+
+    def save(self, c):
+        """Write card C (its 'key' empty for a new one); returns its key."""
+        text = card_text(c)
+        if c.get('key'):
+            f, i, blocks = self._check(c['key'])
+            blocks[i] = text
+            self._write(f, blocks)
+            key = c['key']
+        else:
+            os.makedirs(self.dir, exist_ok=True)
+            uid = 'lumia-' + uuid.uuid4().hex[:16]
+            if not any(ln.upper().startswith('UID:') for ln in c.get('keep', [])):
+                c['keep'] = ['UID:' + uid] + list(c.get('keep', []))
+            text = card_text(c)
+            f = uid + '.vcf'
+            self._write(f, [text])
+            key = f + ':0'
+        self.load(force=True)
+        return key
+
+    def delete(self, key):
+        """Move the card to the deleted folder (its own .vcf file there)."""
+        f, i, blocks = self._check(key)
+        os.makedirs(self.deleted, exist_ok=True)
+        dest = os.path.join(self.deleted, '%s-%d-%s' % (time.strftime('%Y%m%d-%H%M%S'), i, f))
+        if len(blocks) == 1:
+            shutil.move(os.path.join(self.dir, f), dest)
+        else:
+            with open(dest, 'w', encoding='utf-8', newline='') as fh:
+                fh.write(blocks[i])
+            self._write(f, blocks[:i] + blocks[i + 1:])
+
+    def import_text(self, text):
+        """Each card of vCard TEXT as a new file; returns how many."""
+        n = 0
+        os.makedirs(self.dir, exist_ok=True)
+        for b in re.findall(r'BEGIN:VCARD.*?END:VCARD[^\r\n]*', text, re.S | re.I):
+            self._write('lumia-%s.vcf' % uuid.uuid4().hex[:16], [b])
+            n += 1
+        self.load(force=True)
+        return n
+
+
+# ---------------------------------------------------------------- demo contacts (test runs and --demo)
+
+DEMO = [
+    ('Ann', 'Lee', 'CELL:+1 425 555 0100', 'Lakeside Clinic', 'Nurse', '1990-05-17', 'Family'),
+    ('Ben', 'Ortiz', 'WORK:+1 425 555 0142', '', '', '', 'Family'),
+    ('Carla', 'Mendes', 'CELL:+44 20 7946 0958', 'Harbor Books', 'Editor', '', 'Work'),
+    ('David', 'Kim', 'CELL:+1 206 555 0123', '', '', '--1203', 'Work'),
+    ('Emma', 'Novak', 'HOME:+420 555 010 203', '', '', '', 'Work'),
+    ('Farah', 'Haddad', 'CELL:+1 425 555 0177', '', '', '', ''),
+    ('George', 'Brown', 'CELL:+1 425 555 0188', '', '', '', ''),
+    ('Hana', 'Sato', 'CELL:+81 3 5555 0101', '', '', '', ''),
+    ('Ivan', 'Petrov', '', '', '', '', ''),
+    ('Julia', 'Rossi', 'CELL:+39 06 5555 0102', '', '', '', ''),
+    ('Liam', "O'Neil", 'CELL:+353 1 555 0103', '', '', '', ''),
+    ('Maya', 'Singh', 'CELL:+91 22 5555 0104', '', '', '', ''),
+    ('Noah', 'Wright', 'WORK:+1 425 555 0155', '', '', '', ''),
+    ('Olivia', 'Chen', 'CELL:+1 425 555 0166', '', '', '', ''),
+    ('Sophie', 'Martin', 'CELL:+33 1 55 55 01 05', '', '', '', ''),
+    ('Zoe', 'Adams', 'CELL:+1 425 555 0199', '', '', '', ''),
+]
+
+
+def demo_text():
+    out = []
+    for first, last, tel, org, title, bday, group in DEMO:
+        lines = ['BEGIN:VCARD', 'VERSION:3.0', 'UID:demo-' + first.lower(), 'FN:%s %s' % (first, last),
+                 'N:%s;%s;;;' % (escape(last), escape(first))]
+        if tel:
+            kind, num = tel.split(':', 1)
+            lines.append('TEL;TYPE=%s:%s' % (kind, num))
+        lines.append('EMAIL;TYPE=INTERNET,HOME:%s.%s@example.com' % (first.lower(), re.sub(r'\W', '', last.lower())))
+        if first == 'Ann':
+            lines += ['TEL;TYPE=WORK:+1 425 555 0101', 'EMAIL;TYPE=INTERNET,WORK:ann.lee@example.org',
+                      'ADR;TYPE=HOME:;;12 Pine Street;Redmond;WA;98052;USA', 'URL:example.com/ann',
+                      'NOTE:Allergic to peanuts.\\nPrefers texts.', 'NICKNAME:Annie']
+        if org:
+            lines.append('ORG:' + org)
+        if title:
+            lines.append('TITLE:' + title)
+        if bday:
+            lines.append('BDAY:' + bday)
+        if group:
+            lines.append('CATEGORIES:' + group)
+        lines.append('END:VCARD')
+        out.append('\r\n'.join(lines) + '\r\n')
+    return ''.join(out)
+
+
+def demo_history(now):
+    return [{'number': '+1 425 555 0100', 'incoming': True, 'start': now - 600, 'duration': 312},
+            {'number': '+1 425 555 0101', 'incoming': False, 'start': now - 90000, 'duration': 65},
+            {'number': '+1 425 555 0100', 'incoming': True, 'missed': True, 'start': now - 3 * 86400}]
+
+
+# ---------------------------------------------------------------- self-test (no Qt)
+
+def selftest():
+    fails = []
+
+    def check(what, got, want):
+        if got != want:
+            fails.append('%s: got %r, want %r' % (what, got, want))
+
+    v21 = ('BEGIN:VCARD\r\nVERSION:2.1\r\nN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:M=C3=BCller;J=C3=BCrgen;;;\r\n'
+           'TEL;CELL;VOICE:+49 30 5550 1234\r\nTEL;WORK:030 5550 99\r\n'
+           'NOTE;ENCODING=QUOTED-PRINTABLE:line one=0D=0A=\r\nline two\r\nEND:VCARD\r\n')
+    c = parse_card(v21)
+    check('2.1 name', (c['name']['first'], c['name']['last']), ('J\u00fcrgen', 'M\u00fcller'))
+    check('2.1 phones', [(p['label'], p['value']) for p in c['phones']],
+          [('Mobile', '+49 30 5550 1234'), ('Work', '030 5550 99')])
+    check('2.1 soft break', c['notes'], 'line one\r\nline two')
+    text = card_text(c)
+    check('2.1 rewritten as 3.0', 'VERSION:3.0' in text and 'TEL;TYPE=CELL:+49 30 5550 1234' in text, True)
+    v30 = ('BEGIN:VCARD\r\nVERSION:3.0\r\nUID:abc-1\r\nFN:Ann Lee\r\nN:Lee;Ann;;Dr.;\r\n'
+           'TEL;TYPE=CELL,VOICE;TYPE=PREF:+1 425 555 0100\r\nEMAIL;TYPE=INTERNET,WORK:ann@example.org\r\n'
+           'ADR;TYPE=HOME:;;12 Pine St\\, Apt 3;Redmond;WA;98052;USA\r\nORG:Lakeside;Ward 4\r\n'
+           'PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQSkZJRgABAQAAAQABAAD\r\n MAAAA=\r\nX-FOO:keep me\r\n'
+           'NOTE:a\\, b\\nc\r\nBDAY:1990-05-17\r\nCATEGORIES:Family,Friends\r\nEND:VCARD\r\n')
+    c = parse_card(v30)
+    check('3.0 fields', (c['uid'], c['name']['prefix'], c['company'], c['org_rest'], c['notes'], c['categories']),
+          ('abc-1', 'Dr.', 'Lakeside', 'Ward 4', 'a, b\nc', ['Family', 'Friends']))
+    check('3.0 address', (c['addresses'][0]['street'], c['addresses'][0]['code']), ('12 Pine St, Apt 3', '98052'))
+    check('3.0 photo unfolded', c['photo'][1], '/9j/4AAQSkZJRgABAQAAAQABAADMAAAA=')
+    c['phones'][0]['value'] = '+1 425 555 0111'
+    c['phones'].append({'label': 'Home', 'value': '+1 425 555 0112'})
+    c['emails'][0]['label'] = 'Personal'
+    c['categories'] = ['Family']
+    text = card_text(c)
+    check('kept lines', all(x in text for x in ('UID:abc-1', 'X-FOO:keep me', 'PHOTO;ENCODING=b;TYPE=JPEG:')),
+          True)
+    check('kept params', 'TEL;TYPE=CELL,VOICE;TYPE=PREF:+1 425 555 0111' in text, True)
+    check('new phone', 'TEL;TYPE=HOME:+1 425 555 0112' in text, True)
+    check('relabelled', 'EMAIL;TYPE=INTERNET,HOME:ann@example.org' in text, True)
+    check('escaped', 'ADR;TYPE=HOME:;;12 Pine St\\, Apt 3;Redmond;WA;98052;USA' in text, True)
+    check('fn', 'FN:Dr. Ann Lee' in text, True)
+    c2 = parse_card(text)
+    check('round trip', ([p['value'] for p in c2['phones']], c2['notes'], c2['categories'], c2['company'],
+                         c2['org_rest'], c2['photo'][1][:8]),
+          (['+1 425 555 0111', '+1 425 555 0112'], 'a, b\nc', ['Family'], 'Lakeside', 'Ward 4', '/9j/4AAQ'))
+    check('fold', all(len(x) <= 75 for x in card_text(dict(c2, notes='x' * 200)).split('\r\n')), True)
+    c4 = parse_card('BEGIN:VCARD\nVERSION:4.0\nFN:Bo\nTEL;VALUE=uri;TYPE=cell:tel:+1-555-0100\n'
+                    'ANNIVERSARY:20100612\nEND:VCARD\n')
+    check('4.0', (c4['name']['first'], c4['phones'][0]['value'], c4['anniversary']), ('Bo', '+1-555-0100', '20100612'))
+    check('4.0 anniversary', 'ANNIVERSARY:20100612' in card_text(c4) and 'X-ANNIV' not in card_text(c4), True)
+    check('4.0 tel', 'TEL;TYPE=cell:+1-555-0100' in card_text(c4), True)
+    check('date text', (date_text('1990-05-17'), date_text('--1203'), date_text('20100612'), date_text('x')),
+          ('May 17, 1990', 'December 3', 'June 12, 2010', 'x'))
+    check('make date', (make_date(1990, 5, 7), make_date(0, 12, 3)), ('1990-05-07', '--1203'))
+    ann = parse_card(v30)
+    check('display', (display_name(ann), display_name(ann, 'last_first')), ('Ann Lee', 'Lee, Ann'))
+    check('sort keys', (sort_key(ann), sort_key(ann, 'last')), ('ann lee', 'lee ann'))
+    check('letters', [letter(k) for k in ('\u00e9mile', '+1 555', 'zoe', '\u0436\u0435\u043d\u044f')],
+          ['E', '#', 'Z', '\u0416'])
+    check('letter order', sorted(['Z', '#', '\u0416', 'A'], key=letter_order), ['#', 'A', 'Z', '\u0416'])
+    check('search', [matches(ann, t) for t in ('le', 'ann l', '555 01', 'example.org', 'q')],
+          [True, True, True, True, False])
+    rows = slabs(ann)
+    check('slabs', [r['title'] for r in rows], ['Call Mobile', 'Message', 'Email Work', 'Map Home', 'Company',
+                                                'Birthday', 'Notes', 'Groups'])
+    check('sms uri', rows[1]['uri'], 'sms:+14255550100')
+    check('map uri', '=12%20Pine%20St%2C%20Apt%203%2C%20Redmond%20WA%2098052%2C%20USA' in rows[3]['uri'], True)
+    now = time.mktime((2026, 12, 24, 15, 0, 0, 0, 0, -1))
+    check('history', [(r['title'], r['detail']) for r in call_rows(ann, demo_history(now), now)],
+          [('Incoming', 'Mobile, 2:50 PM, 5:12'), ('Missed call', 'Mobile, Monday')])
+    nameless = parse_card('BEGIN:VCARD\nVERSION:3.0\nTEL:0700 111 222\nEND:VCARD')
+    check('nameless', (display_name(nameless), letter(sort_key(nameless))), ('0700 111 222', '#'))
+
+    tmp = tempfile.mkdtemp(prefix='lumia-people-test-')
+    try:
+        book = Book(os.path.join(tmp, 'vcf'), os.path.join(tmp, 'deleted'), os.path.join(tmp, 'photos'))
+        os.makedirs(book.dir)
+        with open(os.path.join(book.dir, 'two.vcf'), 'w', encoding='utf-8', newline='') as f:
+            f.write(v30 + v21)
+        cards = book.load()
+        check('book', sorted(display_name(x) for x in cards.values()), ['Ann Lee', 'J\u00fcrgen M\u00fcller'])
+        check('photo cached', os.path.isfile(cards['two.vcf:0']['photo_file']), True)
+        c = dict(cards['two.vcf:1'])
+        c['title'] = 'Engineer'
+        book.save(c)
+        with open(os.path.join(book.dir, 'two.vcf'), encoding='utf-8', newline='') as f:
+            both = f.read()
+        check('other card untouched', v30 in both and 'TITLE:Engineer' in both, True)
+        key = book.save(parse_card('BEGIN:VCARD\nVERSION:3.0\nFN:New Person\nN:Person;New;;;\nEND:VCARD'))
+        check('new file', key.startswith('lumia-') and key.endswith('.vcf:0'), True)
+        check('new uid', book.cards[key]['uid'].startswith('lumia-'), True)
+        with open(os.path.join(book.dir, 'two.vcf'), 'a', encoding='utf-8') as f:
+            f.write('\r\n')
+        old = book.cards['two.vcf:0']
+        book.blocks['two.vcf'][0] = 'something else'
+        try:
+            book.save(old)
+            check('changed on disk', 'saved', 'refused')
+        except ChangedOnDisk:
+            pass
+        book.load(force=True)
+        book.delete('two.vcf:0')
+        cards = book.load()
+        check('deleted one of two', sorted(display_name(x) for x in cards.values()),
+              ['J\u00fcrgen M\u00fcller', 'New Person'])
+        check('moved, not erased', len(os.listdir(book.deleted)), 1)
+        book.delete(key)
+        check('file moved', os.path.exists(os.path.join(book.dir, key.split(':')[0])), False)
+        check('import', book.import_text(demo_text()), len(DEMO))
+        check('demo groups', sorted({g for x in book.load().values() for g in x['categories']}), ['Family', 'Work'])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    for f in fails:
+        print('selftest FAIL ' + f)
+    print('selftest: %d checks failed' % len(fails))
+    return 1 if fails else 0
+
+
+# ---------------------------------------------------------------- Qt side
+
+def plain(v):
+    """A QJSValue or QVariant from QML as plain Python (dicts, lists, strings)."""
+    if hasattr(v, 'toVariant'):
+        v = v.toVariant()
+    if isinstance(v, dict):
+        return {str(k): plain(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [plain(x) for x in v]
+    return v
+
+
+def make_backends(lumia, log, args):
+    from PyQt5.QtCore import QFileSystemWatcher, QObject, QTimer, pyqtProperty, pyqtSignal, pyqtSlot
+
+    class People(QObject):
+        changed = pyqtSignal()
+        groupsChanged = pyqtSignal()
+        optionsChanged = pyqtSignal()
+
+        def __init__(self):
+            super().__init__()
+            d = lumia_apps.data_dir(APP)
+            cache = os.path.expanduser('~/.cache/' + APP)
+            if lumia.demo:                      # test runs and --demo: made-up contacts in a temporary folder
+                self.tmp = tempfile.mkdtemp(prefix='lumia-people-demo-')
+                self.book = Book(os.path.join(self.tmp, 'vcf'), os.path.join(self.tmp, 'deleted'),
+                                 os.path.join(self.tmp, 'photos'))
+                self.book.import_text(demo_text())
+                log('demo contacts in %s' % self.tmp)
+            else:
+                self.tmp = None
+                self.book = Book(lumia_apps.VCARD_DIR, os.path.join(d, 'deleted'), os.path.join(cache, 'photos'))
+            self.opts = lumia_apps.JsonStore(None if lumia.demo else os.path.join(d, 'options.json'),
+                                             {'sortBy': 'first', 'displayBy': 'first_last', 'hideNoPhone': False,
+                                              'groups': []})
+            self.err = ''
+            self.watch = QFileSystemWatcher()
+            self.watch.directoryChanged.connect(lambda _p: self.settle.start())
+            self.settle = QTimer()              # a burst of file changes becomes one reload
+            self.settle.setSingleShot(True)
+            self.settle.setInterval(400)
+            self.settle.timeout.connect(self.refresh)
+            self.rewatch()
+            self.book.load()
+
+        def rewatch(self):
+            if os.path.isdir(self.book.dir) and self.book.dir not in self.watch.directories():
+                self.watch.addPath(self.book.dir)
+
+        def cleanup(self):
+            if self.tmp:
+                shutil.rmtree(self.tmp, ignore_errors=True)
+
+        def opt(self, k):
+            return self.opts.data.get(k, {'sortBy': 'first', 'displayBy': 'first_last'}.get(k))
+
+        def item(self, c):
+            name = display_name(c, self.opt('displayBy'))
+            return {'key': c['key'], 'name': name, 'letter': letter(sort_key(c, self.opt('sortBy'))),
+                    'photo': c.get('photo_file') or '', 'phones': len(c['phones']),
+                    'initials': lumia_apps.initials(display_name(c))}
+
+        def sorted_cards(self, cards=None):
+            by = self.opt('sortBy')
+            cards = list(self.book.load().values()) if cards is None else cards
+            return sorted(cards, key=lambda c: (letter_order(letter(sort_key(c, by))), sort_key(c, by)))
+
+        @pyqtSlot()
+        def refresh(self):
+            self.book.load()
+            self.rewatch()
+            self.changed.emit()
+            self.groupsChanged.emit()
+
+        # ---- the list
+        @pyqtProperty('QVariantList', notify=changed)
+        def contacts(self):
+            cards = self.sorted_cards()
+            if self.opts.data.get('hideNoPhone'):
+                cards = [c for c in cards if c['phones']]
+            return [self.item(c) for c in cards]
+
+        @pyqtProperty(int, notify=changed)
+        def total(self):
+            return len(self.book.load())
+
+        @pyqtSlot(str, result='QVariantList')
+        def search(self, text):
+            return [self.item(c) for c in self.sorted_cards() if matches(c, text)]
+
+        @pyqtProperty('QVariantList', notify=changed)
+        def letters(self):
+            return sorted({x['letter'] for x in self.contacts}, key=letter_order)
+
+        # ---- one contact
+        def get(self, key):
+            return self.book.load().get(key)
+
+        @pyqtSlot(str, result='QVariantMap')
+        def card(self, key):
+            c = self.get(key)
+            if not c:
+                return {}
+            return {'key': key, 'name': display_name(c, self.opt('displayBy')), 'initials':
+                    lumia_apps.initials(display_name(c)), 'photo': c.get('photo_file') or '', 'slabs': slabs(c),
+                    'company': ', '.join(x for x in (c.get('title'), c.get('company')) if x)}
+
+        @pyqtSlot(str, result='QVariantList')
+        def history(self, key):
+            c = self.get(key)
+            if not c:
+                return []
+            if lumia.demo:
+                hist = demo_history(time.time())
+            else:
+                try:
+                    with open(os.path.expanduser('~/.local/share/lumia-phone/history.json'), encoding='utf-8') as f:
+                        hist = json.load(f)
+                except (OSError, ValueError):
+                    hist = []
+            return call_rows(c, hist if isinstance(hist, list) else [])
+
+        @pyqtSlot(str, result='QVariantMap')
+        def editModel(self, key):
+            """The fields of a card for the edit page (a new, empty one for '')."""
+            c = self.get(key) if key else None
+            if not c:
+                c = parse_card('BEGIN:VCARD\nVERSION:3.0\nEND:VCARD')
+                c['phones'] = [{'label': 'Mobile', 'value': ''}]
+                c['key'] = ''
+            m = {k: c[k] for k in ('key', 'name', 'nickname', 'company', 'title', 'website', 'birthday',
+                                   'anniversary', 'notes', 'categories')}
+            m['phones'] = [{'label': p['label'], 'value': p['value'], 'i': i} for i, p in enumerate(c['phones'])]
+            m['emails'] = [{'label': p['label'], 'value': p['value'], 'i': i} for i, p in enumerate(c['emails'])]
+            m['addresses'] = [{'label': a['label'], 'street': a['street'], 'city': a['city'], 'region': a['region'],
+                               'code': a['code'], 'country': a['country'], 'i': i}
+                              for i, a in enumerate(c['addresses'])]
+            m['initials'] = lumia_apps.initials(display_name(c)) if key else ''
+            m['photo'] = c.get('photo_file') or ''
+            return m
+
+        @pyqtSlot(str, result='QVariantList')
+        def labels(self, kind):
+            return {'phone': PHONE_LABELS, 'email': EMAIL_LABELS, 'address': ADDRESS_LABELS,
+                    'other': OTHER_FIELDS}.get(kind, [])
+
+        @pyqtSlot('QVariant', result=str)
+        def save(self, model):
+            """Save the edit page's fields; returns the card's key, or '' (error says why)."""
+            m = plain(model)
+            key = m.get('key') or ''
+            base = self.get(key) if key else parse_card('BEGIN:VCARD\nVERSION:3.0\nEND:VCARD')
+            if key and not base:
+                self.err = "Couldn't find that contact"
+                return ''
+            c = dict(base)
+            c['key'] = key
+            c['name'] = {k: (m.get('name', {}).get(k) or '').strip()
+                         for k in ('first', 'middle', 'last', 'prefix', 'suffix')}
+            c['fn'] = ''
+            for k in ('nickname', 'company', 'title', 'website', 'birthday', 'anniversary', 'notes'):
+                c[k] = (m.get(k) or '').strip() if k != 'notes' else (m.get(k) or '')
+
+            def merged(old, new, fields):
+                out = []
+                for e in new:
+                    i = e.get('i')
+                    prev = dict(old[int(i)]) if isinstance(i, (int, float)) and 0 <= int(i) < len(old) else {}
+                    prev.update({f: (e.get(f) or '').strip() for f in fields})
+                    out.append(prev)
+                return out
+            c['phones'] = merged(base['phones'], m.get('phones', []), ('label', 'value'))
+            c['emails'] = merged(base['emails'], m.get('emails', []), ('label', 'value'))
+            c['addresses'] = merged(base['addresses'], m.get('addresses', []),
+                                    ('label', 'street', 'city', 'region', 'code', 'country'))
+            if not (full_name(c['name']) or c['company'] or any(p['value'] for p in c['phones']) or
+                    any(e['value'] for e in c['emails'])):
+                self.err = 'Add a name, a phone number or an email address first.'
+                return ''
+            try:
+                key = self.book.save(c)
+            except ChangedOnDisk:
+                self.err = 'This contact was changed by another app while you edited it. Open it again and redo ' \
+                           'your changes.'
+                self.refresh()
+                return ''
+            except OSError as e:
+                self.err = "Couldn't save the contact: %s" % e.strerror
+                return ''
+            log('saved a contact (%s)' % ('new' if not m.get('key') else 'edited'))
+            self.rewatch()
+            self.changed.emit()
+            self.groupsChanged.emit()
+            return key
+
+        @pyqtSlot(result=str)
+        def lastError(self):
+            return self.err
+
+        @pyqtSlot('QVariantList', result=int)
+        def remove(self, keys):
+            """Delete (move to the deleted folder) the cards KEYS; later indexes in a file first."""
+            done = 0
+            for key in sorted(plain(keys), key=lambda k: (k.rsplit(':', 1)[0], -int(k.rsplit(':', 1)[1]))):
+                try:
+                    self.book.delete(key)
+                    self.book.load(force=True)
+                    done += 1
+                except (ChangedOnDisk, OSError, ValueError) as e:
+                    log('delete failed: %s' % e)
+            log('deleted %d contact(s) (moved to %s)' % (done, self.book.deleted))
+            self.refresh()
+            return done
+
+        @pyqtSlot(str, result=str)
+        def share(self, key):
+            """Save the card as NAME.vcf in ~/Downloads; returns the file's name."""
+            c = self.get(key)
+            if not c:
+                return ''
+            d = os.path.join(self.tmp, 'Downloads') if self.tmp else os.path.expanduser('~/Downloads')
+            os.makedirs(d, exist_ok=True)
+            base = re.sub(r'[/\\:*?"<>|\x00]', '_', display_name(c)).strip() or 'contact'
+            name, n = base + '.vcf', 2
+            while os.path.exists(os.path.join(d, name)):
+                name, n = '%s (%d).vcf' % (base, n), n + 1
+            with open(os.path.join(d, name), 'w', encoding='utf-8', newline='') as f:
+                f.write(card_text(c))
+            return name
+
+        # ---- dates
+        @pyqtSlot(str, result=str)
+        def dateText(self, value):
+            return date_text(value)
+
+        @pyqtSlot(str, result='QVariantMap')
+        def dateParts(self, value):
+            p = parse_date(value)
+            t = time.localtime()
+            return {'year': p[0], 'month': p[1], 'day': p[2]} if p else {'year': 0, 'month': t.tm_mon,
+                                                                          'day': t.tm_mday}
+
+        @pyqtSlot(int, int, int, result=str)
+        def makeDate(self, y, mo, d):
+            return make_date(y, mo, d)
+
+        # ---- groups (CATEGORIES)
+        def group_names(self):
+            names = {g for c in self.book.load().values() for g in c['categories']}
+            names |= set(self.opts.data.get('groups', []))
+            return sorted(names, key=str.lower)
+
+        @pyqtProperty('QVariantList', notify=groupsChanged)
+        def groups(self):
+            cards = self.book.load().values()
+            return [{'name': g, 'count': sum(1 for c in cards if g in c['categories'])} for g in self.group_names()]
+
+        @pyqtSlot(str, result='QVariantList')
+        def members(self, group):
+            return [dict(self.item(c), phone=(c['phones'][0]['value'] if c['phones'] else ''),
+                         email=(c['emails'][0]['value'] if c['emails'] else ''))
+                    for c in self.sorted_cards() if group in c['categories']]
+
+        @pyqtSlot(str, str, 'QVariantList', result=bool)
+        def saveGroup(self, old, new, keys):
+            """Rename OLD to NEW (or create NEW) with the cards KEYS as its members."""
+            new = new.strip()
+            if not new:
+                return False
+            if new != old and new in self.group_names():
+                self.err = "There's already a group with that name\u2014try a different one."
+                return False
+            keys = set(plain(keys))
+            failed = 0
+            for c in list(self.book.load().values()):
+                cats = [g for g in c['categories'] if g not in (old, new)]
+                if c['key'] in keys:
+                    cats.append(new)
+                if cats != c['categories']:
+                    try:
+                        self.book.save(dict(c, categories=cats))
+                    except (ChangedOnDisk, OSError) as e:
+                        failed += 1
+                        log('group save failed: %s' % e)
+            groups = [g for g in self.opts.data.get('groups', []) if g not in (old, new)] + [new]
+            self.opts.data['groups'] = groups
+            self.opts.save()
+            self.refresh()
+            if failed:
+                self.err = "Some contacts couldn't be changed."
+            return not failed
+
+        @pyqtSlot(str)
+        def deleteGroup(self, group):
+            for c in list(self.book.load().values()):
+                if group in c['categories']:
+                    try:
+                        self.book.save(dict(c, categories=[g for g in c['categories'] if g != group]))
+                    except (ChangedOnDisk, OSError) as e:
+                        log('group delete failed: %s' % e)
+            self.opts.data['groups'] = [g for g in self.opts.data.get('groups', []) if g != group]
+            self.opts.save()
+            self.refresh()
+
+        # ---- options and import
+        @pyqtProperty('QVariantMap', notify=optionsChanged)
+        def options(self):
+            return {k: self.opts.data.get(k) for k in ('sortBy', 'displayBy', 'hideNoPhone')}
+
+        @pyqtSlot(str, 'QVariant')
+        def setOption(self, k, v):
+            v = plain(v)
+            if self.opts.data.get(k) != v:
+                self.opts.data[k] = v
+                self.opts.save()
+                self.optionsChanged.emit()
+                self.changed.emit()
+
+        @pyqtSlot(result='QVariantList')
+        def vcardFiles(self):
+            d = os.path.join(self.tmp, 'Downloads') if self.tmp else os.path.expanduser('~/Downloads')
+            out = []
+            try:
+                names = sorted(f for f in os.listdir(d) if f.lower().endswith('.vcf'))
+            except OSError:
+                names = []
+            for f in names:
+                try:
+                    with open(os.path.join(d, f), encoding='utf-8', errors='replace') as fh:
+                        n = len(re.findall(r'BEGIN:VCARD', fh.read(), re.I))
+                except OSError:
+                    continue
+                out.append({'path': os.path.join(d, f), 'name': f, 'count': n})
+            return out
+
+        @pyqtSlot(str, result=int)
+        def importFile(self, path):
+            try:
+                with open(path, encoding='utf-8', errors='replace') as f:
+                    n = self.book.import_text(f.read())
+            except OSError as e:
+                log('import failed: %s' % e)
+                return 0
+            log('imported %d contact(s)' % n)
+            self.refresh()
+            return n
+
+        @pyqtProperty(str, constant=True)
+        def folder(self):
+            return self.book.dir.replace(os.path.expanduser('~'), '~', 1)
+
+    people = People()
+    from PyQt5.QtCore import QCoreApplication
+    QCoreApplication.instance().aboutToQuit.connect(people.cleanup)
+    return {'people': people}
+
+
+def main(argv):
+    if '--selftest' in argv:
+        return selftest()
+    return lumia_apps.run(APP, QML, make_backends, TEST_STEPS, argv, icon='im-user')
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

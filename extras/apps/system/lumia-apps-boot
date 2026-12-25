@@ -1,6 +1,6 @@
 #!/bin/bash
-# Boot switch for the Lumia apps (lumia-browser, lumia-phone, lumia-messaging; extras/apps), run once at boot by
-# lumia-apps-boot.service, before the display manager. Writes /run/lumia-apps/mode:
+# Boot switch for the Lumia apps (lumia-browser, lumia-phone, lumia-messaging, lumia-people; extras/apps), run
+# once at boot by lumia-apps-boot.service, before the display manager. Writes /run/lumia-apps/mode:
 #   D:\linux\apps.flag (one boot; deleted here): "test". /run/lumia-apps/test-run then exists, so the desktop
 #     session's autostart runs lumia-apps-test: each app opens its pages one by one with demo data, saves a
 #     screenshot of each and its log, and quits. lumia-apps-log copies all of it to D:\linux\logs\apps-HHMMSS\.
