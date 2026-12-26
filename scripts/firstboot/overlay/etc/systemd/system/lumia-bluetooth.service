@@ -1,0 +1,16 @@
+[Unit]
+Description=Lumia 950 Bluetooth: gives hci0 a public address so BlueZ can use it (only with bluetooth.flag)
+# lumia-bluetooth reads D:\linux\bluetooth.flag and logs to D:\linux\logs, so it starts after that mount. Without
+# the flag it exits at once. bluetoothd need not run first (it picks up hci0 when the kernel announces it), but
+# ordering after it keeps the log's BlueZ check short.
+After=mnt-lumiaboot.mount bluetooth.service
+Wants=mnt-lumiaboot.mount
+
+[Service]
+# simple, not oneshot: the wait for hci0 (up to ~2.5 min in the worst case) must not hold up boot targets
+Type=simple
+ExecStart=/usr/local/sbin/lumia-bluetooth
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

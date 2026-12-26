@@ -23,7 +23,7 @@ every test.
 | Auto-rotation; accelerometer/gyro at I2C 2-0068 | `lumia-rotate` (from userspace over I2C) | Works: the accelerometer (an InvenSense ICM-20x48-family chip) turns the screen with `xrandr`, the panel dark for a moment (`D:\linux\rotateanim.flag` uses an animated turn with no dark panel instead); turns wait while the screen is off; `D:\linux\norotate.flag` turns it off. Gyro unused |
 | Compass, pressure, light/proximity | | Detected |
 | Hall sensor (flip cover) | | Detected; it reads "closed" without a cover, so lid actions are off |
-| Bluetooth: QCA6174 over UART | | Firmware loads, setup completes |
+| Bluetooth: QCA6174 over UART | stock `hci_uart`/`btqca`; `lumia-bluetooth` (sets the address) | The adapter works in BlueZ on a boot with `D:\linux\bluetooth.flag` (2026-12-25): the generic firmware leaves the chip without a real address, so the kernel held it back from BlueZ until `lumia-bluetooth` gave it a fixed per-phone address. A scan found a nearby device. Pairing and audio not yet tested |
 | Wi-Fi: QCA6174 over PCIe | `lumia-wifi-pcie` (PCIe host for the link the UEFI trained), stock `ath10k_pci` | Works on every boot (since 2026-12-23): joins a saved WPA2/WPA3 network by itself about 104 s after power-on and reaches the internet; 2.4 and 5 GHz. `D:\linux\nowifi.flag` turns it off |
 | USB | `lumia-usb-hsphy` | Works: USB 2 networking to a PC on every boot (the phone is 169.254.42.1; ssh, about 40 MB/s) and a serial console beside it (a COM port with a login prompt; `scripts/usb-serial.ps1`); `D:\linux\nousbphy.flag` turns USB off, `D:\linux\nousbserial.flag` only the serial port. Not yet: USB 3, host mode / OTG, the USB-C mux |
 | NFC (PN544), FM radio (Si470x) | | Detected |

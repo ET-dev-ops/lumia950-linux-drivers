@@ -1,0 +1,597 @@
+#!/usr/bin/python3
+"""lumia-bluetooth: gives the Lumia 950's Bluetooth controller (QCA6174 on the UART, hci0) a public address, so the
+kernel counts it as configured and BlueZ can use it (HARDWARE-STATUS.md "Bluetooth", 2026-12-25).
+
+Why: linux-firmware's qca/nvm_00440302.bin gives the controller the placeholder address 00:00:00:00:5A:AD. btqca
+(qca_check_bdaddr) then wants a real address from the device tree (local-bd-address, which bootloaders fill in on
+other boards; the talkman DT has none) or from userspace. Until it gets one the kernel keeps hci0 "unconfigured" and
+bluetoothd ignores it: no /org/bluez/hci0. This program sends the kernel's management command Set Public Address
+(0x0039), as `btmgmt public-addr` would (bluez-utils is not installed). The kernel then powers the chip up, writes
+the address to it (qca_set_bdaddr_rome: the chip's RAM only) and announces hci0; bluetoothd adds /org/bluez/hci0 and
+switches it on (its AutoEnable default). The kernel keeps the address until shutdown and writes it again at every
+power-up, so once per boot is enough.
+
+The address: by default derived from the SoC serial number (socinfo, /sys/devices/soc0/serial_number; /etc/machine-id
+if that is missing), so it is the same on every boot: 02:xx:xx:xx:xx:xx. A first byte of 02 has the
+"locally administered" bit set, which the IEEE never assigns, so it cannot be any real device's address. A word in
+bluetooth.flag of the form XX:XX:XX:XX:XX:XX is used instead (for example the address Windows shows for this phone).
+
+D:\\linux flags (test phase: without bluetooth.flag this program changes nothing):
+  bluetooth.flag   stays until deleted. Optional words: an address (above); "scan": once the adapter is on, a 10 s
+                   discovery through BlueZ, logging only how many devices were seen (no addresses, no names).
+Log: D:\\linux\\logs\\bluetooth-<date>-<time>.txt; ends with "RESULT: UP (...)" or "RESULT: FAILED (...)".
+
+Hardware: no register access of its own. After the address is set the kernel's hci_qca powers the chip up through
+BT_EN (PM8994 GPIO 19, by the upstream pinctrl-spmi-gpio driver), as it already does at every boot for the firmware
+download, and keeps it powered while Bluetooth is on.
+
+  --dry-run   everything except the Set Public Address command (read-only; no root needed; no log file)
+  --words W   (with --dry-run) the flag words to assume
+  --selftest  the logic against a simulated kernel and BlueZ (no Bluetooth needed)
+"""
+import ctypes
+import hashlib
+import os
+import re
+import select
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+BOOT = '/mnt/lumiaboot/linux'
+FLAG = BOOT + '/bluetooth.flag'
+LOGDIR = BOOT + '/logs'
+SERIAL = '/sys/devices/soc0/serial_number'
+MACHINE_ID = '/etc/machine-id'
+
+AF_BLUETOOTH, BTPROTO_HCI = 31, 1
+HCI_DEV_NONE, HCI_CHANNEL_CONTROL = 0xFFFF, 3
+OP_READ_VERSION = 0x0001
+OP_READ_INDEX_LIST = 0x0003
+OP_READ_INFO = 0x0004
+OP_READ_UNCONF_INDEX_LIST = 0x0036
+OP_READ_CONFIG_INFO = 0x0037
+OP_SET_PUBLIC_ADDRESS = 0x0039
+EV_CMD_COMPLETE, EV_CMD_STATUS = 0x0001, 0x0002
+OPT_EXTERNAL_CONFIG, OPT_PUBLIC_ADDRESS = 0x1, 0x2
+STATUS = {0x00: 'success', 0x01: 'unknown command', 0x03: 'failed', 0x0a: 'busy', 0x0b: 'rejected',
+          0x0c: 'not supported', 0x0d: 'invalid parameters', 0x11: 'invalid index', 0x14: 'permission denied'}
+SETTINGS = ['powered', 'connectable', 'fast-connectable', 'discoverable', 'bondable', 'link-security', 'ssp',
+            'br/edr', 'hs', 'le', 'advertising', 'secure-conn', 'debug-keys', 'privacy', 'configuration',
+            'static-addr', 'phy-config', 'wide-band-speech']
+PLACEHOLDER = bytes.fromhex('00000000 5aad')       # the NVM file's address, most significant byte first
+FIND_WAIT = 90          # s: for the kernel's hci0 (it is set up ~13 s after boot)
+CONFIG_WAIT = 30        # s: for hci0 to come back configured (one more firmware download, ~1 s)
+BLUEZ_WAIT = 30         # s: for bluetoothd's /org/bluez/hci0
+SCAN_TIME = 10          # s
+
+
+class Timeout(Exception):
+    pass
+
+
+def addr_str(msb_first):
+    return ':'.join('%02X' % b for b in msb_first)
+
+
+def parse_addr(word):
+    """'AA:BB:CC:DD:EE:FF' -> bytes (most significant first), or None"""
+    if not re.fullmatch(r'[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}', word):
+        return None
+    return bytes(int(x, 16) for x in word.split(':'))
+
+
+def addr_problem(a):
+    if a == bytes(6):
+        return 'all zero (the kernel treats it as no address)'
+    if a == b'\xff' * 6:
+        return 'all FF'
+    if a == PLACEHOLDER:
+        return 'the NVM file\'s placeholder, the reason the controller is unconfigured'
+    return None
+
+
+def derived_address(seed):
+    h = hashlib.sha256(b'lumia950 bluetooth public address\0' + seed.encode()).digest()
+    return bytes([0x02]) + h[:5]
+
+
+class Mgmt:
+    """The kernel's Bluetooth management interface (HCI control channel), raw."""
+
+    def __init__(self):
+        self.s = socket.socket(AF_BLUETOOTH, socket.SOCK_RAW | socket.SOCK_CLOEXEC, BTPROTO_HCI)
+        sa = struct.pack('<HHH', AF_BLUETOOTH, HCI_DEV_NONE, HCI_CHANNEL_CONTROL)
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.bind(self.s.fileno(), ctypes.c_char_p(sa), len(sa)) != 0:
+            e = ctypes.get_errno()
+            raise OSError(e, 'bind to the management channel: ' + os.strerror(e))
+
+    def cmd(self, op, index=HCI_DEV_NONE, params=b'', timeout=5.0):
+        """-> (status, return parameters); raises Timeout"""
+        self.s.send(struct.pack('<HHH', op, index, len(params)) + params)
+        end = time.monotonic() + timeout
+        while True:
+            left = end - time.monotonic()
+            if left <= 0 or not select.select([self.s], [], [], left)[0]:
+                raise Timeout('no reply to management command 0x%04x' % op)
+            d = self.s.recv(4096)
+            if len(d) < 9:
+                continue
+            ev, _idx, _ln = struct.unpack_from('<HHH', d)
+            if ev in (EV_CMD_COMPLETE, EV_CMD_STATUS):
+                rop, st = struct.unpack_from('<HB', d, 6)
+                if rop == op:
+                    return st, d[9:]
+
+    def close(self):
+        self.s.close()
+
+
+def index_list(m, op):
+    st, p = m.cmd(op)
+    if st != 0 or len(p) < 2:
+        return None
+    n = struct.unpack_from('<H', p)[0]
+    return [struct.unpack_from('<H', p, 2 + 2 * i)[0] for i in range(n) if 2 + 2 * i + 2 <= len(p)]
+
+
+def config_info(m, index):
+    st, p = m.cmd(OP_READ_CONFIG_INFO, index)
+    if st != 0 or len(p) < 10:
+        return None
+    return struct.unpack_from('<HII', p)       # manufacturer, supported options, missing options
+
+
+def controller_info(m, index):
+    st, p = m.cmd(OP_READ_INFO, index)
+    if st != 0 or len(p) < 17:
+        return None
+    a = bytes(reversed(p[0:6]))
+    ver = p[6]
+    man, sup, cur = struct.unpack_from('<HII', p, 7)
+    return {'address': a, 'version': ver, 'manufacturer': man, 'supported': sup, 'current': cur}
+
+
+def settings_str(v):
+    return ','.join(n for i, n in enumerate(SETTINGS) if v & (1 << i)) or 'none'
+
+
+def options_str(v):
+    return ','.join(n for b, n in ((OPT_EXTERNAL_CONFIG, 'external-config'), (OPT_PUBLIC_ADDRESS, 'public-address'))
+                    if v & b) or 'none'
+
+
+def run(cmd, timeout=10):
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout,
+                           universal_newlines=True)
+        return r.returncode, r.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return -1, str(e)
+
+
+class Bluez:
+    """bluetoothd over D-Bus: the adapter's properties through busctl; the "scan" through dbus-python (the image's
+    python-dbus 1.2.18), because bluetoothd ends a discovery when the D-Bus client that started it goes away, so the
+    connection has to stay open for the whole scan."""
+    PATH = '/org/bluez/hci0'
+
+    def prop(self, name):
+        rc, out = run(['busctl', '--system', 'get-property', 'org.bluez', self.PATH, 'org.bluez.Adapter1', name], 5)
+        return out if rc == 0 else None
+
+    def scan(self, seconds, sleep):
+        """-> (devices BlueZ knew before, devices with a signal reading after): counts only"""
+        import dbus
+        bus = dbus.SystemBus()
+        ad = dbus.Interface(bus.get_object('org.bluez', self.PATH), 'org.bluez.Adapter1')
+        om = dbus.Interface(bus.get_object('org.bluez', '/'), 'org.freedesktop.DBus.ObjectManager')
+
+        def devices():
+            return [v.get('org.bluez.Device1', {}) for p, v in om.GetManagedObjects().items()
+                    if str(p).startswith(self.PATH + '/dev_')]
+        before = len(devices())
+        ad.StartDiscovery()
+        try:
+            sleep(seconds)
+            seen = sum(1 for d in devices() if 'RSSI' in d)
+        finally:
+            ad.StopDiscovery()
+        return before, seen
+
+
+class Log:
+    def __init__(self, path):
+        self.f = open(path, 'a', buffering=1) if path else None
+
+    def __call__(self, msg):
+        try:
+            with open('/proc/uptime') as u:
+                t = float(u.read().split()[0])
+        except (OSError, ValueError):
+            t = time.monotonic()
+        for line in str(msg).splitlines() or ['']:
+            s = '%9.2f s  %s' % (t, line)
+            print(s, flush=True)
+            if self.f:
+                self.f.write(s + '\n')
+                self.f.flush()
+                os.fsync(self.f.fileno())
+
+
+def read_text(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def choose_address(words, log, read=read_text):
+    """-> (address bytes most significant first, where it came from) or (None, why)"""
+    for w in words:
+        a = parse_addr(w)
+        if a is None:
+            continue
+        bad = addr_problem(a)
+        if bad:
+            log('bluetooth.flag address %s not used: %s' % (w, bad))
+            continue
+        return a, 'from bluetooth.flag'
+    serial = read(SERIAL)
+    if serial and serial != '0':
+        return derived_address('soc-serial:' + serial), 'derived from the SoC serial number'
+    mid = read(MACHINE_ID)
+    if mid:
+        return derived_address('machine-id:' + mid), 'derived from /etc/machine-id (no SoC serial number)'
+    return None, 'no address in bluetooth.flag, no SoC serial number and no machine-id'
+
+
+def find_controller(m, log, clock, sleep):
+    """Waits for a controller. -> (index, 'configured' | 'needs-address' | 'external-config') or (None, why)"""
+    end = clock() + FIND_WAIT
+    seen = None
+    while True:
+        conf = index_list(m, OP_READ_INDEX_LIST) or []
+        unconf = index_list(m, OP_READ_UNCONF_INDEX_LIST) or []
+        state = (tuple(conf), tuple(unconf))
+        if state != seen:
+            log('controllers: configured %s, unconfigured %s' % (list(conf) or 'none', list(unconf) or 'none'))
+            seen = state
+        if 0 in conf or (conf and not unconf):
+            return (0 if 0 in conf else conf[0]), 'configured'
+        if unconf:
+            i = 0 if 0 in unconf else unconf[0]
+            ci = config_info(m, i)
+            if ci:
+                man, sup, miss = ci
+                log('hci%d configuration: manufacturer %d, supported options %s, missing options %s'
+                    % (i, man, options_str(sup), options_str(miss)))
+                if miss & OPT_EXTERNAL_CONFIG:
+                    return i, 'external-config'
+                if miss & OPT_PUBLIC_ADDRESS:
+                    if not sup & OPT_PUBLIC_ADDRESS:
+                        return None, 'hci%d needs a public address but its driver cannot set one' % i
+                    return i, 'needs-address'
+        if clock() >= end:
+            return None, 'no Bluetooth controller after %d s' % FIND_WAIT
+        sleep(0.5)
+
+
+def wait_configured(m, index, clock, sleep):
+    end = clock() + CONFIG_WAIT
+    while True:
+        conf = index_list(m, OP_READ_INDEX_LIST) or []
+        if index in conf:
+            return True
+        if clock() >= end:
+            return False
+        sleep(0.5)
+
+
+def wait_bluez(bz, log, clock, sleep):
+    end = clock() + BLUEZ_WAIT
+    while True:
+        a = bz.prop('Address')
+        if a is not None:
+            return a, bz.prop('Powered')
+        if clock() >= end:
+            return None, None
+        sleep(1)
+
+
+def main(argv, m=None, bz=None, log=None, clock=time.monotonic, sleep=time.sleep, read=read_text,
+         flag_words=None, kmsg=None):
+    dry = '--dry-run' in argv
+    if flag_words is None:
+        if dry:
+            flag_words = argv[argv.index('--words') + 1].split() if '--words' in argv else []
+        elif os.path.isfile(FLAG):
+            flag_words = read(FLAG).split()
+        else:
+            print('lumia-bluetooth: no D:\\linux\\bluetooth.flag: nothing done (hci0 stays unconfigured)')
+            return 0
+    if log is None:
+        path = None
+        if not dry:
+            os.makedirs(LOGDIR, exist_ok=True)
+            path = LOGDIR + '/bluetooth-%s.txt' % time.strftime('%Y%m%d-%H%M%S')
+        log = Log(path)
+    log('lumia-bluetooth%s; flag words: %s' % (' (dry run: Set Public Address is not sent)' if dry else '',
+                                              ' '.join(flag_words) or 'none'))
+    words = [w.lower() for w in flag_words]
+    if m is None:
+        try:
+            m = Mgmt()
+        except OSError as e:
+            log('RESULT: FAILED (%s)' % e)
+            return 1
+    if bz is None:
+        bz = Bluez()
+    try:
+        st, p = m.cmd(OP_READ_VERSION)
+        if st == 0 and len(p) >= 3:
+            log('management interface %d.%d' % (p[0], struct.unpack_from('<H', p, 1)[0]))
+        index, what = find_controller(m, log, clock, sleep)
+        if index is None:
+            log('RESULT: FAILED (%s)' % what)
+            return 1
+        if what == 'external-config':
+            log('RESULT: FAILED (hci%d needs external configuration, which this program does not do)' % index)
+            return 1
+        want = None
+        if what == 'needs-address':
+            want, src = choose_address(flag_words, log, read)
+            if want is None:
+                log('RESULT: FAILED (%s)' % src)
+                return 1
+            log('address for hci%d: %s (%s)' % (index, addr_str(want), src))
+            if dry:
+                log('dry run: Set Public Address not sent; hci%d stays unconfigured' % index)
+                log('RESULT: DRY RUN (would set %s)' % addr_str(want))
+                return 0
+            st, p = m.cmd(OP_SET_PUBLIC_ADDRESS, index, bytes(reversed(want)), timeout=10)
+            if st != 0:
+                log('RESULT: FAILED (Set Public Address: status 0x%02x, %s)' % (st, STATUS.get(st, '?')))
+                return 1
+            miss = struct.unpack_from('<I', p)[0] if len(p) >= 4 else -1
+            log('Set Public Address %s: accepted; missing options now %s'
+                % (addr_str(want), options_str(miss) if miss >= 0 else '?'))
+            if not wait_configured(m, index, clock, sleep):
+                log('RESULT: FAILED (hci%d did not come back configured within %d s)' % (index, CONFIG_WAIT))
+                return 1
+            log('hci%d is configured' % index)
+        else:
+            log('hci%d is already configured: nothing to set' % index)
+        ci = controller_info(m, index)
+        if ci:
+            log('hci%d: address %s, Bluetooth version %d, manufacturer %d, settings %s'
+                % (index, addr_str(ci['address']), ci['version'], ci['manufacturer'], settings_str(ci['current'])))
+            if want is not None and ci['address'] != want:
+                log('RESULT: FAILED (the controller reports %s, not %s)' % (addr_str(ci['address']), addr_str(want)))
+                return 1
+        else:
+            log('hci%d: Read Controller Info failed' % index)
+        baddr, powered = wait_bluez(bz, log, clock, sleep)
+        if baddr is None:
+            log('RESULT: FAILED (hci%d is configured, but bluetoothd shows no /org/bluez/hci0 after %d s)'
+                % (index, BLUEZ_WAIT))
+            return 1
+        log('BlueZ: /org/bluez/hci0, Address %s, Powered %s' % (baddr, powered))
+        if 'scan' in words:
+            if powered and powered.split()[-1] == 'true':
+                log('scan: discovering for %d s' % SCAN_TIME)
+                try:
+                    before, seen = bz.scan(SCAN_TIME, sleep)
+                    log('scan: %d devices seen during the scan (with a signal reading); BlueZ knew %d before'
+                        % (seen, before))
+                except Exception as e:      # dbus errors, a missing python-dbus: the scan is only a test
+                    log('scan: failed: %s: %s' % (type(e).__name__, e))
+            else:
+                log('scan: not done, the adapter is not powered (Powered %s); this program does not switch it on'
+                    % powered)
+        if kmsg is None:
+            rc, out = run(['dmesg'], 10)
+            kmsg = [ln for ln in out.splitlines() if 'hci0' in ln or 'Bluetooth' in ln] if rc == 0 else []
+        log('kernel lines with hci0 or Bluetooth (last 25):')
+        for ln in kmsg[-25:]:
+            log('  ' + ln)
+        log('RESULT: UP (hci%d in BlueZ, address %s, powered %s)'
+            % (index, baddr.split()[-1].strip('"'), (powered or '?').split()[-1]))
+        return 0
+    except Timeout as e:
+        log('RESULT: FAILED (%s)' % e)
+        return 1
+    finally:
+        m.close()
+
+
+# --- self-test: a simulated kernel and bluetoothd ----------------------------------------------------------------
+
+class FakeKernel:
+    def __init__(self, state='unconfigured', appear_after=0, set_status=0, config_after=1, missing=OPT_PUBLIC_ADDRESS,
+                 supported=OPT_PUBLIC_ADDRESS, report=None):
+        self.state, self.appear_after, self.set_status = state, appear_after, set_status
+        self.config_after, self.missing, self.supported, self.report = config_after, missing, supported, report
+        self.polls = 0
+        self.sent = []
+        self.addr = PLACEHOLDER
+        self.closed = False
+
+    def _lists(self):
+        self.polls += 1
+        if self.polls <= self.appear_after:
+            return [], []
+        if self.state == 'configuring':
+            self.config_after -= 1
+            if self.config_after < 0:
+                self.state = 'configured'
+            return [], []
+        return ([0], []) if self.state == 'configured' else ([], [0])
+
+    def cmd(self, op, index=HCI_DEV_NONE, params=b'', timeout=5.0):
+        if op == OP_READ_VERSION:
+            return 0, bytes([1]) + struct.pack('<H', 23)
+        if op == OP_READ_INDEX_LIST:
+            c, _ = self._lists()
+            self.polls -= 1
+            return 0, struct.pack('<H', len(c)) + b''.join(struct.pack('<H', i) for i in c)
+        if op == OP_READ_UNCONF_INDEX_LIST:
+            _, u = self._lists()
+            return 0, struct.pack('<H', len(u)) + b''.join(struct.pack('<H', i) for i in u)
+        if op == OP_READ_CONFIG_INFO:
+            if self.state != 'unconfigured':
+                return 0x11, b''
+            return 0, struct.pack('<HII', 29, self.supported, self.missing)
+        if op == OP_SET_PUBLIC_ADDRESS:
+            self.sent.append(params)
+            if self.set_status:
+                return self.set_status, b''
+            self.addr = bytes(reversed(params))
+            self.state = 'configuring'
+            return 0, struct.pack('<I', 0)
+        if op == OP_READ_INFO:
+            if self.state != 'configured':
+                return 0x11, b''
+            a = self.report or self.addr
+            return 0, bytes(reversed(a)) + bytes([8]) + struct.pack('<HII', 29, 0x1ffff, 0x0ad1) + bytes(3)
+        raise AssertionError('unexpected op 0x%04x' % op)
+
+    def close(self):
+        self.closed = True
+
+
+class FakeBluez:
+    def __init__(self, kernel, powered='b true', appear=True, scan_error=None):
+        self.k, self.powered, self.appear, self.scan_error = kernel, powered, appear, scan_error
+        self.calls = []
+
+    def prop(self, name):
+        if not self.appear or self.k.state != 'configured':
+            return None
+        return 's "%s"' % addr_str(self.k.addr) if name == 'Address' else self.powered
+
+    def scan(self, seconds, sleep):
+        self.calls.append('scan %d' % seconds)
+        if self.scan_error:
+            raise self.scan_error
+        sleep(seconds)
+        return 1, 3
+
+
+def selftest():
+    fails = []
+    checks = [0]
+
+    def check(cond, what):
+        checks[0] += 1
+        if not cond:
+            fails.append(what)
+            print('FAIL: ' + what)
+
+    serial = {SERIAL: '12345678', MACHINE_ID: 'abcdef'}
+    rd = lambda p: serial.get(p, '')
+    want = derived_address('soc-serial:12345678')
+    check(want[0] == 0x02 and len(want) == 6 and want == derived_address('soc-serial:12345678'),
+          'derived address: 6 bytes, first 02, stable')
+    check(want != derived_address('soc-serial:12345679'), 'derived address depends on the serial')
+
+    def go(k, words=(), argv=(), bz=None, read=rd):
+        t = [0.0]
+        lines = []
+        bz = bz or FakeBluez(k)
+        rc = main(list(argv), m=k, bz=bz, log=lines.append, clock=lambda: t[0],
+                  sleep=lambda s: t.__setitem__(0, t[0] + s), read=read, flag_words=list(words), kmsg=['k'])
+        return rc, lines, bz
+
+    k = FakeKernel(appear_after=4)
+    rc, lines, _ = go(k)
+    check(rc == 0 and k.sent == [bytes(reversed(want))], 'unconfigured: sets the derived address, little-endian')
+    check(lines[-1].startswith('RESULT: UP') and addr_str(want) in lines[-1], 'unconfigured: RESULT UP with address')
+    check(k.closed, 'socket closed')
+
+    k = FakeKernel(state='configured')
+    rc, lines, _ = go(k)
+    check(rc == 0 and k.sent == [] and lines[-1].startswith('RESULT: UP'), 'already configured: nothing sent, UP')
+
+    k = FakeKernel()
+    rc, lines, _ = go(k, words=['aa:bb:cc:dd:ee:01'])
+    check(rc == 0 and k.sent == [bytes.fromhex('01eeddccbbaa')], 'flag address used (little-endian on the wire)')
+
+    for bad in ('00:00:00:00:00:00', '00:00:00:00:5A:AD', 'FF:FF:FF:FF:FF:FF', 'zz:00:00:00:00:00', '0011223344'):
+        k = FakeKernel()
+        rc, lines, _ = go(k, words=[bad])
+        check(rc == 0 and k.sent == [bytes(reversed(want))], 'bad flag address %s: derived one used' % bad)
+
+    k = FakeKernel()
+    rc, lines, _ = go(k, read=lambda p: {MACHINE_ID: 'abcdef'}.get(p, ''))
+    check(rc == 0 and k.sent == [bytes(reversed(derived_address('machine-id:abcdef')))], 'no serial: machine-id')
+
+    k = FakeKernel()
+    rc, lines, _ = go(k, read=lambda p: '')
+    check(rc == 1 and k.sent == [] and 'FAILED' in lines[-1], 'no seed at all: FAILED, nothing sent')
+
+    k = FakeKernel(appear_after=10 ** 6)
+    rc, lines, _ = go(k)
+    check(rc == 1 and k.sent == [] and 'no Bluetooth controller' in lines[-1], 'no controller: FAILED after the wait')
+
+    k = FakeKernel(missing=OPT_EXTERNAL_CONFIG | OPT_PUBLIC_ADDRESS, supported=3)
+    rc, lines, _ = go(k)
+    check(rc == 1 and k.sent == [] and 'external' in lines[-1], 'external config: FAILED, nothing sent')
+
+    k = FakeKernel(supported=0)
+    rc, lines, _ = go(k)
+    check(rc == 1 and k.sent == [] and 'cannot set' in lines[-1], 'driver without set_bdaddr: FAILED')
+
+    k = FakeKernel(set_status=0x14)
+    rc, lines, _ = go(k)
+    check(rc == 1 and 'permission denied' in lines[-1], 'Set Public Address refused: FAILED with status')
+
+    k = FakeKernel(config_after=10 ** 6)
+    rc, lines, _ = go(k)
+    check(rc == 1 and 'did not come back' in lines[-1], 'never configured: FAILED after the wait')
+
+    k = FakeKernel(report=bytes.fromhex('020000000001'))
+    rc, lines, _ = go(k)
+    check(rc == 1 and 'reports' in lines[-1], 'controller reports another address: FAILED')
+
+    k = FakeKernel()
+    rc, lines, _ = go(k, bz=FakeBluez(k, appear=False))
+    check(rc == 1 and 'no /org/bluez/hci0' in lines[-1], 'bluetoothd never shows it: FAILED')
+
+    k = FakeKernel()
+    rc, lines, _ = go(k, argv=['--dry-run'])
+    check(rc == 0 and k.sent == [] and lines[-1].startswith('RESULT: DRY RUN'), 'dry run: nothing sent')
+
+    k = FakeKernel()
+    bz = FakeBluez(k)
+    rc, lines, _ = go(k, words=['scan'], bz=bz)
+    check(rc == 0 and bz.calls == ['scan %d' % SCAN_TIME] and any('3 devices seen' in ln for ln in lines)
+          and lines[-1].startswith('RESULT: UP'), 'scan: run once, count logged, still UP')
+
+    k = FakeKernel()
+    bz = FakeBluez(k, scan_error=RuntimeError('org.bluez.Error.NotReady'))
+    rc, lines, _ = go(k, words=['scan'], bz=bz)
+    check(rc == 0 and any('scan: failed' in ln for ln in lines) and lines[-1].startswith('RESULT: UP'),
+          'scan error: logged, still UP')
+
+    k = FakeKernel()
+    bz = FakeBluez(k, powered='b false')
+    rc, lines, _ = go(k, words=['SCAN'], bz=bz)
+    check(rc == 0 and bz.calls == [] and any('not powered' in ln for ln in lines), 'scan while off: not switched on')
+
+    check(parse_addr('aa:BB:cc:00:11:22') == bytes.fromhex('aabbcc001122') and parse_addr('aa:bb') is None,
+          'address parsing')
+    check(settings_str(0x0ad1) == 'powered,bondable,ssp,br/edr,le,secure-conn', 'settings names')
+
+    print('selftest: %d checks, %d checks failed' % (checks[0], len(fails)))
+    return 1 if fails else 0
+
+
+if __name__ == '__main__':
+    if '--selftest' in sys.argv:
+        sys.exit(selftest())
+    sys.exit(main(sys.argv[1:]))

@@ -121,6 +121,10 @@ ln -sf /etc/systemd/system/lumia-kmstest.service   etc/systemd/system/multi-user
 ln -sf /etc/systemd/system/lumia-display.service   etc/systemd/system/multi-user.target.wants/
 ln -sf /etc/systemd/system/lumia-battery.service   etc/systemd/system/multi-user.target.wants/
 ln -sf /etc/systemd/system/lumia-wifi.service      etc/systemd/system/multi-user.target.wants/
+# Bluetooth (HARDWARE-STATUS.md "Bluetooth", 2026-12-25): lumia-bluetooth gives hci0 a public address so BlueZ can
+# use it; for now only on a boot with D:\linux\bluetooth.flag (without it, it exits at once). Its logic is tested here.
+ln -sf /etc/systemd/system/lumia-bluetooth.service etc/systemd/system/multi-user.target.wants/
+python3 -B usr/local/sbin/lumia-bluetooth --selftest | tail -1 | grep -q '^selftest: [0-9]* checks, 0 checks failed$'
 ln -sf /etc/systemd/system/lumia-osk-boot.service  etc/systemd/system/multi-user.target.wants/
 chmod 755 usr/local/bin/lumia-osk
 python3 usr/local/bin/lumia-osk --selftest      # the key logic (no Qt here); also a syntax check
