@@ -180,6 +180,16 @@ install -m 644 $OUT/lumia-pmi8994-battery.ko usr/local/lib/lumia/lumia-pmi8994-b
 # Read-only USB-C probe (scripts/build-usbcprobe.sh; USB plan step 3): lumia-usbc-probe loads it on a usbcprobe.flag
 # boot (lumia-usbnet starts it). Optional: without it the probe logs part 0 and "RESULT: NOT RUN".
 [ -f $OUT/lumia-usbcprobe.ko ] && install -m 644 $OUT/lumia-usbcprobe.ko usr/local/lib/lumia/lumia-usbcprobe.ko
+# USB-C SPI bind (scripts/build-usbcspi.sh): lumia-usbc-probe loads it in mode spi on a usbcspi.flag boot. Optional:
+# without it that mode logs part 0 and "RESULT: NOT RUN".
+[ -f $OUT/lumia-usbc-spi.ko ] && install -m 644 $OUT/lumia-usbc-spi.ko usr/local/lib/lumia/lumia-usbc-spi.ko
+# USB-C first read (scripts/build-usbcread.sh): lumia-usbc-probe loads it in mode read on a usbcread.flag boot, after
+# the SPI bind. Optional: without it that mode logs part 0 and "RESULT: NOT RUN".
+[ -f $OUT/lumia-usbc-read.ko ] && install -m 644 $OUT/lumia-usbc-read.ko usr/local/lib/lumia/lumia-usbc-read.ko
+# USB-C answer test (scripts/build-usbcinit.sh): lumia-usbc-probe loads it in mode init on a usbcinit.flag boot.
+[ -f $OUT/lumia-usbc-init.ko ] && install -m 644 $OUT/lumia-usbc-init.ko usr/local/lib/lumia/lumia-usbc-init.ko
+# USB-C pins-and-clock test (scripts/build-usbcpinclk.sh): lumia-usbc-probe loads it in mode pinclk (usbcpinclk.flag).
+[ -f $OUT/lumia-usbc-pinclk.ko ] && install -m 644 $OUT/lumia-usbc-pinclk.ko usr/local/lib/lumia/lumia-usbc-pinclk.ko
 # CPU cluster clocks (scripts/build-cpufreq.sh; CPU frequency scaling steps 1-2): lumia-display loads it on the GPU
 # desktop (talkman-cpufreq.dtb, the default), lumia-cpufreq-test on the CPU frequency test boot. Optional: without
 # it the CPU clocks stay at the UEFI's (and that test stops before any switch).

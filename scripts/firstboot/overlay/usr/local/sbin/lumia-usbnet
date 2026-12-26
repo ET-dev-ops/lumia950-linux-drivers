@@ -24,6 +24,7 @@
 # only that is logged: the network comes up as before.
 # D:\linux\nousbserial.flag (stays until removed): network only, no serial port (as before overlay 33).
 # D:\linux\usbcprobe.flag (one boot; deleted first): starts the read-only USB-C probe, lumia-usbc-probe.
+# D:\linux\usbcspi.flag (one boot; deleted first): binds the UC120's SPI controller without DMA (lumia-usbc-probe spi).
 set -eu
 B=/mnt/lumiaboot/linux
 K=/usr/local/lib/lumia/lumia-usb-hsphy.ko
@@ -45,12 +46,46 @@ if [ -f $B/nousbserial.flag ]; then
     SERIAL=0
     echo "USB serial off: $B/nousbserial.flag"
 fi
+# D:\linux\usbcdt.flag (one boot): GRUB boots talkman-usbc.dtb (SPI10 fixed in the DT) while it exists. Deleted here
+# first, whatever else is set, so the next boot has the usual DTB again; then lumia-usbc-probe in mode dt (read-only:
+# the boot-time SPI10 bind and UC120 registers 1, 2, 5, 7; USBC-DESIGN.md); log D:\linux\logs\usbcdt-*.txt.
+if [ -f $B/usbcdt.flag ]; then
+    rm -f $B/usbcdt.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B || true
+    systemd-run --unit=lumia-usbc-dt --no-block /usr/local/sbin/lumia-usbc-probe $B/logs dt ||
+        echo "USB-C DT check NOT started: systemd-run failed"
+fi
 # D:\linux\usbcprobe.flag (one boot; deleted first): the read-only USB-C probe (UC120 CDONE, the PMI8994 GPIOs of the
 # USB-C parts), lumia-usbc-probe as a transient unit beside this one; log D:\linux\logs\usbcprobe-*.txt.
 if [ -f $B/usbcprobe.flag ]; then
     rm -f $B/usbcprobe.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B || true
     systemd-run --unit=lumia-usbc-probe --no-block /usr/local/sbin/lumia-usbc-probe $B/logs ||
         echo "USB-C probe NOT started: systemd-run failed"
+# D:\linux\usbcspi.flag (one boot; deleted first; waits for the next boot while usbcprobe.flag runs): lumia-usbc-probe
+# in mode spi binds the UC120's SPI controller without DMA (no SPI transfer); log D:\linux\logs\usbcspi-*.txt.
+elif [ -f $B/usbcspi.flag ]; then
+    rm -f $B/usbcspi.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B || true
+    systemd-run --unit=lumia-usbc-spi --no-block /usr/local/sbin/lumia-usbc-probe $B/logs spi ||
+        echo "USB-C SPI bind NOT started: systemd-run failed"
+# D:\linux\usbcread.flag (one boot; deleted first; waits while one of the two above runs): lumia-usbc-probe in mode
+# read: the SPI bind, then the first read-only UC120 register read (USBC-DESIGN.md); log D:\linux\logs\usbcread-*.txt.
+elif [ -f $B/usbcread.flag ]; then
+    rm -f $B/usbcread.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B || true
+    systemd-run --unit=lumia-usbc-read --no-block /usr/local/sbin/lumia-usbc-probe $B/logs read ||
+        echo "USB-C first read NOT started: systemd-run failed"
+# D:\linux\usbcinit.flag (one boot; deleted first; waits while one of the three above runs): lumia-usbc-probe in mode
+# init: the SPI bind, then the UC120 answer test (MISO pull-up, Windows' D0 init writes, both undone;
+# USBC-DESIGN.md); log D:\linux\logs\usbcinit-*.txt.
+elif [ -f $B/usbcinit.flag ]; then
+    rm -f $B/usbcinit.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B || true
+    systemd-run --unit=lumia-usbc-init --no-block /usr/local/sbin/lumia-usbc-probe $B/logs init ||
+        echo "USB-C answer test NOT started: systemd-run failed"
+# D:\linux\usbcpinclk.flag (one boot; deleted first; waits while one of the four above runs): lumia-usbc-probe in
+# mode pinclk: the SPI bind, then the UC120 answer test with gpio53/54 on Windows' function 2 and PM8994 DIV_CLK_3
+# switched on if it is off (a PMIC write), all put back (USBC-DESIGN.md); log D:\linux\logs\usbcpinclk-*.txt.
+elif [ -f $B/usbcpinclk.flag ]; then
+    rm -f $B/usbcpinclk.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B || true
+    systemd-run --unit=lumia-usbc-pinclk --no-block /usr/local/sbin/lumia-usbc-probe $B/logs pinclk ||
+        echo "USB-C pins-and-clock test NOT started: systemd-run failed"
 fi
 load_phy() {
     local s

@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * talkman-usbc-spi10.dtso: SPI10 (the UC120 USB-C / PD PHY's bus, spi@f9966000) set up as on Windows, so spi-qup
+ * binds it at boot and the UC120's data lines reach the controller. scripts/build-usbc-dtb.sh applies it to
+ * out/dtbs/talkman-cpufreq.dtb (the default DTB) and then deletes "dmas" and "dma-names" from spi@f9966000 with fdtput
+ * (an overlay cannot delete properties): out/dtbs/talkman-usbc.dtb.
+ *
+ * Why (USBC-DESIGN.md "Power, clock and pins under Windows", pins-and-clock test 2026-12-26):
+ *  - The kernel's pin table (pinctrl-msm8994.c, also used for qcom,msm8992-pinctrl) has blsp_spi10 as function 3 on
+ *    gpio53/54. On the MSM8992 SPI10's MOSI/MISO are function 2 there (Windows' PEP: TLMMGPIO [53,1,2,...] and
+ *    [54,1,2,...]); the table calls function 2 on those two pins "pci_e0". With 53/54 on function 3 every UC120 read
+ *    was 0x00; on function 2 the UC120 answered (VBUS present, the PC's Rp on CC1) and Windows' D0 writes read back.
+ *  - gpio56 (CLK) is blsp_spi10 = function 2 in the table; the boot DT's state left it out (the UEFI had set it).
+ *  - The BLSP2 BAM (f9944000) named in "dmas" fails its probe (-22), so spi-qup would wait for it forever; without
+ *    "dmas" it uses PIO (as lumia-usbc-spi does at run time, and as the I2C buses do since patch-dtb-i2c-pio.py).
+ * Drive strength and pull stay as the boot DT has them (10 mA, pull-down), the state the 2026-12-26 test used.
+ * No driver binds the UC120 node ("lattice,ice40-fpga-mgr": CONFIG_FPGA_MGR_ICE40_SPI is not set, spidev does not
+ * match it), so nothing talks to the UC120 at boot. The sleep state is unchanged (spi-qup never selects it).
+ */
+/dts-v1/;
+/plugin/;
+
+&{/soc@0/pinctrl@fd510000/blsp2-spi10-default-state} {
+	default-pins {
+		pins = "gpio55", "gpio56";
+	};
+
+	data-pins {
+		pins = "gpio53", "gpio54";
+		function = "pci_e0";
+		drive-strength = <10>;
+		bias-pull-down;
+	};
+};

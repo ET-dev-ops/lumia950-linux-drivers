@@ -1,6 +1,6 @@
 #!/bin/bash
 # USB-C probe, one boot (USB plan step 3; armed by D:\linux\usbcprobe.flag, lumia-usbnet starts it as a transient
-# unit). Read-only: nothing is written to any register, and no GPIO is requested.
+# unit). Mode probe is read-only: nothing is written to any register, and no GPIO is requested.
 # The question: has the UC120 (USB-C / PD controller, an iCE40 FPGA on BLSP2 SPI 4) been configured before Linux?
 # - Part 0, no hardware access: the boot DT's UC120 node, the SPI bus and whether anything binds the UC120, the
 #   USB charger state, and the regulator framework's view of every regulator (sysfs).
@@ -9,17 +9,67 @@
 #     pmic  PMI8994 GPIO 1-10 registers (the ones the kernel's pinctrl-spmi-gpio driver reads on every boot): the
 #           UC120 reset (4), VBUS (5), HDDP (7), the HD3SS460 mux (8-10)
 #     tlmm  TLMM 95 (the UC120's CDONE per the boot DT) and TLMM 22: direction and level, through the GPIO driver
-# Usage: lumia-usbc-probe DIR
+# Mode spi (armed by D:\linux\usbcspi.flag; log usbcspi-*.txt): part 0, then lumia-usbc-spi.ko binds the UC120's SPI
+# controller. Its DT node names the BLSP2 BAM DMA, which never probes on this phone, so spi-qup defers forever; the
+# module removes "dmas" and "dma-names" from the node in the live device tree (the DTB on disk stays as it is) and
+# retries the probe, which then uses PIO. No SPI transfer: nothing drives the UC120's SPI device. Then the SPI state
+# again and a RESULT line.
+# Mode read (armed by D:\linux\usbcread.flag; log usbcread-*.txt): mode spi's bind, then lumia-usbc-read.ko: the
+# first read from the UC120, read-only (USBC-DESIGN.md). It decodes the SPI10 pins' function from their CFG registers
+# and only if gpio53-56 are all on blsp_spi10 reads UC120 registers 1, 2, 5 and 7 twice each (never the receive FIFO
+# 0x11, nothing written). Then a RESULT line: ANSWERS / NO ANSWER / READS SKIPPED / READ ERROR / NOT BOUND / NOT RUN.
+# Mode init (armed by D:\linux\usbcinit.flag; log usbcinit-*.txt): mode spi's bind, then lumia-usbc-init.ko, the
+# answer test: the MISO pin (gpio54) gets a pull-up for the reads (0xFF then = not driven), then Windows' D0 init
+# writes (register 4 = 0x06, 5 = 0x88, 0x0D = 0x02; no interrupt enable, no calibration) and a read-back; both are
+# undone before the module returns. RESULT: ALIVE / NO ANSWER / DRIVEN, NO READ-BACK / ERROR / SKIPPED / NOT BOUND /
+# NOT RUN.
+# Mode pinclk (armed by D:\linux\usbcpinclk.flag; log usbcpinclk-*.txt): mode spi's bind, then lumia-usbc-pinclk.ko
+# with clk_on=1: SPI10's data pins gpio53/54 on function 2 as Windows' PEP sets them (the kernel's msm8994 table has
+# them on 3), PM8994 DIV_CLK_3 read and, if it is off, switched on for the test (the one PMIC write), the reads with
+# MISO's pull as found and with a pull-up, Windows' D0 init writes and read-backs; all put back before the module
+# returns. RESULT: as mode init.
+# Mode dt (armed by D:\linux\usbcdt.flag, which also makes GRUB boot talkman-usbc.dtb; log usbcdt-*.txt): read-only.
+# Checks that this boot's DT is the SPI10 fix (no dmas on spi@f9966000, the data-pins state), that spi-qup bound
+# f9966000.spi at boot (lumia-usbc-spi is not loaded), then lumia-usbc-read.ko as in mode read (pins on function 2,
+# UC120 registers 1, 2, 5, 7). RESULT: BOUND AT BOOT; <lumia-usbc-read's result> / NOT BOUND AT BOOT / NOT THE FIX DT.
+# Usage: lumia-usbc-probe DIR [spi|read|init|pinclk|dt]
 set -u
 DIR=$1
-OUT=$DIR/usbcprobe-$(date +%Y%m%d-%H%M%S).txt
+MODE=${2:-probe}
+case "$MODE" in probe|spi|read|init|pinclk|dt) ;; *) echo "lumia-usbc-probe: unknown mode $MODE" >&2; exit 2;; esac
+case "$MODE" in
+    spi) OUT=$DIR/usbcspi-$(date +%Y%m%d-%H%M%S).txt;;
+    read) OUT=$DIR/usbcread-$(date +%Y%m%d-%H%M%S).txt;;
+    init) OUT=$DIR/usbcinit-$(date +%Y%m%d-%H%M%S).txt;;
+    pinclk) OUT=$DIR/usbcpinclk-$(date +%Y%m%d-%H%M%S).txt;;
+    dt) OUT=$DIR/usbcdt-$(date +%Y%m%d-%H%M%S).txt;;
+    *) OUT=$DIR/usbcprobe-$(date +%Y%m%d-%H%M%S).txt;;
+esac
+# Create the log before tee runs, so the first flush finds it.
+: > "$OUT"
 exec > >(tee -a "$OUT") 2>&1
 K=/usr/local/lib/lumia/lumia-usbcprobe.ko
+KS=/usr/local/lib/lumia/lumia-usbc-spi.ko
+KR=/usr/local/lib/lumia/lumia-usbc-read.ko
+KI=/usr/local/lib/lumia/lumia-usbc-init.ko
+KC=/usr/local/lib/lumia/lumia-usbc-pinclk.ko
 up() { cut -d' ' -f1 /proc/uptime; }
 flush() { sync "$OUT"; }
 dt() { [ -e "$1" ] && tr '\0' ' ' < "$1" || echo '-'; }
 dthex() { [ -e "$1" ] && od -An -tx1 -v "$1" | tr -s ' \n' ' ' || echo '-'; }
-echo "lumia-usbc-probe $(date +%T), uptime $(up) s, kernel $(uname -r)"
+spi_state() {
+    for d in /sys/bus/platform/devices/*.spi; do
+        [ -e "$d" ] || continue
+        drv=$(readlink $d/driver 2>/dev/null); echo "SPI controller ${d##*/}: driver ${drv##*/}"
+    done
+    for d in /sys/bus/spi/devices/*; do
+        [ -e "$d" ] || continue
+        drv=$(readlink $d/driver 2>/dev/null)
+        echo "SPI device ${d##*/}: modalias $(cat $d/modalias 2>/dev/null), driver ${drv##*/}, of_node $(readlink -f $d/of_node 2>/dev/null | sed 's#.*/device-tree##')"
+    done
+    ls /sys/bus/spi/devices 2>/dev/null | grep -q . || echo "no SPI devices registered"
+}
+echo "lumia-usbc-probe $(date +%T) (mode $MODE), uptime $(up) s, kernel $(uname -r)"
 flush
 # After the desktop has started.
 while [ "$(cut -d. -f1 /proc/uptime)" -lt 60 ]; do sleep 1; done
@@ -37,16 +87,7 @@ if [ -n "$U" ]; then
 else
     echo "no lattice,ice40-fpga-mgr node in the boot DT"
 fi
-for d in /sys/bus/platform/devices/*.spi; do
-    [ -e "$d" ] || continue
-    drv=$(readlink $d/driver 2>/dev/null); echo "SPI controller ${d##*/}: driver ${drv##*/}"
-done
-for d in /sys/bus/spi/devices/*; do
-    [ -e "$d" ] || continue
-    drv=$(readlink $d/driver 2>/dev/null)
-    echo "SPI device ${d##*/}: modalias $(cat $d/modalias 2>/dev/null), driver ${drv##*/}, of_node $(readlink -f $d/of_node 2>/dev/null | sed 's#.*/device-tree##')"
-done
-ls /sys/bus/spi/devices 2>/dev/null | grep -q . || echo "no SPI devices registered"
+spi_state
 echo "ice40 FPGA manager driver: $(ls -d /sys/bus/spi/drivers/ice40-fpga-mgr 2>/dev/null || echo 'not present')"
 echo "FPGA managers: $(ls /sys/class/fpga_manager 2>/dev/null | tr '\n' ' ')"
 echo "typec ports: $(ls /sys/class/typec 2>/dev/null | tr '\n' ' ')"
@@ -57,6 +98,110 @@ for r in /sys/class/regulator/regulator.*; do
         "$(cat $r/microvolts 2>/dev/null)" "$(cat $r/num_users 2>/dev/null)"
 done
 flush
+
+if [ "$MODE" != probe ]; then
+    S=/sys/bus/platform/devices/f9966000.spi
+    echo "f9966000.spi: waiting_for_supplier $(cat $S/waiting_for_supplier 2>/dev/null), suppliers: $(ls -d $S/supplier:* 2>/dev/null | sed 's#.*/supplier:##' | tr '\n' ' ')"
+    echo "BAM DMA controllers: $(for b in /sys/bus/platform/devices/*.dma-controller; do d=$(readlink $b/driver 2>/dev/null); printf '%s (driver %s) ' ${b##*/} "${d##*/}"; done)"
+    echo "kernel log on the BAMs and SPI10 at boot:"
+    journalctl -k -b 0 --no-pager -o short-monotonic 2>/dev/null | grep -E 'bam-dma-engine|f9966000|f9944000' | sed 's/^/  /'
+    case "$MODE" in
+        read) KT=$KR; KN=lumia_usbc_read; KP=lumia-usbc-read; KA=
+              PART="UC120 registers 1, 2, 5, 7; read-only";;
+        init) KT=$KI; KN=lumia_usbc_init; KP=lumia-usbc-init; KA=
+              PART="UC120 answer test: MISO pull-up, Windows' D0 init writes, both undone";;
+        pinclk) KT=$KC; KN=lumia_usbc_pinclk; KP=lumia-usbc-pinclk; KA=clk_on=1
+              PART="UC120 answer test with gpio53/54 on function 2 and DIV_CLK_3 on, all put back";;
+        dt) KT=$KR; KN=lumia_usbc_read; KP=lumia-usbc-read; KA=
+            PART="UC120 registers 1, 2, 5, 7 over SPI10 as the boot DT set it up; read-only";;
+        *) KT=;;
+    esac
+    for m in $KS $KT; do
+        if [ ! -e $m ]; then
+            echo "RESULT: NOT RUN ($m is not in this overlay)"
+            flush
+            exit 0
+        fi
+    done
+    if [ "$MODE" = dt ]; then
+        P=/proc/device-tree/soc@0/pinctrl@fd510000/blsp2-spi10-default-state
+        echo "== part dt (SPI10 as the boot DT set it up; nothing loaded or bound) at $(up) s"
+        echo "DT: spi@f9966000 dmas: $([ -e /proc/device-tree/soc@0/spi@f9966000/dmas ] && echo present || echo absent); data-pins: $(tr '\0' ' ' < $P/data-pins/pins 2>/dev/null) function $(tr -d '\0' < $P/data-pins/function 2>/dev/null); default-pins: $(tr '\0' ' ' < $P/default-pins/pins 2>/dev/null)"
+        echo "kernel log on SPI10 and the pin controller at boot:"
+        journalctl -k -b 0 --no-pager -o short-monotonic 2>/dev/null | grep -E 'spi_qup|spi0|f9966000|fd510000|pinctrl|ice40' | sed 's/^/  /'
+        if [ -e /proc/device-tree/soc@0/spi@f9966000/dmas ] || [ "$(tr -d '\0' < $P/data-pins/function 2>/dev/null)" != pci_e0 ]; then
+            echo "== result at $(up) s"
+            echo "RESULT: NOT THE FIX DT (this boot's device tree is not talkman-usbc.dtb; nothing read)"
+            flush
+            exit 0
+        fi
+    else
+    echo "== part spi (bind the SPI controller without DMA) at $(up) s"
+    flush
+    n=$(dmesg | wc -l)
+    t0=$(date '+%Y-%m-%d %H:%M:%S')
+    if insmod $KS; then
+        sleep 2
+        L=$(dmesg | tail -n +$((n + 1)) | grep -E 'lumia-usbc-spi:|spi_qup|f9966000|spi[0-9]')
+        # The ring buffer wraps fast here (audit lines): if the module's last line is missing, take the journal's.
+        echo "$L" | grep -q 'lumia-usbc-spi: done' ||
+            L=$(journalctl -k -b 0 --since "$t0" --no-pager -o short-monotonic | grep -E 'lumia-usbc-spi:|spi_qup|f9966000|spi[0-9]')
+        echo "$L" | sed 's/^\[[ 0-9.]*\] /  /'
+        rmmod lumia_usbc_spi || echo "  rmmod failed"
+    else
+        echo "  insmod failed"
+        dmesg | tail -n +$((n + 1)) | tail -n 10 | sed 's/^/  /'
+    fi
+    fi
+    flush
+    echo "== SPI state after, at $(up) s"
+    spi_state
+    echo "f9966000.spi node now has dmas: $([ -e /proc/device-tree/soc@0/spi@f9966000/dmas ] && echo yes || echo no)"
+    echo "runtime PM: $(cat $S/power/runtime_status 2>/dev/null)"
+    flush
+    drv=$(readlink $S/driver 2>/dev/null)
+    dev=$(ls /sys/bus/spi/devices 2>/dev/null | tr '\n' ' ')
+    if [ "$MODE" = spi ]; then
+        echo "== result at $(up) s"
+        if [ -n "$drv" ]; then
+            echo "RESULT: BOUND: f9966000.spi driver ${drv##*/}; SPI devices: ${dev:-none}"
+        else
+            echo "RESULT: NOT BOUND (see the lumia-usbc-spi lines above)"
+        fi
+        flush
+        exit 0
+    fi
+    if [ -z "$drv" ]; then
+        echo "== result at $(up) s"
+        [ "$MODE" = dt ] && echo "RESULT: NOT BOUND AT BOOT (the fix DT booted but spi-qup did not bind f9966000.spi; see the kernel log lines above; nothing read)" ||
+        echo "RESULT: NOT BOUND (see the lumia-usbc-spi lines above; nothing read)"
+        flush
+        exit 0
+    fi
+    echo "== part $MODE ($PART) at $(up) s"
+    flush
+    n=$(dmesg | wc -l)
+    t0=$(date '+%Y-%m-%d %H:%M:%S')
+    if insmod $KT $KA; then
+        sleep 1
+        L=$(dmesg | tail -n +$((n + 1)) | grep -E "$KP:|spi_qup|f9966000")
+        echo "$L" | grep -q "$KP: done" ||
+            L=$(journalctl -k -b 0 --since "$t0" --no-pager -o short-monotonic | grep -E "$KP:|spi_qup|f9966000")
+        echo "$L" | sed 's/^\[[ 0-9.]*\] /  /'
+        rmmod $KN || echo "  rmmod failed"
+    else
+        L=
+        echo "  insmod failed"
+        dmesg | tail -n +$((n + 1)) | tail -n 10 | sed 's/^/  /'
+    fi
+    flush
+    echo "== result at $(up) s"
+    r=$(echo "$L" | sed -n "s/.*$KP: done: result: //p" | tail -n 1)
+    [ "$MODE" = dt ] && r="BOUND AT BOOT (f9966000.spi driver ${drv##*/}); ${r:-NOT RUN (no result line from $KP)}"
+    echo "RESULT: ${r:-NOT RUN (no result line from $KP)}"
+    flush
+    exit 0
+fi
 
 if [ ! -e $K ]; then
     echo "RESULT: NOT RUN ($K is not in this overlay)"

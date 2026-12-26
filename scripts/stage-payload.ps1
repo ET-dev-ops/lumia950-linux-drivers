@@ -21,7 +21,8 @@ $src = @{ 'initramfs-lumia.img' = "$Out\initramfs-lumia.img"; 'payload\overlay.t
           'dtbs\qcom\talkman-memscale.dtb' = "$Out\dtbs\talkman-memscale.dtb"
           'dtbs\qcom\talkman-cpubw.dtb' = "$Out\dtbs\talkman-cpubw.dtb"
           'dtbs\qcom\talkman-cpufreq.dtb' = "$Out\dtbs\talkman-cpufreq.dtb"
-          'dtbs\qcom\talkman-i2c-pio.dtb' = "$Out\dtbs\talkman-i2c-pio.dtb" }
+          'dtbs\qcom\talkman-i2c-pio.dtb' = "$Out\dtbs\talkman-i2c-pio.dtb"
+          'dtbs\qcom\talkman-usbc.dtb' = "$Out\dtbs\talkman-usbc.dtb" }
 foreach ($f in $Files) {
     $s = if ($src.ContainsKey($f)) { $src[$f] } else { Join-Path $Out (Split-Path $f -Leaf) }
     $d = "D:\linux\$f"
