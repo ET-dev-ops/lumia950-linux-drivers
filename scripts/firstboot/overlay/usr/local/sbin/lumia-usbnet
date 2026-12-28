@@ -27,8 +27,16 @@
 # D:\linux\usbcspi.flag (one boot; deleted first): binds the UC120's SPI controller without DMA (lumia-usbc-probe spi).
 # The USB-C port, every boot: lumia-uc120 (the script) binds the UC120 to its driver, lumia-uc120.ko, as the transient
 # unit lumia-uc120, so the cable, its orientation and the partner's current show in /sys/class/typec. Not on a
-# usbhost.flag boot, and not while a USB-C test flag below (or usbcdt.flag's check) runs instead.
+# usbhost.flag boot (but dock test 2b below), and not while a USB-C test flag below (or usbcdt.flag's check) runs instead.
 # D:\linux\nouc120.flag (stays until removed): don't bind it (no /sys/class/typec port, as before 2026-12-27).
+# D:\linux\pdlog.flag (one boot; deleted first): the same bind with lumia-uc120.ko pd_log=1, dock test 1: the
+# driver also listens to a dock's or charger's PD messages (receive only, no GoodCRC; USBC-DESIGN.md "Dock test 1").
+# D:\linux\pdsink.flag (one boot; deleted first): lumia-uc120.ko pd_log=2, dock test 2a: the driver also answers the
+# partner as a 5 V-only PD sink (GoodCRC on at attach, Request for 5 V; USBC-DESIGN.md "Dock tests").
+# D:\linux\pdsink.flag with the word host, on a usbhost.flag boot (one boot; deleted first): lumia-uc120.ko pd_log=3,
+# dock test 2b: dock test 2a, and the driver also accepts the dock's DR_Swap and becomes its USB host (once the dwc3
+# core is a host; USBC-DESIGN.md "Dock test 2b design"). Without usbhost.flag it is dock test 2a; on a usbhost.flag
+# boot pdsink.flag without the word host waits for the next boot, as before.
 set -eu
 B=/mnt/lumiaboot/linux
 K=/usr/local/lib/lumia/lumia-usb-hsphy.ko
@@ -60,6 +68,7 @@ if [ -f $B/usbcdt.flag ]; then
     systemd-run --unit=lumia-usbc-dt --no-block /usr/local/sbin/lumia-usbc-probe $B/logs dt ||
         echo "USB-C DT check NOT started: systemd-run failed"
 fi
+PDW=$(head -c 64 $B/pdsink.flag 2>/dev/null | tr -d '\r\n\t ')	# pdsink.flag's words: host = dock test 2b
 # D:\linux\usbcprobe.flag (one boot; deleted first): the read-only USB-C probe (UC120 CDONE, the PMI8994 GPIOs of the
 # USB-C parts), lumia-usbc-probe as a transient unit beside this one; log D:\linux\logs\usbcprobe-*.txt.
 if [ -f $B/usbcprobe.flag ]; then
@@ -118,6 +127,21 @@ elif [ -f $B/usbcdrv.flag ]; then
 # The USB-C port, every boot (see the top): only when none of the tests above runs.
 elif [ -f $B/nouc120.flag ]; then
     echo "USB-C driver not bound: $B/nouc120.flag"
+elif [ -f $B/pdsink.flag ] && [ $HOST = 1 ] && [ "$PDW" = host ] && [ $USBC_DT = 0 ]; then
+    rm -f $B/pdsink.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B || true
+    systemd-run --unit=lumia-uc120 --no-block /usr/local/sbin/lumia-uc120 pdhost ||
+        echo "USB-C driver (dock test 2b) NOT started: systemd-run failed"
+elif [ -f $B/pdsink.flag ] && [ $HOST = 0 ] && [ $USBC_DT = 0 ]; then
+    rm -f $B/pdsink.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B || true
+    if [ "$PDW" = host ]; then
+        echo "pdsink.flag says host, but this is not a usbhost.flag boot: dock test 2a (no DR_Swap accepted)"
+    fi
+    systemd-run --unit=lumia-uc120 --no-block /usr/local/sbin/lumia-uc120 pdsink ||
+        echo "USB-C driver (dock test 2a) NOT started: systemd-run failed"
+elif [ -f $B/pdlog.flag ] && [ $HOST = 0 ] && [ $USBC_DT = 0 ]; then
+    rm -f $B/pdlog.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B || true
+    systemd-run --unit=lumia-uc120 --no-block /usr/local/sbin/lumia-uc120 pdlog ||
+        echo "USB-C driver (dock test 1) NOT started: systemd-run failed"
 elif [ $HOST = 0 ] && [ $USBC_DT = 0 ]; then
     systemd-run --unit=lumia-uc120 --no-block /usr/local/sbin/lumia-uc120 ||
         echo "USB-C driver NOT started: systemd-run failed"

@@ -9,6 +9,8 @@
 # the PC both powering the line. The PC cable goes back only after rebooting into the UEFI's mass storage.
 # Success: the dock's hub and the devices enumerate (lsusb), the keyboard and mouse appear as input devices, the
 # drive as a block device. The "usb" power supply shows whether the dock powers the phone.
+# Dock test 2b (pdsink.flag with the word host on the same boot): lumia-uc120.ko pd_log=3 accepts the dock's DR_Swap;
+# the typec line shows the data role (host after the swap) and the k: lines the driver's PD log.
 LOG=${1:-/dev/null}
 exec >> "$LOG" 2>&1
 DBG=/sys/kernel/debug/usb/f9200000.usb
@@ -45,6 +47,8 @@ snap() {
     fi
     [ -e /sys/class/power_supply/usb/uevent ] &&
         echo "  usb supply: $(grep -E 'ONLINE|USB_TYPE|INPUT_CURRENT' /sys/class/power_supply/usb/uevent | sed 's/POWER_SUPPLY_//' | tr '\n' ' ')"
+    [ -e /sys/class/typec/port0 ] &&
+        echo "  typec: data_role=$(cat /sys/class/typec/port0/data_role 2>/dev/null) power_role=$(cat /sys/class/typec/port0/power_role 2>/dev/null) mode=$(cat /sys/class/typec/port0/power_operation_mode 2>/dev/null) partner=$([ -e /sys/class/typec/port0-partner ] && echo yes || echo no)"
     now=$(devices)
     if [ -n "$now" ]; then
         echo "$now" | sed 's/^/  device: /'
@@ -57,7 +61,7 @@ snap() {
     lsblk -o NAME,SIZE,FSTYPE,TRAN,MODEL,MOUNTPOINTS /dev/sd? 2>/dev/null | sed 's/^/  lsblk: /'
     grep -E '^N: Name=' /proc/bus/input/devices | sed 's/^N: Name=/  input: /'
     dmesg | awk -v t="$KT" '{ s = substr($0, 2, index($0, "]") - 2) + 0; if (s > t) print }' |
-        grep -i -E 'usb|xhci|hub|hid|input:|scsi|sd [0-9]|uas|storage|dwc3|exfat|fat-fs|ntfs' | sed 's/^/  k: /' | tail -n 60
+        grep -i -E 'usb|xhci|hub|hid|input:|scsi|sd [0-9]|uas|storage|dwc3|exfat|fat-fs|ntfs|uc120' | sed 's/^/  k: /' | tail -n 80
     KT=$(up)
     sync "$LOG" 2>/dev/null
 }

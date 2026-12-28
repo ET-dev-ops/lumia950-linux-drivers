@@ -2,11 +2,24 @@
 # The USB-C port at boot: binds the UC120 (USB-C / PD controller on BLSP2 SPI10) to its driver, lumia-uc120.ko, so the
 # cable, its orientation and the partner's current show in /sys/class/typec (usb/lumia-uc120.c; tested on the phone
 # 2026-12-27 with lumia-usbc-probe mode uc120: WORKING). lumia-usbnet starts this as the transient unit lumia-uc120 on
-# every boot, except with D:\linux\nouc120.flag, on a usbhost.flag boot, or when a USB-C test flag runs instead.
+# every boot, except with D:\linux\nouc120.flag, on a usbhost.flag boot (but dock test 2b), or when a USB-C test flag
+# runs instead.
 # Nothing binds the UC120 by itself (the DT says lattice,ice40-fpga-mgr and that driver is not built), so this checks
 # what lumia-usbc-probe mode uc120 checks: the SPI10 fix DT (talkman-usbc.dtb), spi-qup bound f9966000.spi, spi0.0 is
 # the UC120 node and has no driver; then insmod, the device's driver_override, bind. Messages: journalctl -u lumia-uc120.
+# Argument pdlog (lumia-usbnet passes it for D:\linux\pdlog.flag, one boot): insmod with pd_log=1, dock test 1 (listen
+# to a dock's or charger's PD messages, receive only; usb/lumia-uc120.c, USBC-DESIGN.md); the messages are in the
+# kernel log (journalctl -k | grep lumia-uc120). Argument pdsink (D:\linux\pdsink.flag): pd_log=2, dock test 2a (also
+# answer the partner as a 5 V-only sink: GoodCRC, Request for 5 V, Sink_Capabilities, Accept/Reject). Argument
+# pdhost (D:\linux\pdsink.flag with the word host, on a usbhost.flag boot only): pd_log=3, dock test 2b (also accept
+# the dock's DR_Swap and be its USB host), loaded only once the dwc3 core is a host (dr_mode "host" and an xhci-hcd
+# device: lumia-usbnet rebinds it after this starts; up to 90 s), else pd_log=2.
 set -u
+ARGS=
+[ "${1:-}" = pdlog ] && ARGS=pd_log=1
+[ "${1:-}" = pdsink ] && ARGS=pd_log=2
+[ "${1:-}" = pdhost ] && ARGS=pd_log=3
+DR=/proc/device-tree/soc@0/usb@f92f8800/usb@f9200000/dr_mode
 K=/usr/local/lib/lumia/lumia-uc120.ko
 D=/sys/bus/spi/devices/spi0.0
 P=/proc/device-tree/soc@0/pinctrl@fd510000/blsp2-spi10-default-state
@@ -26,8 +39,21 @@ if [ -L $D/driver ] || [ -e $D/driver ]; then
     [ "$drv" = lumia-uc120 ] && say "spi0.0 is already bound to lumia-uc120" || say "spi0.0 already has driver $drv: not bound"
     exit 0
 fi
+if [ "$ARGS" = pd_log=3 ]; then
+    i=0
+    while [ $i -lt 90 ] && ! { [ "$(tr -d '\0' < $DR 2>/dev/null)" = host ] && ls -d /sys/bus/platform/devices/xhci-hcd.* >/dev/null 2>&1; }; do
+        sleep 1; i=$((i + 1))
+    done
+    if [ $i -ge 90 ]; then
+        say "no USB host after 90 s (dr_mode '$(tr -d '\0' < $DR 2>/dev/null)', no xhci-hcd): pd_log=2 instead (dock test 2a)"
+        ARGS=pd_log=2
+    else
+        say "the dwc3 core is a USB host ($i s): pd_log=3"
+    fi
+fi
 if ! lsmod | grep -q '^lumia_uc120 '; then
-    insmod $K || { say "insmod failed"; exit 0; }
+    insmod $K $ARGS || { say "insmod $ARGS failed"; exit 0; }
+    [ -n "$ARGS" ] && say "loaded with $ARGS (dock test)"
 fi
 echo lumia-uc120 > $D/driver_override && echo spi0.0 > /sys/bus/spi/drivers/lumia-uc120/bind || say "bind returned an error"
 sleep 1
@@ -39,6 +65,6 @@ elif [ -z "$PT" ]; then
     say "bound, but no port in /sys/class/typec"
 else
     i=$(grep lumia-uc120 /proc/interrupts | tr -s ' ')
-    say "bound: ${PT##*/}, partner $([ -e $PT-partner ] && echo yes || echo no), orientation $(cat $PT/orientation 2>/dev/null), current $(cat $PT/power_operation_mode 2>/dev/null); interrupt: ${i:-none}"
+    say "bound: ${PT##*/}, partner $([ -e $PT-partner ] && echo yes || echo no), orientation $(cat $PT/orientation 2>/dev/null), current $(cat $PT/power_operation_mode 2>/dev/null), data role $(cat $PT/data_role 2>/dev/null); interrupt: ${i:-none}"
 fi
 exit 0
