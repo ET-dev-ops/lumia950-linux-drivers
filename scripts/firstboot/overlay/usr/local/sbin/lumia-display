@@ -231,6 +231,29 @@ echo "before: $(cat /proc/fb | tr '\n' ';')"
 if lsmod | grep -q '^ubwc_config '; then rmmod ubwc_config; echo "rmmod stock ubwc_config rc=$?"; fi
 insmod $L/mmcc-msm8994.ko; rc=$?; echo "$(el) mmcc-msm8994 rc=$rc"
 sleep 1
+# MDP IOMMU check (2026-12-28, boot 90e695a7): the IOMMU waits for the MDSS clocks and power domain that
+# mmcc-msm8994 just provided. If the kernel's deferred-probe deadline passed before that, its probe failed for good
+# (-110), and msm without it bails out and corrupts kernel memory in its error path (an Oops later, no desktop).
+# deferred_probe_timeout=30 in grub.cfg keeps the deadline well after this point; should it be missed anyway, the
+# IOMMU is bound once by hand now that its supplier is there, and if it still has no driver msm is not loaded (X
+# stays on fbdev below, the basic framebuffer desktop).
+MDPIOMMU=soc@0:iommu@fd9bc000
+NOMSM=0
+if [ -e /sys/bus/platform/devices/$MDPIOMMU ]; then
+    if [ ! -e /sys/bus/platform/devices/$MDPIOMMU/driver ]; then
+        echo "MDP IOMMU $MDPIOMMU has no driver (deferred-probe deadline missed?): binding it now"
+        echo $MDPIOMMU > /sys/bus/platform/drivers/qcom-iommu/bind; echo "$(el) qcom-iommu bind rc=$?"
+    fi
+    if [ -e /sys/bus/platform/devices/$MDPIOMMU/driver ]; then
+        echo "MDP IOMMU $MDPIOMMU bound ($(basename "$(readlink /sys/bus/platform/devices/$MDPIOMMU/driver)"))"
+    else
+        NOMSM=1
+        echo "<3>lumia-display: MDP IOMMU not bound: msm not loaded, basic framebuffer desktop" > /dev/kmsg 2>/dev/null
+        echo "MDP IOMMU $MDPIOMMU still has no driver: msm is not loaded (it would corrupt memory); X stays on fbdev"
+    fi
+else
+    echo "no MDP IOMMU device $MDPIOMMU in the device tree"
+fi
 # Panel test (D:\linux\bltest.flag, one boot): lumia-panel-test runs once the desktop is up. Words in the flag
 # file choose what it tests: none = brightness steps and screen off/on through the backlight device; "sleep" =
 # the panel driver also sends enter/exit_sleep_mode around every pipeline off/on (sleep_cmds=1, first exercised
@@ -636,11 +659,16 @@ fi
 # exact use of the reserved contiguous memory (CMA) for the whole boot, for sizing cma= (lumia-cma-watch: debugfs
 # counters only); ordered after the MainOS mount so it can write its last line at power-off
 systemd-run --unit=lumia-cma-watch --no-block -p After=mnt-lumiaboot.mount /usr/local/sbin/lumia-cma-watch $B/logs >/dev/null 2>&1
-insmod $L/msm.ko lumia_min_core_clk=400000000 $MSMOPT; rc=$?; echo "$(el) msm rc=$rc"
+if [ $NOMSM = 1 ]; then
+    rc=1; echo "msm not loaded (MDP IOMMU not bound)"
+else
+    insmod $L/msm.ko lumia_min_core_clk=400000000 $MSMOPT; rc=$?; echo "$(el) msm rc=$rc"
+fi
 msmrc=$rc
 
 ok=0
 for i in $(seq 1 60); do
+    [ $NOMSM = 1 ] && break
     if grep -qE 'msm(-kms)?drmfb' /proc/fb 2>/dev/null && [ -e /dev/dri/card0 ]; then ok=1; break; fi   # msm-kmsdrmfb: GPU test
     sleep 0.25
 done
