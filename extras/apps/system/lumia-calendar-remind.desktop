@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Calendar reminders
+Comment=Lumia Calendar: starts with the desktop, without a window; shows event reminders as notifications and keeps Start's Calendar tile current
+Exec=/usr/local/bin/lumia-calendar --remind
+Icon=x-office-calendar
+Terminal=false
+NoDisplay=true
+X-KDE-autostart-phase=2

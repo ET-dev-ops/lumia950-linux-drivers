@@ -128,7 +128,8 @@ PLASMA_OFF_BACK_S = 2                   # after coming back from the desktop
 # Visible_TTRunning_NoText_NoImage, then Visible_Text_WaitingForFGR_NoImage). LoadingResuming.uix holds two int
 # constants, both 300: taken here as its text timer and HideGraphicTimer (which is which is not known).
 SPLASH_COLORS = {'lumia-word': '#2B579A', 'lumia-excel': '#217346', 'lumia-powerpoint': '#D24726',
-                 'lumia-browser': '#0078D7'}
+                 'lumia-browser': '#0078D7', 'lumia-youtube': '#151515', 'lumia-mail': '#0078D7',
+                 'lumia-calendar': '#0078D7'}
 LOADING_TEXT_MS = 300
 LOADING_HIDE_MS = 300                   # the splash stays this long after the app's window came
 LOADING_POLL_MS = 150
@@ -148,21 +149,22 @@ TEST_STEPS = [('tiles', 2500), ('scrolled', 1200), ('edit', 1500), ('resized', 1
 
 # The FFU's default layout (US, single SIM, 6 columns), in its order, with the apps that take each place here; the
 # first that is installed wins, a place with none is left out.
-CALENDARS = ['org.kde.korganizer', 'org.kde.kalendar', 'org.gnome.Calendar', 'kcm_clock']
+CALENDARS = ['lumia-calendar', 'org.kde.korganizer', 'org.kde.kalendar', 'org.gnome.Calendar', 'kcm_clock']
 DEFAULT_LAYOUT = [
     ('small', ['lumia-phone']),                                     # Calling
     ('small', ['lumia-messaging']),                                 # Messaging
     ('small', ['org.kde.konsole']),                                 # (Skype video)
     ('small', ['org.kde.dolphin']),                                 # (Facebook)
     ('medium', CALENDARS),                                          # Calendar
-    ('medium', ['org.kde.kmail2', 'thunderbird', 'org.gnome.Evolution', 'lumia-glance']),   # Mail
+    ('medium', ['lumia-mail', 'org.kde.kmail2', 'thunderbird', 'org.gnome.Evolution', 'lumia-glance']),   # Mail
     ('medium', ['lumia-people']),                                   # People
     ('wide', [DESKTOP_TILE]),                                       # (Cortana): the Desktop tile
     ('medium', ['lumia-browser', 'firefox']),                       # Microsoft Edge
     ('medium', ['lumia-photos', 'org.kde.gwenview']),               # Photos
     ('medium', ['org.manjaro.pamac.manager', 'org.kde.discover']),  # Store
     ('medium', ['lumia-music', 'org.kde.elisa', 'vlc']),            # Music
-    ('medium', ['firefox']),                                        # (Video)
+    ('medium', ['lumia-video']),                                    # Video (Movies & TV; Firefox stood in before, but
+                                                                    # it is the user's browser, so its tile stays)
     ('medium', ['systemsettings']),                                 # Settings (from the folder)
     ('small', ['org.kde.kcalc']),                                   # Calculator (from the folder)
     ('small', ['lumia-word', 'org.kde.okular']),                    # Word
@@ -175,6 +177,7 @@ DEFAULT_LAYOUT = [
 LIVE = {'lumia-phone': 'phone', 'lumia-messaging': 'messaging', 'lumia-people': 'people', 'lumia-browser': 'browser',
         'lumia-photos': 'photos', 'org.kde.gwenview': 'photos', DESKTOP_TILE: 'desktop'}
 LIVE.update({c: 'calendar' for c in CALENDARS})
+LIVE['lumia-mail'] = 'mail'             # MetroCount with the unread count, and the newest unread mail flipping up
 
 # One-colour glyphs (Breeze line art, first found wins) for the apps Windows 10 Mobile drew in white; other apps show
 # their own colour icon.
@@ -190,6 +193,9 @@ GLYPHS = {
     'lumia-word': 'x-office-document,document-edit',
     'lumia-excel': 'x-office-spreadsheet,table',
     'lumia-powerpoint': 'x-office-presentation,view-presentation',
+    'lumia-youtube': 'im-youtube,videoclip-amarok,media-playback-start',
+    'lumia-mail': 'mail-message,mail-unread,mail-mark-unread,internet-mail',
+    'lumia-video': 'videoclip-amarok,video-x-generic,media-optical-video,folder-videos',
     'systemsettings': 'configure,settings-configure,preferences-system',
     'org.manjaro.pamac.manager': 'package,install,package-x-generic',     # Breeze's line art (actions, status)
     'org.kde.discover': 'package,install,package-x-generic',
@@ -198,7 +204,7 @@ GLYPHS = {
     'org.kde.kcalc': 'accessories-calculator,format-number-percent',
     DESKTOP_TILE: 'computer,video-display,desktop',
 }
-GLYPHS.update({c: 'view-calendar-day,view-calendar,office-calendar' for c in CALENDARS})
+GLYPHS.update({c: 'view-calendar-day,view-calendar,x-office-calendar' for c in CALENDARS})
 
 # The Action Center's quick actions (QuickActionsDataModel.dll and the FFU registry's ActionCenter\Quick Actions\All:
 # FriendlyName, Title, Type 0 a setting to switch, 2 a link; NocenterCm.dll.mui's "on"/"off"), in the FFU's order, the
@@ -428,15 +434,46 @@ def note_seen(seen, ids, now):
 
 # ---------------------------------------------------------------- tiles (no Qt)
 
-def default_tiles(have):
+def default_slots(have):
+    """For each place in DEFAULT_LAYOUT, the app that takes it (None for a place with none installed)."""
     out, used = [], set()
     for size, cands in DEFAULT_LAYOUT:
-        for c in cands:
-            if (c in have or c == DESKTOP_TILE) and c not in used:
-                out.append({'id': c, 'size': size})
-                used.add(c)
-                break
+        pick = next((c for c in cands if (c in have or c == DESKTOP_TILE) and c not in used), None)
+        if pick:
+            used.add(pick)
+        out.append(pick)
     return out
+
+
+def default_tiles(have):
+    return [{'id': c, 'size': size} for c, (size, _) in zip(default_slots(have), DEFAULT_LAYOUT) if c]
+
+
+def adopt_new_apps(tiles, have, adopted):
+    """Our apps that take a place in DEFAULT_LAYOUT but came after the layout was saved (Calendar, Mail and Video,
+    2026-12-28): the tile that stood in for that place (another of the place's apps that no other place takes now,
+    e.g. kcm_clock for Calendar, Glance for Mail) becomes ours, once, keeping its size and place. Nothing is added or removed, and a place
+    whose stand-in the user unpinned stays empty. ADOPTED is the list of our ids already handled; returns
+    (tiles, adopted, [(old, new)])."""
+    adopted = list(adopted)
+    ours = [c[0] for _, c in DEFAULT_LAYOUT if c and c[0].startswith('lumia-')]
+    todo = [a for a in ours if a in have and a not in adopted]
+    if not todo:
+        return tiles, adopted, []
+    picks = default_slots(set(have))
+    tiles = [dict(t) for t in tiles]
+    done = []
+    for a in todo:
+        adopted.append(a)
+        if any(t.get('id') == a for t in tiles):
+            continue
+        slot = next(k for k, (_, c) in enumerate(DEFAULT_LAYOUT) if c and c[0] == a)
+        stand_ins = [c for c in DEFAULT_LAYOUT[slot][1][1:] if c not in picks]
+        t = next((t for c in stand_ins for t in tiles if t.get('id') == c), None)
+        if t:
+            done.append((t['id'], a))
+            t['id'] = a
+    return tiles, adopted, done
 
 
 def pack(tiles, cols):
@@ -665,6 +702,49 @@ def last_page(path):
         return None
     host = re.sub(r'^[a-z]+://(www\.)?', '', row[0] or '').split('/')[0]
     return {'url': row[0] or '', 'title': row[1] or host, 'host': host}
+
+
+def read_json(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def mail_status(path):
+    """(unread count, newest unread {'from', 'subject'} or None) from lumia-mail's unread.json, read-only."""
+    d = read_json(path)
+    if not isinstance(d, dict):
+        return 0, None
+    try:
+        n = max(0, int(d.get('unread') or 0))
+    except (TypeError, ValueError):
+        n = 0
+    new = d.get('newest')
+    if n and isinstance(new, dict) and (new.get('from') or new.get('subject')):
+        return n, {'from': str(new.get('from') or '')[:80], 'subject': str(new.get('subject') or '')[:160]}
+    return n, None
+
+
+def upcoming_events(path, now, limit=3):
+    """The next events for the Calendar tile from lumia-calendar's upcoming.json (those not over at NOW), each
+    {'title', 'location', 'start', 'end', 'allDay', 'color'} with times in ms for QML."""
+    d = read_json(path)
+    evs = d.get('events') if isinstance(d, dict) else None
+    out = []
+    for e in evs if isinstance(evs, list) else []:
+        try:
+            start, end = float(e['start']), float(e.get('end') or e['start'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if end <= now:
+            continue
+        out.append({'title': str(e.get('title') or '')[:120], 'location': str(e.get('location') or '')[:120],
+                    'start': start * 1000, 'end': end * 1000, 'allDay': bool(e.get('allDay')),
+                    'color': str(e.get('color') or '')})
+    out.sort(key=lambda e: e['start'])
+    return out[:limit]
 
 
 PICTURE_EXT = ('.jpg', '.jpeg', '.png', '.webp')
@@ -1380,7 +1460,44 @@ def selftest():
     d = default_tiles(have)
     check('default ids', [t['id'] for t in d],
           ['lumia-phone', 'lumia-messaging', 'org.kde.dolphin', 'kcm_clock', 'lumia-people', DESKTOP_TILE,
-           'lumia-browser', 'firefox', 'systemsettings'])
+           'lumia-browser', 'systemsettings'])
+    old = default_tiles(have | {'lumia-glance', 'lumia-music'})
+    new_have = have | {'lumia-glance', 'lumia-music', 'lumia-calendar', 'lumia-mail', 'lumia-video'}
+    t, ad, done = adopt_new_apps(old + [{'id': 'firefox', 'size': 'medium'}, {'id': 'org.kde.kate', 'size': 'small'}],
+                                 new_have, ['lumia-phone'])
+    check('adopt', ([x['id'] for x in t], done),
+          (['lumia-phone', 'lumia-messaging', 'org.kde.dolphin', 'lumia-calendar', 'lumia-mail', 'lumia-people',
+            DESKTOP_TILE, 'lumia-browser', 'lumia-music', 'systemsettings', 'firefox', 'org.kde.kate'],
+           [('kcm_clock', 'lumia-calendar'), ('lumia-glance', 'lumia-mail')]))     # Firefox stays the user's
+    check('adopt sizes kept', [x['size'] for x in t][3:5], ['medium', 'medium'])
+    check('adopt once', adopt_new_apps(t, new_have, ad)[2], [])
+    unpinned = [x for x in old if x['id'] != 'kcm_clock']
+    t2, ad2, done2 = adopt_new_apps(unpinned, new_have, [])
+    check('adopt unpinned stays out', ('lumia-calendar' in [x['id'] for x in t2], 'lumia-calendar' in ad2,
+                                       len(t2) == len(unpinned)), (False, True, True))
+    check('adopt not installed', adopt_new_apps(old, have | {'lumia-glance'}, [])[2], [])
+    nob = [x for x in old if x['id'] != 'lumia-browser']                # Firefox is Edge's here, not Video's
+    check('adopt keeps a tile another place takes',
+          adopt_new_apps(nob, new_have - {'lumia-browser'}, [])[2],
+          [('kcm_clock', 'lumia-calendar'), ('lumia-glance', 'lumia-mail')])
+    with tempfile.TemporaryDirectory() as td:
+        mp, cp = os.path.join(td, 'unread.json'), os.path.join(td, 'upcoming.json')
+        check('mail none', mail_status(mp), (0, None))
+        with open(mp, 'w') as f:
+            json.dump({'unread': 3, 'account': 'a@b', 'newest': {'from': 'Ann', 'subject': 'Hi', 'time': 5}}, f)
+        check('mail', mail_status(mp), (3, {'from': 'Ann', 'subject': 'Hi'}))
+        with open(mp, 'w') as f:
+            f.write('{broken')
+        check('mail broken', mail_status(mp), (0, None))
+        with open(cp, 'w') as f:
+            json.dump({'updated': 1, 'events': [
+                {'title': 'Later', 'location': '', 'start': 5000, 'end': 6000, 'allDay': False, 'color': '#123456'},
+                {'title': 'Over', 'location': '', 'start': 100, 'end': 200, 'allDay': False},
+                {'title': 'Now', 'location': 'Room', 'start': 900, 'end': 1100, 'allDay': False},
+                {'title': 'Bad'}]}, f)
+        check('events', [(e['title'], e['start']) for e in upcoming_events(cp, 1000)],
+              [('Now', 900000.0), ('Later', 5000000.0)])
+        check('events missing', upcoming_events(os.path.join(td, 'none.json'), 0), [])
     small = [{'size': 'small'}] * 4 + [{'size': 'medium'}, {'size': 'medium'}, {'size': 'wide'}]
     check('pack 6', [(p['col'], p['row']) for p in pack(small, 6)],
           [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (0, 1), (2, 2)])
@@ -1697,9 +1814,17 @@ def make_backends_for(kind):
                 super().__init__()
                 self.apps = apps_
                 self.st = store('tiles.json', {})
+                have = set(apps_.entries)
                 if not isinstance(self.st.data.get('tiles'), list):
-                    self.st.data = {'version': 1, 'tiles': default_tiles(set(apps_.entries))}
+                    self.st.data = {'version': 1, 'tiles': default_tiles(have),
+                                    'adopted': [a for _, c in DEFAULT_LAYOUT for a in c[:1] if a in have]}
                     self.save('default layout from the FFU')
+                else:
+                    t, ad, done = adopt_new_apps(self.tiles, have, self.st.data.get('adopted', []))
+                    if ad != self.st.data.get('adopted'):
+                        self.st.data['tiles'], self.st.data['adopted'] = t, ad
+                        self.save('new apps took their places: %s' %
+                                  (', '.join('%s for %s' % (n, o) for o, n in done) or 'none pinned'))
                 self.rev = 0
                 apps_.changed.connect(self.bump)
 
@@ -1787,7 +1912,8 @@ def make_backends_for(kind):
                 super().__init__()
                 self.seen = store('seen.json', {})
                 self.book = lumia_apps.ContactBook()
-                self.d = {'missed': 0, 'unread': 0, 'message': None, 'people': [], 'photos': [], 'page': None}
+                self.d = {'missed': 0, 'unread': 0, 'message': None, 'people': [], 'photos': [], 'page': None,
+                          'mail': 0, 'mailNewest': None, 'events': []}
                 self.status = {'battery': -1, 'charging': False, 'wifi': -1}
                 self.timer = QTimer(self)
                 self.timer.setInterval(30000)
@@ -1813,7 +1939,11 @@ def make_backends_for(kind):
                          'people': ['Anna Lee', 'Ben Okafor', 'Chloé Martin', 'Dev Patel', 'Emma Stone',
                                     'Femi Ade', 'Grace Mwila', 'Hiro Sato', 'Ines Silva'],
                          'photos': [], 'page': {'title': 'Lumia 950 XL - Wikipedia', 'host': 'en.wikipedia.org',
-                                                'url': ''}}
+                                                'url': ''},
+                         'mail': 4, 'mailNewest': {'from': 'Contoso Travel', 'subject': 'Your trip on Friday'},
+                         'events': [{'title': 'Lunch with Anna', 'location': 'Cafe Zola', 'allDay': False,
+                                     'start': (int(time.time() / 3600) + 2) * 3600000.0,
+                                     'end': (int(time.time() / 3600) + 3) * 3600000.0, 'color': ''}]}
                 else:
                     share = os.path.join(home, '.local/share')
                     n, newest = unread_messages(os.path.join(share, 'lumia-messaging', 'messages.db'))
@@ -1827,6 +1957,9 @@ def make_backends_for(kind):
                          'people': [c['name'] for c in self.book.load()][:60],
                          'photos': pictures(os.path.join(home, 'Pictures')),
                          'page': last_page(os.path.join(share, 'lumia-browser', 'history.db'))}
+                    d['mail'], d['mailNewest'] = mail_status(os.path.join(share, 'lumia-mail', 'unread.json'))
+                    d['events'] = upcoming_events(os.path.join(share, 'lumia-calendar', 'upcoming.json'),
+                                                  time.time())
                 if d != self.d:
                     self.d = d
                     self.changed.emit()
@@ -1854,6 +1987,18 @@ def make_backends_for(kind):
             @pyqtProperty('QVariant', notify=changed)
             def page(self):
                 return self.d['page']
+
+            @pyqtProperty(int, notify=changed)
+            def mail(self):
+                return self.d['mail']
+
+            @pyqtProperty('QVariant', notify=changed)
+            def mailNewest(self):
+                return self.d['mailNewest']
+
+            @pyqtProperty('QVariantList', notify=changed)
+            def events(self):
+                return self.d['events']
 
             @pyqtProperty(int, notify=statusChanged)
             def battery(self):

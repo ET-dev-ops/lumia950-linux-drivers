@@ -1,11 +1,13 @@
 #!/usr/bin/python3
-"""lumia-music: a music player laid out like Windows 10 Mobile's Groove Music (extras/apps; our own code; see
-extras/README.md "Music" for what was read from the FFU's Microsoft.Music package).
+"""lumia-music: a music player laid out like Groove Music 10.18 for Windows 10 Mobile (extras/apps; our own code; see
+extras/README.md "Music" for what was read from the Microsoft.ZuneMusic package): My music (Songs, Artists, Albums),
+Recent plays, Now playing, the user's playlists, an equalizer.
 
 The songs are the files under ~/Music (MP3, FLAC, Ogg, Opus, M4A, WAV and more); their tags are read with ffprobe
 once and kept in ~/.local/share/lumia-music/library.json. mpv plays them (one mpv in the background, driven over
 its JSON socket; --ao tries PipeWire, then PulseAudio, then ALSA, and "null" last, so the player works without a
-sound card, silently). The play queue, shuffle, repeat and where the song was are kept for the next start.
+sound card, silently). The play queue, shuffle, repeat and where the song was are kept for the next start
+(state.json), with the playlists (playlists.json) and Recent plays (recent.json), all in ~/.local/share/lumia-music.
 Album art: a cover.jpg / folder.jpg beside the songs, else the picture in the file (written out by ffmpeg).
 --test-run and --demo use made-up songs (tones made by ffmpeg) in a temporary folder.
 
@@ -36,9 +38,11 @@ APP = 'lumia-music'
 QML = os.path.join(HERE, 'qml', 'main.qml')
 if not os.path.isfile(QML):
     QML = '/usr/local/lib/lumia-apps/music/qml/main.qml'
-TEST_STEPS = [('songs', 2500), ('albums', 1500), ('artists', 1500), ('album', 1500), ('playing', 2500),
-              ('nowplaying', 2000), ('queue', 1500), ('menu', 1200), ('search', 1500), ('pane', 1500),
-              ('settings', 1200), ('back', 1200)]
+TEST_STEPS = [('songs', 2500), ('artists', 1500), ('albums', 1500), ('sort', 1200), ('album', 1500),
+              ('artist', 1500), ('playing', 2500), ('nowplaying', 2000), ('more', 1200), ('queue', 1500),
+              ('menu', 1200), ('addto', 1200), ('recent', 1500), ('playlists', 1500), ('playlist', 1500),
+              ('newplaylist', 1200), ('search', 1500), ('pane', 1500), ('settings', 1200), ('equalizer', 1500),
+              ('back', 1200)]
 MPV_AO = 'pipewire,pulse,alsa,null'      # a test run uses 'null': it plays, silently
 DEMO = [('Morning', 'Lakeside', 'Blue Hour', 1, 440), ('Low Tide', 'Lakeside', 'Blue Hour', 2, 392),
         ('Harbour Lights', 'Lakeside', 'Blue Hour', 3, 349), ('Paper Kites', 'The Northern Set', 'Signals', 1, 523),
@@ -107,6 +111,8 @@ def make_backends(lumia, log, args):
     art_dir = os.path.join(tmp or os.path.expanduser('~/.cache'), APP, 'art')
     tag_store = lumia_apps.JsonStore(os.path.join(data, 'library.json'), {})
     state = lumia_apps.JsonStore(None if tmp else os.path.join(data, 'state.json'), {})
+    list_store = lumia_apps.JsonStore(None if tmp else os.path.join(data, 'playlists.json'), {})
+    recent_store = lumia_apps.JsonStore(None if tmp else os.path.join(data, 'recent.json'), {})
     run_dir = os.environ.get('XDG_RUNTIME_DIR') or tempfile.gettempdir()
     sock_path = os.path.join(run_dir, '%s-mpv-%d.sock' % (APP, os.getpid()))
 
@@ -159,7 +165,11 @@ def make_backends(lumia, log, args):
                 except OSError as e:
                     log('library not saved: %s' % e)
                 log('%d songs' % len(songs))
+                if tmp and songs and not list_store.data.get('lists'):      # --demo / --test-run: one playlist
+                    playlists.create_from(['Evening', [s['path'] for s in ml.sorted_songs(songs)[::2]]])
             self.changed.emit()
+            playlists.changed.emit()
+            recent.changed.emit()
             player.restore_once()
 
         @pyqtProperty(bool, notify=changed)
@@ -181,6 +191,26 @@ def make_backends(lumia, log, args):
             state.save()
             self.changed.emit()
 
+        @pyqtProperty(str, notify=changed)
+        def mode(self):
+            """Settings' Mode: 'light', 'dark' or 'system' (the desktop's)."""
+            m = state.data.get('mode')
+            return m if m in ('light', 'dark') else 'system'
+
+        @pyqtSlot(str)
+        def setMode(self, m):
+            state.data['mode'] = m
+            state.save()
+            self.changed.emit()
+
+        def album_key(self, s):
+            return '%s\x1f%s' % (s['album'].lower(), s['albumartist'].lower())
+
+        @pyqtSlot(str, result=str)
+        def albumKeyOf(self, path):
+            s = self.by_path.get(path)
+            return self.album_key(s) if s else ''
+
         def row(self, s):
             return {'path': s['path'], 'title': s['title'], 'artist': s['artist'], 'album': s['album'],
                     'duration': ml.time_text(s['duration']), 'letter': ml.letter(s['title'])}
@@ -200,6 +230,8 @@ def make_backends(lumia, log, args):
                 out.sort(key=lambda a: -a['added'])
             elif self._sort == 'artist':
                 out.sort(key=lambda a: (ml.sort_key(a['artist']), ml.sort_key(a['title'])))
+            elif self._sort == 'year':
+                out.sort(key=lambda a: -a['year'])
             return out
 
         @pyqtProperty('QVariantList', notify=changed)
@@ -263,13 +295,15 @@ def make_backends(lumia, log, args):
             self.art[key] = url
             self.changed.emit()
             player.changed.emit()
+            playlists.changed.emit()
+            recent.changed.emit()
 
         def art_for(self, path):
             s = self.by_path.get(path)
             if not s:
                 return ''
             for a in ml.albums([x for x in self.songs if x['album'] == s['album']]):
-                if a['key'] == '%s\x1f%s' % (s['album'].lower(), s['albumartist'].lower()):
+                if a['key'] == self.album_key(s):
                     return self.art_url(a)
             return ''
 
@@ -346,6 +380,7 @@ def make_backends(lumia, log, args):
                     self.connect_timer.stop()
                     for prop in ('time-pos', 'duration', 'pause'):
                         self.send(['observe_property', 1, prop])
+                    self.apply_eq()
                     for c in self.pending:
                         self.send(c)
                     self.pending = []
@@ -400,12 +435,16 @@ def make_backends(lumia, log, args):
             if nxt:
                 self.load(nxt)
             else:
-                self.queue.pos = 0 if self.queue.order else -1
-                self._playing = False
-                self.send(['stop'])
-                self._time = 0.0
-                self.changed.emit()
-                self.tell()
+                self.stop_at_end()
+
+        def stop_at_end(self):
+            """The list played to its end: back to its first song, stopped."""
+            self.queue.pos = 0 if self.queue.order else -1
+            self._playing = False
+            self.send(['stop'])
+            self._time = 0.0
+            self.changed.emit()
+            self.tell()
 
         def restore_once(self):
             if self._restored:
@@ -481,9 +520,18 @@ def make_backends(lumia, log, args):
             for k, i in enumerate(self.queue.order):
                 p = self.queue.items[i]
                 s = library.by_path.get(p) or ml.song_from(p, None)
-                out.append({'index': i, 'title': s['title'], 'artist': s['artist'],
-                            'duration': ml.time_text(s['duration']), 'current': k == self.queue.pos})
+                out.append({'index': i, 'pos': k, 'path': p, 'title': s['title'], 'artist': s['artist'],
+                            'album': s['album'], 'duration': ml.time_text(s['duration']),
+                            'current': k == self.queue.pos})
             return out
+
+        @pyqtProperty(int, notify=changed)
+        def queueCount(self):
+            return len(self.queue.order)
+
+        @pyqtSlot(result='QVariantList')
+        def queuePaths(self):
+            return [self.queue.items[i] for i in self.queue.order]
 
         @pyqtSlot('QVariantList', int)
         def playList(self, paths, start):
@@ -501,14 +549,96 @@ def make_backends(lumia, log, args):
 
         @pyqtSlot('QVariantList')
         def playNext(self, paths):
-            """Add to Now playing, after the song that plays."""
+            """Play next: after the song that plays."""
             if not self.queue.items:
                 self.playList(paths, 0)
                 return
-            base = len(self.queue.items)
-            self.queue.items.extend(str(p) for p in paths)
-            new = list(range(base, base + len(paths)))
-            self.queue.order[self.queue.pos + 1:self.queue.pos + 1] = new
+            self.queue.insert_next([str(p) for p in paths])
+            self.changed.emit()
+            self.save()
+
+        @pyqtSlot('QVariantList')
+        def addToQueue(self, paths):
+            """Add to > Now playing: at the end."""
+            if not self.queue.items:
+                self.playList(paths, 0)
+                return
+            self.queue.add([str(p) for p in paths])
+            self.changed.emit()
+            self.save()
+
+        @pyqtSlot(int)
+        def removeAt(self, k):
+            """Remove (Now playing list): the song at play-order place K."""
+            if self.queue.remove(k):
+                if self.queue.current():
+                    self.load(self.queue.current(), paused=not self._playing)
+                else:
+                    self.stop_at_end()
+            self.changed.emit()
+            self.save()
+
+        @pyqtSlot()
+        def clearQueue(self):
+            """Clear Now playing."""
+            self.queue.clear()
+            self._playing = False
+            self._time = self._dur = 0.0
+            if self.sock.state() == QLocalSocket.ConnectedState:
+                self.send(['stop'])
+            state.data.pop('queue', None)
+            state.data['time'] = 0.0
+            try:
+                state.save()
+            except OSError:
+                pass
+            self.changed.emit()
+            self.tell()
+
+        # ---- the equalizer (Settings > Playback > Equalizer)
+        def apply_eq(self):
+            if self.sock.state() == QLocalSocket.ConnectedState:
+                self.send(['set_property', 'af', ml.eq_filter(self.gains())])
+
+        def gains(self):
+            return ml.eq_gains(self.eqPreset, state.data.get('eq_custom'))
+
+        @pyqtProperty(str, notify=changed)
+        def eqPreset(self):
+            p = state.data.get('eq_preset')
+            return p if p in [k for k, _n, _g in ml.EQ_PRESETS] else 'flat'
+
+        @pyqtProperty('QVariantList', constant=True)
+        def eqPresets(self):
+            return [{'key': k, 'name': n} for k, n, _g in ml.EQ_PRESETS]
+
+        @pyqtProperty('QVariantList', notify=changed)
+        def eqGains(self):
+            return self.gains()
+
+        @pyqtSlot(str)
+        def setEqPreset(self, key):
+            if key == 'custom' and not state.data.get('eq_custom'):
+                state.data['eq_custom'] = self.gains()
+            state.data['eq_preset'] = key
+            self.eq_changed()
+
+        @pyqtSlot(int, float)
+        def setEqGain(self, band, gain):
+            """A slider moved: the gains become Custom."""
+            g = self.gains()
+            if 0 <= band < len(g):
+                g[band] = gain
+            state.data['eq_custom'] = ml.eq_gains('custom', g)
+            state.data['eq_preset'] = 'custom'
+            self.eq_changed()
+
+        def eq_changed(self):
+            try:
+                state.save()
+            except OSError:
+                pass
+            self.apply_eq()
             self.changed.emit()
 
         @pyqtSlot()
@@ -571,8 +701,150 @@ def make_backends(lumia, log, args):
             except OSError:
                 pass
 
+    class Playlists(QObject):
+        """The user's playlists (playlists.json; ml.Playlists)."""
+        changed = pyqtSignal()
+
+        def __init__(self):
+            super().__init__()
+            self.pl = ml.Playlists(list_store.data)
+
+        def save(self):
+            try:
+                list_store.save()
+            except OSError as e:
+                log('playlists not saved: %s' % e)
+            self.changed.emit()
+
+        def info(self, p):
+            songs = [library.by_path.get(x) for x in p['songs']]
+            songs = [x for x in songs if x]
+            art = ''
+            for x in songs[:20]:                # the art of the first song (of 20) that has some
+                art = library.art_for(x['path'])
+                if art:
+                    break
+            return {'id': p['id'], 'name': p['name'], 'count': len(p['songs']), 'art': art,
+                    'duration': ml.time_text(sum(x['duration'] for x in songs))}
+
+        @pyqtProperty('QVariantList', notify=changed)
+        def lists(self):
+            return [self.info(p) for p in self.pl.all()]
+
+        @pyqtSlot(str, result='QVariantMap')
+        def playlist(self, pid):
+            p = self.pl.get(pid)
+            if not p:
+                return {}
+            rows = []
+            for x in p['songs']:
+                s = library.by_path.get(x) or ml.song_from(x, None)
+                rows.append(library.row(s))
+            return dict(self.info(p), songs=rows)
+
+        @pyqtSlot(str, result='QVariantList')
+        def paths(self, pid):
+            p = self.pl.get(pid)
+            return list(p['songs']) if p else []
+
+        @pyqtSlot(result=str)
+        def newName(self):
+            return ml.unique_name('New playlist', [p['name'] for p in self.pl.all()])
+
+        def create_from(self, args):
+            pid = self.pl.create(args[0], [str(x) for x in args[1]], now=int(time.time()))
+            self.save()
+            return pid
+
+        @pyqtSlot(str, 'QVariantList', result=str)
+        def create(self, name, paths):
+            return self.create_from([name, paths])
+
+        @pyqtSlot(str, str)
+        def rename(self, pid, name):
+            if self.pl.rename(pid, name, now=int(time.time())):
+                self.save()
+
+        @pyqtSlot(str)
+        def deleteList(self, pid):
+            if self.pl.delete(pid):
+                recent.drop('playlist', pid)
+                self.save()
+
+        @pyqtSlot(str, 'QVariantList', result=int)
+        def dupes(self, pid, paths):
+            return len(self.pl.dupes(pid, [str(x) for x in paths]))
+
+        @pyqtSlot(str, 'QVariantList', bool, result=int)
+        def add(self, pid, paths, dupes):
+            n = self.pl.add(pid, [str(x) for x in paths], dupes, now=int(time.time()))
+            self.save()
+            return n
+
+        @pyqtSlot(str, int)
+        def removeAt(self, pid, k):
+            if self.pl.remove(pid, k, now=int(time.time())):
+                self.save()
+
+    class Recent(QObject):
+        """Recent plays (recent.json; ml.Recent): the albums, artists and playlists played."""
+        changed = pyqtSignal()
+
+        def __init__(self):
+            super().__init__()
+            self.rc = ml.Recent(recent_store.data)
+
+        def save(self):
+            try:
+                recent_store.save()
+            except OSError as e:
+                log('recent plays not saved: %s' % e)
+            self.changed.emit()
+
+        @pyqtProperty('QVariantList', notify=changed)
+        def items(self):
+            albums = {a['key']: a for a in ml.albums(library.songs)}
+            artists = {a['name']: a for a in ml.artists(library.songs)}
+            out = []
+            for i in self.rc.items():
+                k = i['key']
+                if i['kind'] == 'album' and k in albums:
+                    a = albums[k]
+                    out.append({'kind': 'album', 'key': k, 'title': a['title'], 'type': 'Album',
+                                'sub': a['artist'], 'art': library.art_url(a)})
+                elif i['kind'] == 'artist' and k in artists:
+                    out.append({'kind': 'artist', 'key': k, 'title': k, 'type': 'Artist', 'sub': '', 'art': ''})
+                elif i['kind'] == 'playlist' and playlists.pl.get(k):
+                    p = playlists.info(playlists.pl.get(k))
+                    out.append({'kind': 'playlist', 'key': k, 'title': p['name'], 'type': 'Playlist',
+                                'sub': '%d song%s' % (p['count'], '' if p['count'] == 1 else 's'), 'art': p['art']})
+            return out
+
+        @pyqtSlot(str, str)
+        def note(self, kind, key):
+            """KIND ('album', 'artist', 'playlist') KEY was played."""
+            if kind in ('album', 'artist', 'playlist') and key:
+                self.rc.add(kind, key, now=int(time.time()))
+                self.save()
+
+        @pyqtSlot(str)
+        def noteSong(self, path):
+            """A song was played from a list of songs: its album goes in Recent plays."""
+            self.note('album', library.albumKeyOf(path))
+
+        def drop(self, kind, key):
+            if self.rc.remove(kind, key):
+                self.save()
+
+        @pyqtSlot(str, str)
+        def remove(self, kind, key):
+            """Remove from Recent."""
+            self.drop(kind, key)
+
     player = Player()
     library = Library()
+    playlists = Playlists()
+    recent = Recent()
 
     def on_message(raw):
         try:
@@ -590,7 +862,7 @@ def make_backends(lumia, log, args):
             shutil.rmtree(tmp, ignore_errors=True)
     from PyQt5.QtCore import QCoreApplication
     QCoreApplication.instance().aboutToQuit.connect(cleanup)
-    return {'library': library, 'player': player}
+    return {'library': library, 'player': player, 'playlists': playlists, 'recent': recent}
 
 
 def main(argv):

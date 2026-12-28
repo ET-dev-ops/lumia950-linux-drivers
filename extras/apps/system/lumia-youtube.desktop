@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=YouTube
+GenericName=Video Player
+Comment=YouTube's videos, laid out like myTube for Windows 10 Mobile (YouTube's mobile site in Qt WebEngine)
+Exec=/usr/local/bin/lumia-youtube %U
+Icon=im-youtube
+Terminal=false
+Categories=AudioVideo;Video;Network;Qt;
+MimeType=x-scheme-handler/vnd.youtube;
+StartupWMClass=lumia-youtube
+Keywords=youtube;mytube;video;videos;watch;subscriptions;

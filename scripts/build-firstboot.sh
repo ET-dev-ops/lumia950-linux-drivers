@@ -70,18 +70,20 @@ install -D -m 644 $K/lumia-osk-env.sh            $W/overlay/etc/xdg/plasma-works
 # lumia-photos and lumia-music (2026-12-25): Photos and Groove Music look-alikes (~/Pictures and ~/DCIM; ~/Music,
 # played by mpv); lumia-office: Documents, Spreadsheets and Presentations (lumia-word, lumia-excel and
 # lumia-powerpoint, links to one program) for .docx, .xlsx and .pptx files, laid out like the phone's Office Mobile.
+# lumia-video, lumia-mail, lumia-calendar and lumia-youtube (2026-12-28): Movies & TV, Mail and Calendar look-alikes
+# and a myTube-style YouTube app (from the packages in the user's winapps folder; facts only), and Music updated to
+# Groove Music 10.18052's layout. Each app's own Python modules (*.py beside its launcher) go with it.
 A=$SRC/extras/apps
 AL=$W/overlay/usr/local/lib/lumia-apps
 install -D -m 644 $A/lumia_apps.py $AL/lumia_apps.py
 install -D -m 644 $A/modem.py      $AL/modem.py
 for f in $A/qml/Metro/*; do install -D -m 644 $f $AL/qml/Metro/$(basename $f); done
-for a in browser phone messaging people glance start photos music; do
+for a in browser phone messaging people glance start photos music video mail calendar youtube; do
     install -D -m 644 $A/$a/lumia-$a $AL/$a/lumia-$a
-    for f in $A/$a/qml/*.qml; do install -D -m 644 $f $AL/$a/qml/$(basename $f); done
+    for f in $A/$a/*.py; do [ -e "$f" ] && install -D -m 644 $f $AL/$a/$(basename $f); done
+    for f in $A/$a/qml/*.qml $A/$a/qml/*.js; do [ -e "$f" ] && install -D -m 644 $f $AL/$a/qml/$(basename $f); done
     install -D -m 644 $A/system/lumia-$a.desktop $W/overlay/usr/local/share/applications/lumia-$a.desktop
 done
-install -D -m 644 $A/photos/photos_lib.py $AL/photos/photos_lib.py
-install -D -m 644 $A/music/music_lib.py   $AL/music/music_lib.py
 install -D -m 644 $A/office/lumia-office    $AL/office/lumia-office
 install -D -m 644 $A/office/office_files.py $AL/office/office_files.py
 for f in $A/office/qml/*.qml; do install -D -m 644 $f $AL/office/qml/$(basename $f); done
@@ -94,6 +96,7 @@ install -D -m 644 $A/system/lumia-apps-boot.service $W/overlay/etc/systemd/syste
 install -D -m 644 $A/system/lumia-apps-test         $W/overlay/usr/local/bin/lumia-apps-test
 install -D -m 644 $A/system/lumia-apps-test.desktop $W/overlay/etc/xdg/autostart/lumia-apps-test.desktop
 install -D -m 644 $A/system/lumia-glance-autostart.desktop $W/overlay/etc/xdg/autostart/lumia-glance.desktop
+install -D -m 644 $A/system/lumia-calendar-remind.desktop  $W/overlay/etc/xdg/autostart/lumia-calendar-remind.desktop
 install -D -m 644 $A/start/qml/icons.js                     $AL/start/qml/icons.js
 install -D -m 644 $A/system/lumia-start-autostart.desktop   $W/overlay/etc/xdg/autostart/lumia-start.desktop
 install -D -m 644 $A/system/lumia-start.xsession.desktop    $W/overlay/usr/share/xsessions/lumia-start.desktop
@@ -132,7 +135,7 @@ python3 -I $SRC/extras/tools/qt-names-check.py usr/local/bin/lumia-osk $(echo $M
 ln -sf /etc/systemd/system/lumia-apps-boot.service etc/systemd/system/multi-user.target.wants/
 chmod 755 usr/local/bin/lumia-apps-test
 bash -n usr/local/bin/lumia-apps-test
-for a in browser phone messaging people glance start photos music; do  # the Lumia apps: launchers, logic self-tests, Qt names
+for a in browser phone messaging people glance start photos music video mail calendar youtube; do  # the Lumia apps: launchers, logic self-tests, Qt names
     chmod 755 usr/local/lib/lumia-apps/$a/lumia-$a
     ln -sf ../lib/lumia-apps/$a/lumia-$a usr/local/bin/lumia-$a
     python3 -B usr/local/lib/lumia-apps/$a/lumia-$a --selftest | tee /dev/stderr | grep -q '^selftest: 0 checks failed'

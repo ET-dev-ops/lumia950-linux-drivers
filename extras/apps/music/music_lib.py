@@ -1,6 +1,6 @@
 """music_lib: the logic of lumia-music without Qt (extras/apps/music; our own code): the songs under ~/Music with
-their tags (read by ffprobe, kept in a cache by file time and size), albums and artists, sorting, and the play queue
-with shuffle and repeat (off, all, one)."""
+their tags (read by ffprobe, kept in a cache by file time and size), albums and artists, sorting, the play queue
+with shuffle and repeat (off, all, one), the user's playlists, Recent plays and the equalizer's mpv filter."""
 
 import json
 import os
@@ -251,6 +251,169 @@ class Queue:
             self.shuffle = bool(st.get('shuffle'))
             self.repeat = st.get('repeat') if st.get('repeat') in ('off', 'all', 'one') else 'off'
 
+    def add(self, paths):
+        """Add to Now playing: at the end."""
+        base = len(self.items)
+        self.items.extend(paths)
+        self.order.extend(range(base, base + len(paths)))
+        if self.pos < 0 and self.order:
+            self.pos = 0
+
+    def insert_next(self, paths):
+        """Play next: after the song that plays."""
+        base = len(self.items)
+        self.items.extend(paths)
+        self.order[self.pos + 1:self.pos + 1] = list(range(base, base + len(paths)))
+        if self.pos < 0 and self.order:
+            self.pos = 0
+
+    def remove(self, k):
+        """Take out the song at play-order place K. True if it was the one that plays: the next one is current then
+        (none after the last song, unless repeat starts the list again)."""
+        if not 0 <= k < len(self.order):
+            return False
+        was = k == self.pos
+        gone = self.order.pop(k)
+        del self.items[gone]
+        self.order = [i - (i > gone) for i in self.order]
+        if k < self.pos:
+            self.pos -= 1
+        elif was and self.pos >= len(self.order):
+            self.pos = 0 if self.order and self.repeat != 'off' else -1
+        return was
+
+    def clear(self):
+        self.items, self.order, self.pos = [], [], -1
+
+
+def unique_name(name, taken):
+    """NAME, or "NAME 2", "NAME 3"... if a playlist has it (case left out)."""
+    low = {t.lower() for t in taken}
+    if name.lower() not in low:
+        return name
+    n = 2
+    while ('%s %d' % (name, n)).lower() in low:
+        n += 1
+    return '%s %d' % (name, n)
+
+
+class Playlists:
+    """The user's playlists (Groove 10.18's "Playlists" in the pane), kept in a dict (a JsonStore's data):
+    {'lists': [{'id', 'name', 'songs': [paths], 'created', 'changed'}], 'next': the next id}."""
+
+    def __init__(self, data):
+        self.data = data
+        if not isinstance(data.get('lists'), list):
+            data['lists'] = []
+        data['lists'] = [p for p in data['lists'] if isinstance(p, dict) and p.get('id') and
+                         isinstance(p.get('songs'), list)]
+        data.setdefault('next', 1)
+
+    def all(self):
+        return sorted(self.data['lists'], key=lambda p: (sort_key(p.get('name')), p['id']))
+
+    def get(self, pid):
+        return next((p for p in self.data['lists'] if p['id'] == pid), None)
+
+    def create(self, name, songs=(), now=0):
+        name = unique_name((name or '').strip() or 'New playlist', [p.get('name', '') for p in self.data['lists']])
+        pid = 'p%d' % self.data['next']
+        self.data['next'] += 1
+        self.data['lists'].append({'id': pid, 'name': name, 'songs': list(songs), 'created': now, 'changed': now})
+        return pid
+
+    def rename(self, pid, name, now=0):
+        p = self.get(pid)
+        name = (name or '').strip()
+        if not p or not name or name == p['name']:
+            return False
+        p['name'] = unique_name(name, [q['name'] for q in self.data['lists'] if q is not p])
+        p['changed'] = now
+        return True
+
+    def delete(self, pid):
+        n = len(self.data['lists'])
+        self.data['lists'] = [p for p in self.data['lists'] if p['id'] != pid]
+        return len(self.data['lists']) != n
+
+    def dupes(self, pid, paths):
+        p = self.get(pid)
+        return [x for x in paths if p and x in p['songs']]
+
+    def add(self, pid, paths, dupes=True, now=0):
+        """Add PATHS at the end; DUPES False leaves out the songs already in it. The number added."""
+        p = self.get(pid)
+        if not p:
+            return 0
+        new = [x for x in paths if dupes or x not in p['songs']]
+        p['songs'].extend(new)
+        p['changed'] = now
+        return len(new)
+
+    def remove(self, pid, k, now=0):
+        p = self.get(pid)
+        if not p or not 0 <= k < len(p['songs']):
+            return False
+        del p['songs'][k]
+        p['changed'] = now
+        return True
+
+
+class Recent:
+    """Recent plays (Groove 10.18): the albums, artists and playlists played, newest first, in a dict (a JsonStore's
+    data): {'items': [{'kind': 'album'|'artist'|'playlist', 'key', 'time'}]}, at most MAX."""
+    MAX = 40
+
+    def __init__(self, data):
+        self.data = data
+        if not isinstance(data.get('items'), list):
+            data['items'] = []
+        data['items'] = [i for i in data['items'] if isinstance(i, dict) and
+                         i.get('kind') in ('album', 'artist', 'playlist') and i.get('key')]
+
+    def items(self):
+        return list(self.data['items'])
+
+    def add(self, kind, key, now=0):
+        items = [i for i in self.data['items'] if (i['kind'], i['key']) != (kind, key)]
+        self.data['items'] = ([{'kind': kind, 'key': key, 'time': now}] + items)[:self.MAX]
+
+    def remove(self, kind, key):
+        n = len(self.data['items'])
+        self.data['items'] = [i for i in self.data['items'] if (i['kind'], i['key']) != (kind, key)]
+        return len(self.data['items']) != n
+
+
+# The equalizer (Groove 10.18's: five bands LOW, MID LOW, MID, MID HIGH, HIGH, -6 to +6 dB, and presets). The band
+# centres and the presets' gains are ours (Groove works them out in its code); mpv applies them with ffmpeg's
+# equalizer filter, two octaves wide.
+EQ_BANDS = (80, 300, 1000, 3500, 10000)
+EQ_RANGE = 6
+EQ_PRESETS = [('flat', 'Flat', (0, 0, 0, 0, 0)), ('treble', 'Treble boost', (0, 0, 1, 3, 5)),
+              ('bass', 'Bass boost', (5, 3, 1, 0, 0)), ('headphones', 'Headphones', (3, 1, 0, 1, 3)),
+              ('laptop', 'Laptop', (2, 1, 0, 1, 2)), ('portable', 'Portable speakers', (3, 2, 0, 2, 3)),
+              ('stereo', 'Home stereo', (2, 1, 0, 1, 2)), ('tv', 'TV', (0, 0, 2, 3, 1)),
+              ('car', 'Car', (4, 2, 0, 1, 3)), ('custom', 'Custom', None)]
+
+
+def eq_gains(preset, custom):
+    """The five gains of PRESET ('custom': CUSTOM), each in -EQ_RANGE..EQ_RANGE, in half dB."""
+    gains = next((g for k, _n, g in EQ_PRESETS if k == preset and g), None) or custom or (0,) * 5
+    out = []
+    for i in range(5):
+        try:
+            v = float(gains[i])
+        except (IndexError, TypeError, ValueError):
+            v = 0.0
+        out.append(round(max(-EQ_RANGE, min(EQ_RANGE, v)) * 2) / 2)
+    return out
+
+
+def eq_filter(gains):
+    """mpv's "af" for GAINS ('' when flat): an ffmpeg equalizer per band that is not 0."""
+    parts = ['equalizer=f=%d:t=o:w=2:g=%g' % (f, g) for f, g in zip(EQ_BANDS, gains) if g]
+    return '@eq:lavfi=[%s]' % ','.join(parts) if parts else ''
+
 
 def selftest(check):
     import tempfile
@@ -316,3 +479,43 @@ def selftest(check):
     check('restore', (q2.current(), q2.repeat), ('a', 'off'))
     q2.restore({'items': ['x'], 'order': [5], 'pos': 0})
     check('restore refuses', q2.current(), 'a')
+    q3 = Queue()
+    q3.set(['a', 'b', 'c'], 1)
+    q3.add(['d'])
+    q3.insert_next(['e'])
+    check('add, play next', q3.upcoming(), ['b', 'e', 'c', 'd'])
+    check('remove before', (q3.remove(0), q3.current(), q3.upcoming()), (False, 'b', ['b', 'e', 'c', 'd']))
+    check('remove current', (q3.remove(0), q3.current(), q3.items), (True, 'e', ['c', 'd', 'e']))
+    q3.remove(2)
+    q3.pos = len(q3.order) - 1
+    check('remove last current', (q3.remove(q3.pos), q3.pos, q3.items), (True, -1, ['e']))
+    q3.clear()
+    q3.add(['z'])
+    check('add to empty', (q3.current(), q3.state()['order']), ('z', [0]))
+    check('unique name', (unique_name('Mix', ['mix', 'Mix 2']), unique_name('New', [])), ('Mix 3', 'New'))
+    store = {}
+    pl = Playlists(store)
+    a = pl.create('', ['/m/1.mp3'], now=5)
+    b = pl.create('Road', now=6)
+    check('playlists', [(p['id'], p['name'], p['songs']) for p in pl.all()],
+          [('p1', 'New playlist', ['/m/1.mp3']), ('p2', 'Road', [])])
+    check('dupes', (pl.dupes(a, ['/m/1.mp3', '/m/2.mp3']), pl.add(a, ['/m/1.mp3', '/m/2.mp3'], dupes=False)),
+          (['/m/1.mp3'], 1))
+    check('add dupes', (pl.add(a, ['/m/1.mp3']), pl.get(a)['songs']), (1, ['/m/1.mp3', '/m/2.mp3', '/m/1.mp3']))
+    check('rename', (pl.rename(b, 'new playlist'), pl.get(b)['name']), (True, 'new playlist 2'))
+    check('remove song', (pl.remove(a, 0), pl.remove(a, 9), pl.get(a)['songs']), (True, False, ['/m/2.mp3', '/m/1.mp3']))
+    check('delete', (pl.delete(a), pl.delete(a), [p['id'] for p in pl.all()]), (True, False, ['p2']))
+    check('ids go on', Playlists(json.loads(json.dumps(store))).create('X'), 'p3')
+    rc = Recent({'items': [{'kind': 'album', 'key': 'k1'}, {'kind': 'bad', 'key': 'x'}, 'junk']})
+    rc.add('artist', 'Ada', now=1)
+    rc.add('album', 'k1', now=2)
+    check('recent', [(i['kind'], i['key']) for i in rc.items()], [('album', 'k1'), ('artist', 'Ada')])
+    for n in range(Recent.MAX + 5):
+        rc.add('playlist', 'p%d' % n)
+    check('recent max', (len(rc.items()), rc.items()[0]['key']), (Recent.MAX, 'p%d' % (Recent.MAX + 4)))
+    check('recent remove', (rc.remove('playlist', 'p44'), rc.remove('playlist', 'p44')), (True, False))
+    check('eq flat', (eq_gains('flat', None), eq_filter(eq_gains('flat', None))), ([0.0] * 5, ''))
+    check('eq custom', eq_gains('custom', [9, -2.3, 'x', 1]), [6.0, -2.5, 0.0, 1.0, 0.0])
+    check('eq filter', eq_filter(eq_gains('bass', None)),
+          '@eq:lavfi=[equalizer=f=80:t=o:w=2:g=5,equalizer=f=300:t=o:w=2:g=3,equalizer=f=1000:t=o:w=2:g=1]')
+    check('eq presets', [k for k, _n, _g in EQ_PRESETS][-1], 'custom')

@@ -582,10 +582,15 @@ def run(name, qml_file, make_backends, test_steps, argv, webengine=False, icon='
         ctx.setContextProperty(k, v)
     if not test:
         engine.warnings.connect(lambda errs: [log('qml warning: ' + e.toString()) for e in errs])
+    load_errs = []                      # the errors of a load that fails (a test run hooks its warnings up later)
+    engine.warnings.connect(load_errs.extend)
     t0 = time.monotonic()
     engine.load(QUrl.fromLocalFile(qml_file))
+    engine.warnings.disconnect(load_errs.extend)
     roots = engine.rootObjects()
     if not roots:
+        for e in load_errs:
+            log('qml error: ' + e.toString())
         log('the QML did not load')
         return 1
     win = roots[0]

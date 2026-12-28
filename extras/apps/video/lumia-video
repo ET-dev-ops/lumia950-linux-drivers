@@ -1,0 +1,983 @@
+#!/usr/bin/python3
+"""lumia-video: a video player laid out like Windows 10 Mobile's Movies & TV (extras/apps; our own code; see
+extras/README.md "Movies & TV" for what was read from its package, Microsoft.ZuneVideo 10.18041.14612.0).
+
+Personal videos only: the files in the watched folders (~/Videos first, then ~/DCIM and ~/Pictures/Camera Roll if
+they exist; Settings > "Choose where we look for videos" changes them), and Removable storage (/run/media/USER/*).
+Their length and size are read with ffprobe once and kept in ~/.local/share/lumia-video/library.json; thumbnails are
+made by ffmpeg into ~/.cache/lumia-video/thumbs/. The place in each video, the last watched time, the sort and the
+player's toggles (Zoom to fill, Repeat, Autoplay) and volume are kept in state.json.
+
+Playback: one mpv, driven over its JSON socket, draws into a native child window (--wid) that this app places over
+the video's rectangle in the player page (GStreamer here has only its base plugins, so Qt Multimedia can't decode).
+--vo=gpu,x11 (the phone's GPU through Mesa, else plain X11), --hwdec=no; sound: PipeWire, then PulseAudio, then
+ALSA, and "null" last. The transport (seek bar, times, Skip back 10 s, Play/Pause, Skip forward 30 s, volume,
+Subtitles and audio, "...": Zoom to fill, Repeat, Autoplay) is drawn by the QML around that rectangle: in portrait
+below the video; in landscape the video shrinks above the controls while they show. A popup over the video hides
+the native window while it is open.
+--test-run and --demo use made-up clips (test patterns and tones made by ffmpeg) in a temporary folder.
+
+Usage: lumia-video [FILE...] [--demo]
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for d in ('/usr/local/lib/lumia-apps', os.path.join(HERE, '..')):
+    if os.path.isfile(os.path.join(d, 'lumia_apps.py')):
+        sys.path.insert(0, d)
+        break
+sys.path.insert(0, HERE)
+import lumia_apps                       # noqa: E402
+import video_lib as vl                  # noqa: E402
+
+APP = 'lumia-video'
+QML = os.path.join(HERE, 'qml', 'main.qml')
+if not os.path.isfile(QML):
+    QML = '/usr/local/lib/lumia-apps/video/qml/main.qml'
+TEST_STEPS = [('videos', 4500), ('folder', 1500), ('allvideos', 1500), ('sort', 1200), ('az', 1200),
+              ('menu', 1200), ('delete', 1200), ('search', 1500), ('removable', 1200), ('settings', 1200),
+              ('folders', 1200), ('picker', 1200), ('player', 4000), ('paused', 2000), ('skip', 1500),
+              ('volume', 1200), ('tracks', 1200), ('more', 1200), ('zoom', 2000), ('resume', 2500),
+              ('resumed', 3000), ('end', 1500)]
+MPV_AO = 'pipewire,pulse,alsa,null'      # a test run uses 'null'
+# made-up clips: (path, seconds, lavfi video source, tone Hz, subtitles)
+DEMO = [('Videos/Holiday/Beach.mp4', 8, 'testsrc2=size=480x270:rate=25', 440, False),
+        ('Videos/Holiday/Sunset.mp4', 8, 'smptehdbars=size=480x270:rate=25', 392, False),
+        ('Videos/Holiday/Day 2/Boat.mp4', 6, 'rgbtestsrc=size=480x270:rate=25', 349, False),
+        ('Videos/Concert.mkv', 60, 'testsrc2=size=480x270:rate=15', 523, True),
+        ('Videos/Clip 1.mp4', 5, 'testsrc=size=480x270:rate=25', 587, False),
+        ('DCIM/Camera/VID_20261228_101500.mp4', 5, 'smptebars=size=270x480:rate=25', 330, False)]
+SRT = ('1\n00:00:01,000 --> 00:00:20,000\nFirst line of the made-up subtitles\n\n'
+       '2\n00:00:20,500 --> 00:00:59,000\nSecond line\n\n')
+
+
+def default_roots(home):
+    """~/Videos (the collection, always first), then the camera folders that exist."""
+    out = [os.path.join(home, 'Videos')]
+    for rel in ('DCIM', os.path.join('Pictures', 'Camera Roll')):
+        p = os.path.join(home, rel)
+        if os.path.isdir(p):
+            out.append(p)
+    return out
+
+
+def mpv_args(sock, wid, test):
+    """mpv for the player: idle between videos, drawing into window WID, nothing of its own on screen (no OSC, OSD,
+    key or mouse handling: the app's controls do that, and taps reach the app's window), the last frame kept at the
+    end (the app decides what comes next)."""
+    return ['--idle=yes', '--no-terminal', '--input-ipc-server=' + sock, '--wid=%d' % wid,
+            '--vo=gpu,x11', '--hwdec=no', '--ao=' + ('null' if test else MPV_AO), '--volume=100',
+            '--osc=no', '--osd-level=0', '--input-default-bindings=no', '--input-vo-keyboard=no',
+            '--input-cursor=no', '--cursor-autohide=no', '--keep-open=yes', '--keepaspect=yes',
+            '--sub-auto=fuzzy', '--framedrop=vo', '--background=#000000', '--screenshot-format=jpg',
+            '--no-resume-playback', '--save-position-on-quit=no']
+
+
+def demo_videos(folder, log):
+    """Made-up clips: test patterns with a tone, a few seconds each (one of a minute, with subtitles), made with
+    ffmpeg's own encoders (MPEG-4 part 2 and AAC, which every ffmpeg has)."""
+    os.makedirs(folder, exist_ok=True)
+    srt = os.path.join(folder, '.subs.srt')
+    with open(srt, 'w') as f:
+        f.write(SRT)
+    for rel, sec, src, hz, subs in DEMO:
+        out = os.path.join(folder, rel)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        cmd = ['ffmpeg', '-v', 'quiet', '-f', 'lavfi', '-i', '%s:duration=%d' % (src, sec), '-f', 'lavfi', '-i',
+               'sine=frequency=%d:duration=%d' % (hz, sec)]
+        if subs:
+            cmd += ['-i', srt, '-map', '0:v', '-map', '1:a', '-map', '2:s', '-c:s', 'srt',
+                    '-metadata:s:s:0', 'language=eng']
+        cmd += ['-c:v', 'mpeg4', '-q:v', '6', '-c:a', 'aac', '-b:a', '64k', '-y', out]
+        t0 = time.monotonic()
+        try:
+            subprocess.run(cmd, check=True, timeout=120)
+            log('demo clip %s: %.1f s to make' % (rel, time.monotonic() - t0))
+        except (OSError, subprocess.SubprocessError) as e:
+            log('demo clip %s: %s' % (rel, e))
+    os.remove(srt)
+    return folder
+
+
+def selftest():
+    fails = []
+
+    def check(what, got, want):
+        if got != want:
+            fails.append('%s: got %r, want %r' % (what, got, want))
+    vl.selftest(check)
+    a = mpv_args('/run/s.sock', 0x2a00007, True)
+    check('mpv wid', '--wid=44040199' in a, True)
+    check('mpv test sound', '--ao=null' in a, True)
+    check('mpv no own controls', all(x in a for x in ('--osc=no', '--input-cursor=no', '--input-default-bindings=no',
+                                                      '--keep-open=yes')), True)
+    check('mpv sound order', '--ao=' + MPV_AO in mpv_args('/s', 1, False), True)
+    with tempfile.TemporaryDirectory() as tmp:
+        check('roots none', default_roots(tmp), [os.path.join(tmp, 'Videos')])
+        os.makedirs(os.path.join(tmp, 'Pictures', 'Camera Roll'))
+        os.makedirs(os.path.join(tmp, 'DCIM'))
+        check('roots', [os.path.relpath(p, tmp) for p in default_roots(tmp)],
+              ['Videos', 'DCIM', os.path.join('Pictures', 'Camera Roll')])
+    check('test steps', len(set(s for s, _ in TEST_STEPS)), len(TEST_STEPS))
+    for f in fails:
+        print(f)
+    print('selftest: %d checks failed' % len(fails))
+    return 1 if fails else 0
+
+
+def make_backends(lumia, log, args):
+    from PyQt5.QtCore import (QEvent, QObject, QProcess, QRect, Qt, QTimer, QUrl, pyqtProperty, pyqtSignal,
+                              pyqtSlot)
+    from PyQt5.QtGui import QGuiApplication, QWindow
+    from PyQt5.QtNetwork import QLocalSocket
+
+    home = os.path.expanduser('~')
+    tmp = None
+    if lumia.demo:
+        tmp = tempfile.mkdtemp(prefix='lumia-video-demo-')
+        demo_videos(tmp, log)
+        log('demo clips in %s' % tmp)
+    data = tmp or lumia_apps.data_dir(APP)
+    thumb_dir = os.path.join(tmp or os.path.expanduser('~/.cache'), APP, 'thumbs')
+    info_store = lumia_apps.JsonStore(os.path.join(data, 'library.json'), {})
+    state = lumia_apps.JsonStore(None if tmp else os.path.join(data, 'state.json'), {})
+    state.data.setdefault('positions', {})
+    state.data.setdefault('played', {})
+    if tmp:
+        state.data['folders'] = [os.path.join(tmp, 'Videos'), os.path.join(tmp, 'DCIM')]
+    run_dir = os.environ.get('XDG_RUNTIME_DIR') or tempfile.gettempdir()
+    sock_path = os.path.join(run_dir, '%s-mpv-%d.sock' % (APP, os.getpid()))
+    user = os.environ.get('USER') or os.path.basename(home)
+
+    def url(p):
+        return QUrl.fromLocalFile(p).toString()
+
+    class Surface(QWindow):
+        """The native window mpv draws into (a child of the app's window). Taps on the video and the Back key reach
+        it, not the QML, so it passes them on."""
+        tapped = pyqtSignal()
+        backKey = pyqtSignal()
+
+        def __init__(self, parent):
+            super().__init__(parent)
+            self.setFlags(self.flags() | Qt.WindowDoesNotAcceptFocus)   # keys stay with the app's window
+            self._last = 0.0
+
+        def event(self, e):
+            t = e.type()
+            if t in (QEvent.MouseButtonRelease, QEvent.TouchEnd):
+                now = time.monotonic()
+                if now - self._last > 0.3:          # a touch comes as TouchEnd and as a made-up mouse release
+                    self._last = now
+                    self.tapped.emit()
+            elif t == QEvent.KeyPress and e.key() in (Qt.Key_Back, Qt.Key_Escape):
+                self.backKey.emit()
+                return True
+            return super().event(e)
+
+    class Library(QObject):
+        """The videos. Three change signals, so a new thumbnail or a new place in a video does not rebuild (and
+        scroll back) the grid: changed (the lists: a scan, the sort, a delete), thumbsChanged, placesChanged."""
+        changed = pyqtSignal()
+        thumbsChanged = pyqtSignal()
+        placesChanged = pyqtSignal()
+        busyChanged = pyqtSignal()
+        scanned = pyqtSignal(object, object)
+        thumbDone = pyqtSignal()
+
+        def __init__(self):
+            super().__init__()
+            self.videos = []
+            self.removable = []
+            self.by_path = {}
+            self._busy = False
+            self._rev = 0
+            self._thumb_rev = 0
+            self._place_rev = 0
+            self._scan_t = 0.0
+            self._sig = None
+            self.thumbs = {}                # path -> url, '' while being made, None when it failed
+            self.pool = ThreadPoolExecutor(1)
+            self.scanned.connect(self.on_scanned)
+            self.thumb_timer = QTimer()
+            self.thumb_timer.setSingleShot(True)
+            self.thumb_timer.setInterval(400)
+            self.thumb_timer.timeout.connect(self.thumbs_bump)
+            self.thumbDone.connect(self.thumb_timer.start)
+            self.refresh()
+
+        def thumbs_bump(self):
+            self._thumb_rev += 1
+            self.thumbsChanged.emit()
+
+        def places_bump(self):
+            self._place_rev += 1
+            self.placesChanged.emit()
+
+        def roots(self):
+            f = state.data.get('folders')
+            return [p for p in f if isinstance(p, str)] if isinstance(f, list) and f else default_roots(home)
+
+        def bump(self):
+            self._rev += 1
+            self.changed.emit()
+
+        @pyqtSlot()
+        def refresh(self):
+            if self._busy:
+                return
+            self._busy = True
+            self._scan_t = time.monotonic()
+            self.busyChanged.emit()
+            threading.Thread(target=self.scan_thread, args=(self.roots(),), daemon=True).start()
+
+        @pyqtSlot()
+        def refreshIfOld(self):
+            if time.monotonic() - self._scan_t > 15:
+                self.refresh()
+
+        def scan_thread(self, roots):
+            cache = info_store.data
+            try:
+                todo = [p for p in vl.find_files(roots) if p not in cache]
+                got = {}
+                if todo:
+                    with ThreadPoolExecutor(2) as pool:
+                        got = dict(zip(todo, pool.map(vl.ffprobe_info, todo)))
+                # "Date added": the file's time on the first look, the time it was found after that
+                vids = vl.scan(roots, cache, lambda p: got[p] if p in got else vl.ffprobe_info(p),
+                               now=time.time() if cache else None)
+                rem_roots = vl.removable_roots(user)
+                rem = vl.scan(rem_roots, {}, vl.ffprobe_info) if rem_roots else []
+            except Exception as e:
+                log('scan: %s: %s' % (type(e).__name__, e))
+                vids, rem = None, None
+            self.scanned.emit(vids, rem)
+
+        def on_scanned(self, vids, rem):
+            self._busy = False
+            self.busyChanged.emit()
+            if vids is not None:
+                sig = [(v['path'], v['mtime'], v['size']) for v in vids + (rem or [])]
+                self.videos = vids
+                self.removable = rem or []
+                self.by_path = {v['path']: v for v in vids + self.removable}
+                try:
+                    info_store.save()
+                except OSError as e:
+                    log('library not saved: %s' % e)
+                if sig != self._sig:            # the same files as before: the pages stay as they are
+                    self._sig = sig
+                    log('%d videos (%d on removable storage) in %s' % (len(vids), len(self.removable),
+                                                                       ', '.join(self.roots())))
+                    self.bump()
+            player.start_files()
+
+        # ---- thumbnails (one ffmpeg at a time)
+        def thumb(self, v):
+            p = v['path']
+            if p in self.thumbs:
+                return self.thumbs[p] or ''
+            out = os.path.join(thumb_dir, vl.thumb_name(p, v['mtime'], v['size']))
+            if os.path.isfile(out):
+                self.thumbs[p] = url(out)
+                return self.thumbs[p]
+            self.thumbs[p] = ''
+            if v.get('ok'):
+                self.pool.submit(self.make_thumb, p, v['duration'], out)
+            return ''
+
+        def make_thumb(self, path, duration, out):
+            os.makedirs(thumb_dir, exist_ok=True)
+            part = out + '.part.jpg'
+            try:
+                subprocess.run(['ffmpeg', '-v', 'quiet', '-ss', '%.2f' % vl.thumb_time(duration), '-i', path,
+                                '-an', '-sn', '-frames:v', '1', '-vf', 'scale=320:-2', '-y', part],
+                               check=True, timeout=60)
+                os.replace(part, out)
+                self.thumbs[path] = url(out)
+            except (OSError, subprocess.SubprocessError) as e:
+                log('thumbnail %s: %s' % (path, e))
+                self.thumbs[path] = None
+            self.thumbDone.emit()
+
+        # ---- for the pages
+        def row(self, v):
+            return {'path': v['path'], 'title': v['title'], 'length': vl.length_text(v['duration'])}
+
+        def folder_row(self, f):
+            return {'path': f['path'], 'name': f['name'], 'items': vl.items_text(f['count']),
+                    'thumbs': [p for p in f['thumbs'] if p in self.by_path]}
+
+        @pyqtProperty(int, notify=changed)
+        def revision(self):
+            return self._rev
+
+        @pyqtProperty(int, notify=thumbsChanged)
+        def thumbRevision(self):
+            return self._thumb_rev
+
+        @pyqtProperty(int, notify=placesChanged)
+        def placeRevision(self):
+            return self._place_rev
+
+        @pyqtSlot(str, result=str)
+        def thumbFor(self, path):
+            v = self.by_path.get(path)
+            return self.thumb(v) if v else ''
+
+        @pyqtSlot(str, result=str)
+        def titleFor(self, path):
+            v = self.by_path.get(path)
+            return v['title'] if v else vl.title_of(path, None) if path else ''
+
+        @pyqtSlot(str, result=float)
+        def progressFor(self, path):
+            v = self.by_path.get(path)
+            return vl.progress(state.data['positions'].get(path, 0), v['duration']) if v else 0.0
+
+        @pyqtProperty(bool, notify=busyChanged)
+        def busy(self):
+            return self._busy
+
+        @pyqtProperty(int, notify=changed)
+        def count(self):
+            return len(self.videos)
+
+        @pyqtProperty(str, notify=changed)
+        def sort(self):
+            return state.data.get('sort', 'added')
+
+        @pyqtSlot(str)
+        def setSort(self, by):
+            if by in vl.SORTS:
+                state.data['sort'] = by
+                state.save()
+                self.bump()
+
+        @pyqtSlot(str, str, bool, result='QVariantMap')
+        def view(self, section, folder, flat):
+            """A page of Personal: SECTION 'videos' or 'removable', FOLDER '' for its top, FLAT for "All videos"."""
+            vids = self.videos if section == 'videos' else self.removable
+            roots = self.roots() if section == 'videos' else vl.removable_roots(user)
+            by = self.sort
+            played = state.data['played']
+            if flat:
+                return {'crumbs': [{'name': 'All videos', 'path': ''}], 'folders': [],
+                        'videos': [self.row(v) for v in vl.sorted_videos(vids, by, played)]}
+            if not roots:
+                return {'crumbs': [], 'folders': [], 'videos': []}
+            if section == 'removable' and folder == '':
+                tops = [{'path': r, 'name': os.path.basename(r), 'count': 0, 'thumbs': []} for r in roots]
+                for t in tops:
+                    fv = vl.folder_view(vids, [t['path']], t['path'], by, played)
+                    t['count'] = len(fv['folders']) + len(fv['videos'])
+                    t['thumbs'] = [v['path'] for v in vl.sorted_videos(
+                        [v for v in vids if v['path'].startswith(t['path'] + '/')], by, played)[:4]]
+                return {'crumbs': [{'name': 'Removable storage', 'path': ''}],
+                        'folders': [self.folder_row(t) for t in tops], 'videos': []}
+            fv = vl.folder_view(vids, roots, folder, by, played)
+            cr = vl.crumbs(folder, roots)
+            if section == 'removable':
+                cr = [{'name': 'Removable storage', 'path': ''}] + [c for c in cr[1:]]
+            return {'crumbs': cr, 'folders': [self.folder_row(f) for f in fv['folders']],
+                    'videos': [self.row(v) for v in fv['videos']]}
+
+        @pyqtSlot(str, result='QVariantList')
+        def search(self, text):
+            return [self.row(v) for v in vl.sorted_videos(self.videos, 'az') if vl.matches(v, text)][:300]
+
+        @pyqtSlot(str, result=bool)
+        def remove(self, path):
+            """Delete: the file goes to the wastebasket (Dolphin's Trash), where it can be brought back."""
+            if path not in self.by_path:
+                return False
+            if lumia.testRun:
+                log('delete %s (test run: not deleted)' % path)
+                return False
+            try:
+                dest = vl.trash(path, home)
+                log('deleted %s (now %s)' % (path, dest))
+            except OSError as e:
+                log('delete %s: %s' % (path, e))
+                return False
+            state.data['positions'].pop(path, None)
+            state.data['played'].pop(path, None)
+            state.save()
+            self.videos = [v for v in self.videos if v['path'] != path]
+            self.removable = [v for v in self.removable if v['path'] != path]
+            self.by_path.pop(path, None)
+            self.bump()
+            return True
+
+        # ---- Settings: the watched folders
+        @pyqtProperty('QVariantList', notify=changed)
+        def folders(self):
+            return [{'path': p, 'label': p.replace(home, '~', 1) if p.startswith(home) else p}
+                    for p in self.roots()]
+
+        @pyqtSlot(str, result=str)
+        def addFolder(self, path):
+            path = os.path.abspath(os.path.expanduser(path)).rstrip('/') or '/'
+            roots = self.roots()
+            if not os.path.isdir(path) or path in roots:
+                return ''
+            state.data['folders'] = roots + [path]
+            state.save()
+            self.refresh()
+            return 'Folder added'
+
+        @pyqtSlot(str, result=str)
+        def removeFolder(self, path):
+            roots = self.roots()
+            if path not in roots:
+                return ''
+            if len(roots) == 1:
+                return 'Your collection needs at least one folder to work.'
+            state.data['folders'] = [p for p in roots if p != path]
+            state.save()
+            self.refresh()
+            return 'Folder removed'
+
+        @pyqtSlot(str, result='QVariantMap')
+        def browse(self, path):
+            """The folder picker: PATH's subfolders (hidden ones left out)."""
+            path = os.path.abspath(os.path.expanduser(path or home))
+            try:
+                names = sorted((n for n in os.listdir(path)
+                                if not n.startswith('.') and os.path.isdir(os.path.join(path, n))),
+                               key=vl.sort_key)
+            except OSError:
+                names = []
+            return {'path': path, 'label': path.replace(home, '~', 1) if path.startswith(home) else path,
+                    'parent': os.path.dirname(path) if path != '/' else '',
+                    'folders': [{'name': n, 'path': os.path.join(path, n)} for n in names]}
+
+    class Player(QObject):
+        """One mpv, started with the first video, drawing into the Surface."""
+        changed = pyqtSignal()
+        position = pyqtSignal()
+        finished = pyqtSignal()
+        surfaceTapped = pyqtSignal()
+        backKey = pyqtSignal()
+        openFile = pyqtSignal(str)
+
+        def __init__(self):
+            super().__init__()
+            self.win = None
+            self.surface = None
+            self.proc = QProcess()
+            self.proc.setProcessChannelMode(QProcess.MergedChannels)
+            self.proc.readyRead.connect(self.on_output)
+            self.proc.finished.connect(self.on_exit)
+            self.sock = QLocalSocket()
+            self.sock.readyRead.connect(self.on_read)
+            self.buf = b''
+            self.pending = []
+            self.connect_timer = QTimer()
+            self.connect_timer.setInterval(150)
+            self.connect_timer.timeout.connect(self.try_connect)
+            self.save_timer = QTimer()
+            self.save_timer.setInterval(5000)
+            self.save_timer.timeout.connect(self.save_place)
+            self.save_timer.start()
+            self.path = ''
+            self.list = []
+            self._playing = False
+            self._time = 0.0
+            self._told = 0.0
+            self._dur = 0.0
+            self._loading = False
+            self._frame = False
+            self._error = ''
+            self._tracks = []
+            self._volume = float(state.data.get('volume', 100))
+            self._muted = False
+            self._want = False
+            self._rect = QRect()
+            self.stats = {}
+            self.files_started = False
+            self._ticket = 0                    # which player page holds the video (an old page lets go of it
+                                                # only if it still holds it)
+
+        # ---- mpv
+        def attach_surface(self):
+            if self.surface is None and self.win is not None:
+                self.surface = Surface(self.win)
+                self.surface.tapped.connect(self.surfaceTapped)
+                self.surface.backKey.connect(self.backKey)
+                self.surface.setGeometry(QRect(0, 0, 16, 16))
+                self.surface.create()
+            return self.surface
+
+        def start_mpv(self):
+            if self.proc.state() != QProcess.NotRunning:
+                return
+            s = self.attach_surface()
+            if s is None:
+                log('no window for the video yet')
+                return
+            try:
+                os.remove(sock_path)
+            except OSError:
+                pass
+            a = mpv_args(sock_path, int(s.winId()), lumia.testRun)
+            log('mpv ' + ' '.join(a))
+            self.proc.start('mpv', a)
+            self.connect_timer.start()
+
+        def on_output(self):
+            out = bytes(self.proc.readAll()).decode('utf-8', 'replace').strip()
+            for line in out.splitlines()[:20]:
+                log('mpv: ' + line)
+
+        def on_exit(self, code, status):
+            log('mpv ended (%s)' % code)
+            self.sock.abort()
+            if self.path:
+                self._error = "Can't play because the item's file format isn't supported."
+                self._loading = False
+                self.changed.emit()
+
+        def try_connect(self):
+            if self.sock.state() == QLocalSocket.ConnectedState:
+                self.connect_timer.stop()
+                return
+            if os.path.exists(sock_path):
+                self.sock.connectToServer(sock_path)
+                if self.sock.waitForConnected(300):
+                    self.connect_timer.stop()
+                    for prop in ('time-pos', 'duration', 'pause', 'eof-reached', 'track-list', 'volume', 'mute',
+                                 'vo-configured', 'paused-for-cache', 'current-vo', 'video-params',
+                                 'frame-drop-count', 'decoder-frame-drop-count'):
+                        self.send(['observe_property', 1, prop])
+                    for c in self.pending:
+                        self.send(c)
+                    self.pending = []
+
+        def send(self, cmd):
+            if self.sock.state() != QLocalSocket.ConnectedState:
+                self.pending.append(cmd)
+                self.start_mpv()
+                return
+            self.sock.write(json.dumps({'command': cmd}).encode() + b'\n')
+            self.sock.flush()
+
+        def on_read(self):
+            self.buf += bytes(self.sock.readAll())
+            while b'\n' in self.buf:
+                line, self.buf = self.buf.split(b'\n', 1)
+                try:
+                    msg = json.loads(line.decode('utf-8', 'replace'))
+                except ValueError:
+                    continue
+                ev = msg.get('event')
+                if ev == 'property-change':
+                    self.on_property(msg.get('name'), msg.get('data'))
+                elif ev == 'playback-restart':
+                    if self._loading:
+                        self._loading = False
+                        self.changed.emit()
+                elif ev == 'end-file' and msg.get('reason') == 'error':
+                    log('mpv could not play %s (%s)' % (self.path, msg.get('file_error')))
+                    self._error = "Can't play because the item's file format isn't supported."
+                    self._loading = False
+                    self.changed.emit()
+
+        def on_property(self, name, v):
+            if name == 'time-pos' and isinstance(v, (int, float)):
+                self._time = float(v)
+                if abs(self._time - self._told) >= 0.5:
+                    self.tell()
+            elif name == 'duration' and isinstance(v, (int, float)):
+                self._dur = float(v)
+                self.tell()
+            elif name == 'pause' and isinstance(v, bool):
+                self._playing = not v and bool(self.path)
+                self.changed.emit()
+            elif name == 'paused-for-cache' and isinstance(v, bool):
+                self._loading = v
+                self.changed.emit()
+            elif name == 'vo-configured' and isinstance(v, bool):
+                self._frame = v
+                self.changed.emit()
+                self.place()
+            elif name == 'eof-reached' and v is True and self.path:
+                self.at_end()
+            elif name == 'track-list' and isinstance(v, list):
+                self._tracks = v
+                self.changed.emit()
+            elif name == 'volume' and isinstance(v, (int, float)):
+                self._volume = float(v)
+                self.changed.emit()
+            elif name == 'mute' and isinstance(v, bool):
+                self._muted = v
+                self.changed.emit()
+            elif name in ('current-vo', 'video-params', 'frame-drop-count', 'decoder-frame-drop-count'):
+                self.stats[name] = v
+                if name in ('current-vo', 'video-params') and v:
+                    log('%s: %s' % (name, json.dumps(v) if not isinstance(v, str) else v))
+                if name == 'video-params':
+                    self.changed.emit()             # the picture's shape: the page places the video again
+
+        def tell(self):
+            self._told = self._time
+            self.position.emit()
+
+        def at_end(self):
+            log('end of %s' % self.path)
+            nxt = vl.next_path(self.list, self.path, state.data.get('repeat', False),
+                               state.data.get('autoplay', False))
+            state.data['positions'].pop(self.path, None)
+            state.save()
+            if nxt == self.path:
+                self.send(['seek', 0, 'absolute'])
+                self.send(['set_property', 'pause', False])
+            elif nxt:
+                self.load(nxt, 0.0)
+            else:
+                self.stop()
+                self.finished.emit()
+
+        def load(self, path, start):
+            self.log_stats()
+            self.path = path
+            self._time, self._dur = start, (library.by_path.get(path) or {}).get('duration', 0.0)
+            self._error = ''
+            self._loading = True
+            self._frame = False
+            self.send(['set_property', 'pause', False])
+            self.send(['set_property', 'panscan', 1.0 if state.data.get('zoom') else 0.0])
+            self.send(['set_property', 'volume', self._volume])
+            self.send(['loadfile', path, 'replace'] + (['start=%.2f' % start] if start else []))
+            self._playing = True
+            state.data['played'][path] = time.time()
+            state.save()
+            log('play %s from %.1f s' % (path, start))
+            self.changed.emit()
+            self.tell()
+
+        def stop(self):
+            self.save_place()
+            self.log_stats()
+            self.path = ''
+            self._playing = False
+            self._frame = False
+            self._loading = False
+            self.send(['stop'])
+            self.changed.emit()
+            self.place()
+            library.places_bump()
+
+        def log_stats(self):
+            if self.path and self.stats:
+                vp = self.stats.get('video-params') or {}
+                log('played %s: %.1f of %.1f s, vo %s, %sx%s %s, dropped %s by the output, %s by the decoder' % (
+                    os.path.basename(self.path), self._time, self._dur, self.stats.get('current-vo'),
+                    vp.get('w'), vp.get('h'), vp.get('pixelformat'), self.stats.get('frame-drop-count'),
+                    self.stats.get('decoder-frame-drop-count')))
+
+        def save_place(self):
+            if self.path and self._time > 0:
+                state.data['positions'][self.path] = round(self._time, 1)
+                state.data['volume'] = self._volume
+                try:
+                    state.save()
+                except OSError:
+                    pass
+
+        def place(self):
+            """Show the native window over the video's rectangle, or hide it."""
+            s = self.surface
+            if s is None:
+                return
+            show = self._want and self._frame and bool(self.path) and self._rect.width() > 2
+            if show:
+                if s.geometry() != self._rect:
+                    s.setGeometry(self._rect)
+                if not s.isVisible():
+                    s.show()
+            elif s.isVisible():
+                s.hide()
+
+        def start_files(self):
+            if self.files_started:
+                return
+            self.files_started = True
+            files = [os.path.abspath(a) for a in args if os.path.isfile(a)]
+            if files:
+                self.openFile.emit(files[0])
+
+        # ---- for the pages
+        @pyqtSlot(QObject)
+        def attach(self, window):
+            if not isinstance(window, QWindow):
+                window = next((w for w in QGuiApplication.topLevelWindows() if w.objectName() == ''
+                               and w.isVisible()), None) or window
+            self.win = window if isinstance(window, QWindow) else None
+            log('video window under %s' % type(window).__name__)
+
+        @pyqtSlot(str, 'QVariantList', float, result=int)
+        def open(self, path, paths, start):
+            self.list = [str(p) for p in paths] or [path]
+            self._ticket += 1
+            self.load(path, max(0.0, start))
+            return self._ticket
+
+        @pyqtProperty(int, notify=changed)
+        def ticket(self):
+            return self._ticket
+
+        @pyqtSlot(str, result=float)
+        def savedPlace(self, path):
+            return vl.resume_point(state.data['positions'].get(path, 0),
+                                   (library.by_path.get(path) or {}).get('duration', 0.0))
+
+        @pyqtSlot(int)
+        def release(self, ticket):
+            """The player page that opened the video (TICKET) is gone: stop, keeping the place."""
+            if ticket != self._ticket:
+                return
+            self._want = False
+            if self.path:
+                self.stop()
+            self.place()
+
+        @pyqtSlot(int, float, float, float, float, bool)
+        def setVideoRect(self, ticket, x, y, w, h, on):
+            """Where the video goes (window coordinates), and whether it may show (not while a box is over it)."""
+            if ticket != self._ticket:
+                return
+            self._rect = QRect(int(round(x)), int(round(y)), int(round(w)), int(round(h)))
+            self._want = on
+            self.place()
+
+        @pyqtProperty(bool, notify=changed)
+        def active(self):
+            return bool(self.path)
+
+        @pyqtProperty(str, notify=changed)
+        def title(self):
+            v = library.by_path.get(self.path)
+            return v['title'] if v else vl.title_of(self.path, None) if self.path else ''
+
+        @pyqtProperty(float, notify=changed)
+        def aspect(self):
+            vp = self.stats.get('video-params') or {}
+            try:
+                if vp.get('dw') and vp.get('dh'):
+                    a = float(vp['dw']) / float(vp['dh'])
+                    return 1.0 / a if int(vp.get('rotate') or 0) % 180 else a
+            except (TypeError, ValueError, ZeroDivisionError):
+                pass
+            v = library.by_path.get(self.path) or {}
+            return v['width'] / v['height'] if v.get('width') and v.get('height') else 16 / 9
+
+        @pyqtProperty(bool, notify=changed)
+        def playing(self):
+            return self._playing
+
+        @pyqtProperty(bool, notify=changed)
+        def loading(self):
+            return self._loading and not self._error
+
+        @pyqtProperty(bool, notify=changed)
+        def frameShown(self):
+            return self._frame
+
+        @pyqtProperty(str, notify=changed)
+        def error(self):
+            return self._error
+
+        @pyqtProperty(float, notify=position)
+        def time(self):
+            return self._time
+
+        @pyqtProperty(float, notify=position)
+        def duration(self):
+            return self._dur
+
+        @pyqtProperty(str, notify=position)
+        def timeText(self):
+            return vl.time_text(self._time)
+
+        @pyqtProperty(str, notify=position)
+        def durationText(self):
+            return vl.time_text(self._dur)
+
+        @pyqtProperty(int, notify=changed)
+        def volume(self):
+            return int(round(self._volume))
+
+        @pyqtProperty(bool, notify=changed)
+        def muted(self):
+            return self._muted
+
+        @pyqtProperty(bool, notify=changed)
+        def zoom(self):
+            return bool(state.data.get('zoom'))
+
+        @pyqtProperty(bool, notify=changed)
+        def repeat(self):
+            return bool(state.data.get('repeat'))
+
+        @pyqtProperty(bool, notify=changed)
+        def autoplay(self):
+            return bool(state.data.get('autoplay'))
+
+        @pyqtProperty('QVariantList', notify=changed)
+        def tracks(self):
+            """Subtitles (with Off) and, when there is more than one, audio tracks, for "Subtitles and audio"."""
+            out = []
+            subs = [t for t in self._tracks if t.get('type') == 'sub']
+            auds = [t for t in self._tracks if t.get('type') == 'audio']
+            if subs:
+                out.append({'kind': 'head', 'id': 0, 'text': 'Subtitles', 'chosen': False})
+                out.append({'kind': 'sub', 'id': 0, 'text': 'Off', 'chosen': not any(t.get('selected') for t in subs)})
+                for n, t in enumerate(subs, 1):
+                    out.append({'kind': 'sub', 'id': t.get('id', 0), 'chosen': bool(t.get('selected')),
+                                'text': '%d. %s' % (n, t.get('title') or t.get('lang') or 'Subtitles')})
+            if len(auds) > 1:
+                out.append({'kind': 'head', 'id': 0, 'text': 'Audio', 'chosen': False})
+                for n, t in enumerate(auds, 1):
+                    out.append({'kind': 'audio', 'id': t.get('id', 0), 'chosen': bool(t.get('selected')),
+                                'text': '%d. %s' % (n, t.get('title') or t.get('lang') or 'Audio track')})
+            return out
+
+        @pyqtSlot()
+        def playPause(self):
+            if not self.path:
+                return
+            if self.proc.state() == QProcess.NotRunning:
+                self.load(self.path, self._time)
+                return
+            self._playing = not self._playing
+            self.send(['set_property', 'pause', not self._playing])
+            self.changed.emit()
+
+        @pyqtSlot(float)
+        def skip(self, sec):
+            self._time = min(max(0.0, self._time + sec), max(0.0, self._dur - 0.5)) if self._dur else self._time
+            self.send(['seek', sec, 'relative', 'exact'])
+            self.tell()
+
+        @pyqtSlot(float)
+        def seek(self, sec):
+            self._time = max(0.0, sec)
+            self.send(['seek', self._time, 'absolute'])
+            self.tell()
+
+        @pyqtSlot(int)
+        def setVolume(self, v):
+            self._volume = float(max(0, min(100, v)))
+            self.send(['set_property', 'volume', self._volume])
+            if self._muted and v > 0:
+                self.send(['set_property', 'mute', False])
+            state.data['volume'] = self._volume
+            self.changed.emit()
+
+        @pyqtSlot()
+        def toggleMute(self):
+            self._muted = not self._muted
+            self.send(['set_property', 'mute', self._muted])
+            self.changed.emit()
+
+        @pyqtSlot()
+        def toggleZoom(self):
+            state.data['zoom'] = not state.data.get('zoom')
+            self.send(['set_property', 'panscan', 1.0 if state.data['zoom'] else 0.0])
+            state.save()
+            self.changed.emit()
+
+        @pyqtSlot()
+        def toggleRepeat(self):
+            state.data['repeat'] = not state.data.get('repeat')
+            state.save()
+            self.changed.emit()
+
+        @pyqtSlot()
+        def toggleAutoplay(self):
+            state.data['autoplay'] = not state.data.get('autoplay')
+            state.save()
+            self.changed.emit()
+
+        @pyqtSlot(str, int)
+        def setTrack(self, kind, ident):
+            if kind == 'sub':
+                self.send(['set_property', 'sid', ident if ident else 'no'])
+            elif kind == 'audio':
+                self.send(['set_property', 'aid', ident])
+
+        # ---- test runs: pictures of the screen itself (the QML's own screenshot has no video in it: the video is
+        # in mpv's native window), and mpv's picture of the frame it shows
+        @pyqtSlot(str)
+        def testShot(self, tag):
+            if not lumia.testRun:
+                return
+            os.makedirs(lumia_apps.TEST_DIR, exist_ok=True)
+            base = os.path.join(lumia_apps.TEST_DIR, '%s-%s' % (APP, tag))
+            try:
+                scr = self.win.screen() if self.win is not None else QGuiApplication.primaryScreen()
+                pix = scr.grabWindow(int(self.win.winId()))
+                if pix.width() > 800:
+                    pix = pix.scaledToWidth(pix.width() // 2, Qt.SmoothTransformation)
+                ok = pix.save(base + '-screen.jpg', 'JPG', 85)
+                log('screen picture %s-screen.jpg: %s (%dx%d)' % (os.path.basename(base), ok, pix.width(),
+                                                                   pix.height()))
+            except Exception as e:
+                log('screen picture failed: %s' % e)
+            if self.path:
+                self.send(['screenshot-to-file', base + '-mpv.jpg', 'video'])
+
+        def quit(self):
+            self.save_place()
+            self.log_stats()
+            if self.proc.state() != QProcess.NotRunning:
+                self.send(['quit'])
+                if not self.proc.waitForFinished(1500):
+                    self.proc.kill()
+            try:
+                os.remove(sock_path)
+            except OSError:
+                pass
+
+    player = Player()
+    library = Library()
+
+    def on_message(raw):
+        try:
+            words = json.loads(raw)
+        except ValueError:
+            words = []
+        files = [os.path.abspath(w) for w in words if os.path.isfile(w)]
+        if files:
+            player.openFile.emit(files[0])
+    lumia.message.connect(on_message)
+
+    def cleanup():
+        player.quit()
+        library.pool.shutdown(wait=False)
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+    from PyQt5.QtCore import QCoreApplication
+    QCoreApplication.instance().aboutToQuit.connect(cleanup)
+    return {'library': library, 'player': player}
+
+
+def main(argv):
+    if '--selftest' in argv:
+        return selftest()
+    return lumia_apps.run(APP, QML, make_backends, TEST_STEPS, argv, icon='video-x-generic')
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

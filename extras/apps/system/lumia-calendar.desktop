@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Calendar
+GenericName=Calendar
+Comment=Events and calendars, laid out like Windows 10 Mobile's Calendar (.ics files, iCal subscriptions, reminders)
+Exec=/usr/local/bin/lumia-calendar %F
+Icon=x-office-calendar
+Terminal=false
+Categories=Office;Calendar;Qt;
+MimeType=text/calendar;
+StartupWMClass=lumia-calendar
+Keywords=calendar;events;appointments;agenda;ics;ical;reminders;

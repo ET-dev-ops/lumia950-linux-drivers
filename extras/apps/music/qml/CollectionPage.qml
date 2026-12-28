@@ -1,7 +1,8 @@
-// Albums, Artists and Songs (Groove's collection pages): the sort in the accent colour under the title (a tap lists
-// the choices), Shuffle all, then the list. A to Z lists have letter headings (15 SemiBold, accent); a tap on one
-// shows the letters to jump to (64 px tiles, the letter at 34). Albums: 92 px art, the title (20, two lines at
-// most), the artist (15), and a Play mark on the art; Artists: a round picture and the name (20).
+// My music (Groove 10.18's): the top nav Songs, Artists, Albums (20; the others at 0.6; the chosen one with a 2 px
+// accent line under it; a 1 px line under the row), "Sort by:" and the sort in the accent colour (a tap lists the
+// choices), Shuffle all (N), then the list. A to Z lists have letter headings (15 SemiBold, accent); a tap on one
+// shows the letters to jump to (64 px tiles, the letter at 34, 4 a row). Albums: 92 px art, the title (20, two
+// lines at most), the artist (15), and a Play mark on the art; Artists: a round picture and the name (20).
 import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtQuick.Controls.Universal 2.15
@@ -9,11 +10,12 @@ import Metro 1.0
 
 Item {
     id: page
-    property string kind: "songs"
-    readonly property string title: kind === "albums" ? "Albums" : kind === "artists" ? "Artists" : "Songs"
+    readonly property string kind: win.collection
+    readonly property string title: "My music"
     readonly property var sorts: kind === "songs" ? [["az", "A to Z"], ["added", "Date added"], ["artist", "Artist"],
                                                      ["album", "Album"]]
-                                 : kind === "albums" ? [["az", "A to Z"], ["added", "Date added"], ["artist", "Artist"]]
+                                 : kind === "albums" ? [["az", "A to Z"], ["added", "Date added"], ["artist", "Artist"],
+                                                        ["year", "Release year"]]
                                  : [["az", "A to Z"]]
     readonly property string sortName: {
         for (var i = 0; i < sorts.length; i++)
@@ -45,6 +47,8 @@ Item {
                 return
             }
     }
+    function openSort() { sortMenu.popup(12, pivots.height + 36) }
+    function closePopups() { sortMenu.close() }
     function back() {
         if (jump.visible) {
             jump.visible = false
@@ -53,20 +57,78 @@ Item {
         return false
     }
 
+    Item {                                              // the top nav: Songs, Artists, Albums
+        id: pivots
+        width: parent.width
+        height: 44
+        Row {
+            x: 12
+            height: parent.height
+            spacing: 18
+            Repeater {
+                model: [["songs", "Songs"], ["artists", "Artists"], ["albums", "Albums"]]
+                delegate: Item {
+                    readonly property bool chosen: page.kind === modelData[0]
+                    width: label.width
+                    height: pivots.height
+                    Text {
+                        id: label
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: modelData[1]
+                        color: Universal.foreground
+                        opacity: parent.chosen ? 1 : 0.6
+                        font.pixelSize: 20
+                    }
+                    Rectangle {
+                        visible: parent.chosen
+                        y: parent.height - 3
+                        width: parent.width
+                        height: 2
+                        color: Universal.accent
+                    }
+                    TapArea {
+                        anchors.fill: parent
+                        anchors.margins: -6
+                        wash: false
+                        onTapped: win.collection = modelData[0]
+                    }
+                }
+            }
+        }
+        Rectangle {
+            y: parent.height - 1
+            width: parent.width
+            height: 1
+            color: Universal.foreground
+            opacity: 0.2
+        }
+    }
+
     ListView {
         id: lv
         anchors.fill: parent
+        anchors.topMargin: pivots.height
         clip: true
         bottomMargin: 12
         model: page.rows
         header: Column {
             width: lv.width
+            // A row that shows after the list is made (Sort by, Shuffle all) grows the header above the top that
+            // the list keeps; at the top, go back to the very top so it is not hidden (test boot 5c9f8d25).
+            property real lastH: 0
+            onHeightChanged: {
+                if (lastH > 0 && !lv.moving && lv.contentY <= -lastH + 1 && lv.contentY > -height)
+                    lv.positionViewAtBeginning()
+                lastH = height
+            }
             Text {
                 x: 12
-                height: 36
+                height: 40
                 verticalAlignment: Text.AlignVCenter
-                text: page.sortName + (page.sorts.length > 1 ? "  \u25be" : "")
-                color: Universal.accent
+                visible: page.sorts.length > 1
+                text: "Sort by: <font color=\"" + Universal.accent + "\">" + page.sortName + "  \u25be</font>"
+                textFormat: Text.StyledText
+                color: Universal.foreground
                 font.pixelSize: 15
                 TapArea {
                     anchors.fill: parent
@@ -95,6 +157,11 @@ Item {
                     font.pixelSize: 15
                 }
                 TapArea { anchors.fill: parent; onTapped: player.shuffleAll(library.allPaths()) }
+            }
+            Item {
+                visible: page.sorts.length === 1
+                width: 1
+                height: 4
             }
         }
         delegate: Loader {
@@ -126,7 +193,7 @@ Item {
             song: row
             onPlay: {
                 var paths = library.allPaths()
-                player.playList(paths, paths.indexOf(row.path))
+                win.playSongs(paths, paths.indexOf(row.path))
             }
             onMenu: win.songMenu(row)
         }
@@ -151,7 +218,7 @@ Item {
                     color: "#ffffff"
                     z: 2
                     TapArea { anchors.fill: parent; anchors.margins: -8; wash: false
-                              onTapped: player.playList(library.albumPaths(row.key), 0) }
+                              onTapped: win.playAlbum(row.key, false) }
                 }
             }
             Column {
@@ -221,13 +288,17 @@ Item {
                     font.pixelSize: 13
                 }
             }
-            TapArea { anchors.fill: parent; onTapped: win.openArtist(row.name) }
+            TapArea {
+                anchors.fill: parent
+                onTapped: win.openArtist(row.name)
+                onHeld: win.artistMenu(row)
+            }
         }
     }
 
     Column {                                            // nothing yet
         visible: library.count === 0 && !library.busy
-        y: 100
+        y: 140
         width: parent.width
         Text {
             x: 12
@@ -235,7 +306,7 @@ Item {
             topPadding: 12
             bottomPadding: 8
             wrapMode: Text.Wrap
-            text: "Get some music"
+            text: "Add some music"
             color: Universal.foreground
             font.pixelSize: 20
         }
@@ -243,7 +314,7 @@ Item {
             x: 12
             width: parent.width - 24
             wrapMode: Text.Wrap
-            text: "Put songs in your Music folder (~/Music), from a computer over USB or from Dolphin, and they show up here."
+            text: "Here's how: copy music from your PC into the Music folder (~/Music), over USB or the network, and it shows up here."
             color: Universal.foreground
             opacity: 0.6
             font.pixelSize: 15
@@ -264,7 +335,7 @@ Item {
         GridView {
             anchors.fill: parent
             anchors.margins: 12
-            cellWidth: 72
+            cellWidth: Math.floor(width / 4)
             cellHeight: 72
             model: ["#", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S",
                     "T", "U", "V", "W", "X", "Y", "Z"]

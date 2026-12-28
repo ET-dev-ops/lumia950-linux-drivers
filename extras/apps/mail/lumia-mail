@@ -1,0 +1,1189 @@
+#!/usr/bin/python3
+"""lumia-mail: email over IMAP and SMTP, laid out like Windows 10 Mobile's Outlook Mail (extras/apps; our own code).
+
+From the phone's Mail and Calendar 16006.10325.20107.0 (microsoft.windowscommunicationsapps, the "Mail and
+Calendar" package; its compiled XAML read from resources.pri with extras/tools/pri.py and xbf.py, notes in
+extras/README.md):
+- the message list's header: the menu button, the folder's name in bold and the account's name, and the filter
+  (MessageListHeaderSmall); the list's date groups with a line under them (MailListHeader, margins 28,9,0,12); the
+  command bar at the bottom of the page (SinglePaneMainPage's small ribbon);
+- the navigation pane: the menu button, the accounts, New mail, the folders, More, and a bar at its foot with the
+  Calendar switch, People and Settings (NavPane, FoldersPane, FolderListItem: a 48 px icon column, the name, the
+  count, a 4 px selection bar); it slides in over 0.37 s from 150 px to the left and out in 0.167 s;
+- reading: the subject, the sender's picture, name and time (CompoundMessageHeader), the attachments, "Download
+  full message", the message;
+- writing: To with Cc & Bcc, the subject, Discard and Send (CompoundAddressing, CompoundDraftCommands); replies get
+  "RE: " and forwards "FW: " and the From / Sent / To / Subject block;
+- adding an account: the account list (Outlook.com, Google, Yahoo! Mail, iCloud, Other account, Advanced setup), the
+  email-and-password page and the advanced page's fields (incoming and outgoing servers, requires authentication,
+  the same user name and password, require SSL), "All done!";
+- settings: Manage accounts, the mailbox sync settings (download new content, download email from), Message list
+  (swipe actions, preview text, sender pictures), Reading pane (auto-open next item, don't mark as read,
+  external images), Signature, Notifications.
+Left out: Exchange ActiveSync, Outlook.com's and Google's own sign-in (OAuth), Focused inbox, conversations,
+@mentions, rules, S/MIME, automatic replies, the ads and Office upsells. POP3 is not offered.
+
+Mail goes over IMAP (stdlib imaplib) and SMTP (smtplib); mail_lib.py has the logic. Data: ~/.local/share/lumia-mail
+(accounts.json, prefs.json, cache.db with the synced messages, secrets.json when the desktop's Secret Service is
+closed, unread.json for Start's tile), ~/.cache/lumia-mail (opened attachments).
+
+Usage: lumia-mail [mailto:ADDRESS?subject=...]   (a second start hands it to the running app)
+       lumia-mail --test-run | --selftest
+"""
+
+import json
+import mimetypes
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import parse_qs, unquote, urlsplit
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for d in ('/usr/local/lib/lumia-apps', os.path.join(HERE, '..')):
+    if os.path.isfile(os.path.join(d, 'lumia_apps.py')):
+        sys.path.insert(0, d)
+        break
+sys.path.insert(0, HERE)
+import lumia_apps                       # noqa: E402
+import mail_lib as ml                   # noqa: E402
+
+APP = 'lumia-mail'
+QML = os.path.join(HERE, 'qml', 'main.qml')
+if not os.path.isfile(QML):
+    QML = '/usr/local/lib/lumia-apps/mail/qml/main.qml'
+
+TEST_STEPS = [('setup', 1500), ('signin', 1200), ('advanced', 1200), ('list', 2500), ('menu', 1000),
+              ('filter', 1000), ('pane', 1500), ('folder', 1500), ('message', 2000), ('html', 4000), ('images', 2500),
+              ('reply', 1500), ('compose', 1500), ('attach', 1200), ('select', 1200), ('search', 1500),
+              ('settings', 1200), ('listsettings', 1200), ('readingsettings', 1200), ('account', 1200),
+              ('syncsettings', 1200), ('main', 1000)]
+
+DEFAULT_PREFS = {'swipe': True, 'swipeRight': 'flag', 'swipeLeft': 'delete', 'preview': True, 'pictures': True,
+                 'autoOpenNext': False, 'markRead': True, 'external': False, 'signatureOn': True,
+                 'signature': 'Sent from my Lumia 950', 'notifications': True}
+NEEDS_PASSWORD = 'Your password for this account is needed again (Settings > Manage accounts).'
+BIG_HTML = 1500 * 1024          # bigger pages go through a file (loadHtml's data: URL tops out near 2 MB)
+DOWNLOADS = os.path.expanduser('~/Downloads')
+ATTACH_ROOTS = ['Documents', 'Downloads', 'Pictures', 'DCIM', 'Music', 'Videos', 'Desktop']
+
+
+def parse_mailto(arg):
+    """mailto:a@x?subject=Hi&cc=b@y&body=... -> compose fields."""
+    if not arg.lower().startswith('mailto:'):
+        return {'to': arg} if '@' in arg else {}
+    u = urlsplit(arg)
+    q = {k.lower(): v[0] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
+    to = unquote(u.path)
+    if q.get('to'):
+        to = (to + ', ' if to else '') + q['to']
+    return {'to': to, 'cc': q.get('cc', ''), 'bcc': q.get('bcc', ''), 'subject': q.get('subject', ''),
+            'body': q.get('body', '')}
+
+
+def unique_path(directory, name):
+    name = os.path.basename(name.replace('\\', '/')) or 'attachment'
+    base, ext = os.path.splitext(name)
+    p = os.path.join(directory, name)
+    n = 1
+    while os.path.exists(p):
+        n += 1
+        p = os.path.join(directory, '%s (%d)%s' % (base, n, ext))
+    return p
+
+
+def selftest():
+    fails = []
+
+    def check(what, got, want):
+        if got != want:
+            fails.append('%s: got %r, want %r' % (what, got, want))
+    ml.selftest(check)
+    check('mailto', parse_mailto('mailto:ann@example.com?subject=Hi%20there&CC=ben@example.com&body=x'),
+          {'to': 'ann@example.com', 'cc': 'ben@example.com', 'bcc': '', 'subject': 'Hi there', 'body': 'x'})
+    check('mailto plain', parse_mailto('ann@example.com'), {'to': 'ann@example.com'})
+    check('unique', os.path.basename(unique_path('/nonexistent', '../a.txt')), 'a.txt')
+    check('prefs', sorted(DEFAULT_PREFS)[:3], ['autoOpenNext', 'external', 'markRead'])
+    for f in fails:
+        print('selftest FAIL ' + f)
+    print('selftest: %d checks failed' % len(fails))
+    return 1 if fails else 0
+
+
+class Worker(threading.Thread):
+    """The network, one job at a time, away from the window: IMAP connections stay open per account. A job is
+    fn(worker) -> result; its result or error comes back through DONE (a Qt signal, so in the window's thread)."""
+
+    def __init__(self, done, connect, log):
+        super().__init__(daemon=True, name='mail-net')
+        self.q = queue.Queue()
+        self.done, self.connect, self.log = done, connect, log
+        self.conns = {}
+
+    def submit(self, kind, tag, fn):
+        self.q.put((kind, tag, fn))
+
+    def drop(self, aid):
+        c = self.conns.pop(aid, None)
+        if c is not None:
+            c.close()
+
+    def imap(self, acct, password, op):
+        """op(connection) with the account's connection, made again once if it broke."""
+        import imaplib
+        for attempt in (0, 1):
+            c = self.conns.get(acct['id'])
+            if c is None:
+                c = self.connect(acct, password)
+                self.conns[acct['id']] = c
+            try:
+                return op(c)
+            except (imaplib.IMAP4.abort, OSError, EOFError) as e:
+                self.drop(acct['id'])
+                if attempt:
+                    raise ml.MailError(ml.friendly(e, acct.get('imap_host', '')))
+
+    def run(self):
+        while True:
+            kind, tag, fn = self.q.get()
+            if kind is None:
+                break
+            t0 = time.monotonic()
+            try:
+                res, err = fn(self), None
+            except Exception as e:      # every failure goes back to the window as words
+                res, err = None, ml.friendly(e)
+            self.done.emit({'kind': kind, 'tag': tag, 'result': res, 'error': err,
+                            'secs': time.monotonic() - t0})
+
+
+def make_backends(lumia, log, args):
+    from PyQt5.QtCore import QObject, QTimer, pyqtProperty, pyqtSignal, pyqtSlot
+    from PyQt5.QtGui import QGuiApplication
+
+    test = lumia.testRun
+    data = lumia_apps.data_dir(APP)
+    cache = os.path.expanduser('~/.cache/' + APP)
+
+    class Mail(QObject):
+        accountsChanged = pyqtSignal()
+        foldersChanged = pyqtSignal()
+        listChanged = pyqtSignal()
+        busyChanged = pyqtSignal()
+        statusChanged = pyqtSignal()
+        prefsChanged = pyqtSignal()
+        messageChanged = pyqtSignal(int)        # its body came, or its flags changed
+        setupDone = pyqtSignal(bool, str)       # an account was added (or why not)
+        sendDone = pyqtSignal(bool, str)
+        composeRequested = pyqtSignal('QVariant')
+        notice = pyqtSignal(str)                # a short line for a banner ("Saved to Downloads")
+        jobDone = pyqtSignal(object)            # the worker's results (queued into this thread)
+
+        def __init__(self):
+            super().__init__()
+            self.acc_store = lumia_apps.JsonStore(None if test else os.path.join(data, 'accounts.json'),
+                                                  {'accounts': []})
+            self.pref_store = lumia_apps.JsonStore(None if test else os.path.join(data, 'prefs.json'), {})
+            self.secrets = ml.Secrets(os.path.join(data, 'secrets.json'), memory=test)
+            self.store = ml.Store(':memory:' if test else os.path.join(data, 'cache.db'))
+            self.fake = {}
+            self.fake_smtp = ml.FakeSmtp()
+            self.cur_account = ''
+            self.cur_folder = ''
+            self._filter = 'all'
+            self.search_text = ''
+            self.search_all = False
+            self._busy = 0
+            self._status = ''
+            self._setup_busy = False
+            self.remote_ok = set()
+            self.changed_at = {}            # (account, folder, uid) -> when the window changed its flags
+            self.syncing = {}               # account -> when its sync was queued
+            self.contacts = None
+            self.jobDone.connect(self.on_job)
+            self.worker = Worker(self.jobDone, self.connect, log)
+            self.worker.start()
+            if test:
+                self.add_demo()
+            accts = self.accounts_list()
+            if accts:
+                self.cur_account = accts[0]['id']
+                self.cur_folder = self.store.role_path(self.cur_account, 'inbox') or 'INBOX'
+            self.timer = QTimer(self)
+            self.timer.timeout.connect(self.tick)
+            self.timer.start(60000)
+            QTimer.singleShot(300, self.sync_all)
+            lumia.message.connect(self.on_message)
+            for a in args:
+                QTimer.singleShot(800, lambda a=a: self.composeRequested.emit(parse_mailto(a)))
+            self.write_unread()
+
+        # ---- accounts
+        def accounts_list(self):
+            return self.acc_store.data.setdefault('accounts', [])
+
+        def account(self, aid):
+            for a in self.accounts_list():
+                if a['id'] == aid:
+                    return a
+            return None
+
+        def add_demo(self):
+            now = time.time()
+            a = ml.new_account('sam@example.com', 'Sam Rivera', 'other', name='example.com')
+            a['secret'] = 'memory'
+            self.secrets.set(a['id'], 'not-a-real-password')
+            self.accounts_list().append(a)
+            self.fake[a['id']] = ml.FakeImap(ml.demo_boxes(now))
+            self.contacts = [('Ann Lee', 'ann@example.com'), ('Ben Ortiz', 'ben@example.com')]
+
+        def connect(self, acct, password):
+            if acct['id'] in self.fake:
+                return self.fake[acct['id']]
+            return ml.Imap(acct, password)
+
+        def password(self, acct, which='imap'):
+            key = acct['id'] if which == 'imap' else acct['id'] + '#smtp'
+            return self.secrets.get(key, acct.get('secret', ''))
+
+        def save_accounts(self):
+            self.acc_store.save()
+            self.accountsChanged.emit()
+
+        @pyqtProperty('QVariantList', notify=accountsChanged)
+        def accounts(self):
+            out = []
+            for a in self.accounts_list():
+                out.append({'id': a['id'], 'name': a['name'], 'address': a['address'], 'display': a['display'],
+                            'unread': self.store.inbox_unread(a['id']), 'provider': a.get('provider', 'other')})
+            return out
+
+        @pyqtProperty(str, notify=foldersChanged)
+        def currentAccount(self):
+            return self.cur_account
+
+        @pyqtProperty(str, notify=foldersChanged)
+        def accountName(self):
+            a = self.account(self.cur_account)
+            return a['name'] if a else ''
+
+        @pyqtProperty(str, notify=foldersChanged)
+        def accountAddress(self):
+            a = self.account(self.cur_account)
+            return a['address'] if a else ''
+
+        @pyqtSlot(str)
+        def selectAccount(self, aid):
+            if not self.account(aid):
+                return
+            self.cur_account = aid
+            self.cur_folder = self.store.role_path(aid, 'inbox') or 'INBOX'
+            self.search_text = ''
+            self.foldersChanged.emit()
+            self.listChanged.emit()
+            self.sync_account(aid)
+
+        @pyqtSlot(str, result='QVariant')
+        def accountSettings(self, aid):
+            a = self.account(aid)
+            if not a:
+                return {}
+            out = {k: a.get(k) for k in ('id', 'name', 'address', 'display', 'user', 'imap_host', 'imap_port',
+                                         'imap_ssl', 'smtp_host', 'smtp_port', 'smtp_ssl', 'smtp_auth', 'smtp_same',
+                                         'smtp_user', 'sync_every', 'sync_days', 'notify', 'provider')}
+            out['secretPlace'] = {'secret': 'the desktop\'s wallet (Secret Service)',
+                                  'file': 'a file only you can read', 'memory': 'memory (test run)'}.get(
+                a.get('secret', ''), 'not saved')
+            return out
+
+        @pyqtProperty('QVariantList', constant=True)
+        def providers(self):
+            return [{'id': p['id'], 'name': p['name'], 'detail': p['detail'], 'hint': p['hint']}
+                    for p in ml.PROVIDERS]
+
+        @pyqtProperty('QVariantList', constant=True)
+        def syncEveryChoices(self):
+            return [{'value': v, 'text': t} for v, t in ml.SYNC_EVERY]
+
+        @pyqtProperty('QVariantList', constant=True)
+        def syncDaysChoices(self):
+            return [{'value': v, 'text': t} for v, t in ml.SYNC_DAYS]
+
+        @pyqtSlot(str, str, result='QVariant')
+        def serverGuess(self, address, provider):
+            return ml.guess_servers(address, provider)
+
+        @pyqtProperty(bool, notify=busyChanged)
+        def setupBusy(self):
+            return self._setup_busy
+
+        @pyqtSlot('QVariant', result=str)
+        def addAccount(self, f):
+            """Check the fields, then sign in (in the background); setupDone tells how it went."""
+            f = dict(f or {})
+            address = (f.get('address') or '').strip()
+            over = {k: f.get(k) for k in ('imap_host', 'imap_port', 'imap_ssl', 'smtp_host', 'smtp_port',
+                                          'smtp_ssl', 'user', 'name', 'smtp_user') if f.get(k) not in (None, '')}
+            for k in ('smtp_auth', 'smtp_same'):
+                if k in f:
+                    over[k] = bool(f[k])
+            a = ml.new_account(address, f.get('display') or '', f.get('provider') or '', **over)
+            if 'smtp_auth' in f:
+                a['smtp_auth'] = bool(f['smtp_auth'])
+            if 'smtp_same' in f:
+                a['smtp_same'] = bool(f['smtp_same'])
+            err = ml.check_account(a)
+            if err:
+                return err
+            if not f.get('password'):
+                return 'Enter your password.'
+            if not a['smtp_same'] and a['smtp_auth'] and not f.get('smtp_password'):
+                return 'Enter the password for sending email.'
+            pw, spw = f['password'], f.get('smtp_password') or ''
+            self._setup_busy = True
+            self.busyChanged.emit()
+            log('add account: %s (%s, %s:%s)' % (a['provider'], a['id'], a['imap_host'], a['imap_port']))
+
+            def job(w):
+                if test:
+                    return True
+                c = ml.Imap(a, pw)
+                try:
+                    c.list_folders()
+                finally:
+                    c.close()
+                ml.smtp_check(a, pw if a['smtp_same'] else spw)
+                return True
+            self.worker.submit('setup', {'account': a, 'password': pw, 'smtp_password': spw}, job)
+            return ''
+
+        @pyqtSlot(str, 'QVariant', result=str)
+        def updateAccount(self, aid, f):
+            a = self.account(aid)
+            if not a:
+                return 'This account is gone.'
+            f = dict(f or {})
+            for k in ('name', 'display', 'user', 'imap_host', 'imap_ssl', 'smtp_host', 'smtp_ssl', 'smtp_user'):
+                if k in f and f[k] is not None:
+                    a[k] = str(f[k]).strip()
+            for k in ('imap_port', 'smtp_port', 'sync_every', 'sync_days'):
+                if k in f and str(f[k]).strip().isdigit():
+                    a[k] = int(f[k])
+            for k in ('smtp_auth', 'smtp_same', 'notify'):
+                if k in f:
+                    a[k] = bool(f[k])
+            if f.get('password'):
+                a['secret'] = self.secrets.set(aid, f['password'])
+            if f.get('smtp_password'):
+                self.secrets.set(aid + '#smtp', f['smtp_password'])
+            self.save_accounts()
+            self.foldersChanged.emit()
+            self.worker.submit('drop', aid, lambda w: w.drop(aid))
+            if self._status:
+                self.set_status('')
+            self.sync_account(aid)
+            return ''
+
+        @pyqtSlot(str)
+        def removeAccount(self, aid):
+            a = self.account(aid)
+            if not a:
+                return
+            self.secrets.delete(aid, a.get('secret', ''))
+            self.secrets.delete(aid + '#smtp', a.get('secret', ''))
+            self.acc_store.data['accounts'] = [x for x in self.accounts_list() if x['id'] != aid]
+            self.store.drop_account(aid)
+            self.worker.submit('drop', aid, lambda w: w.drop(aid))
+            log('account removed: %s' % aid)
+            accts = self.accounts_list()
+            if self.cur_account == aid:
+                self.cur_account = accts[0]['id'] if accts else ''
+                self.cur_folder = self.store.role_path(self.cur_account, 'inbox') if accts else ''
+            self.save_accounts()
+            self.foldersChanged.emit()
+            self.listChanged.emit()
+            self.write_unread()
+
+        # ---- prefs
+        @pyqtProperty('QVariant', notify=prefsChanged)
+        def prefs(self):
+            p = dict(DEFAULT_PREFS)
+            p.update(self.pref_store.data)
+            return p
+
+        def pref(self, k):
+            return self.pref_store.data.get(k, DEFAULT_PREFS.get(k))
+
+        @pyqtSlot(str, 'QVariant')
+        def setPref(self, k, v):
+            if self.pref_store.data.get(k) != v:
+                self.pref_store.data[k] = v
+                self.pref_store.save()
+                log('setting %s: %r' % (k, v))
+                self.prefsChanged.emit()
+                if k in ('preview', 'pictures'):
+                    self.listChanged.emit()
+
+        # ---- busy and status
+        @pyqtProperty(bool, notify=busyChanged)
+        def busy(self):
+            return self._busy > 0
+
+        @pyqtProperty(str, notify=statusChanged)
+        def status(self):
+            return self._status
+
+        def set_status(self, text):
+            if text != self._status:
+                self._status = text
+                self.statusChanged.emit()
+
+        def begin(self):
+            self._busy += 1
+            if self._busy == 1:
+                self.busyChanged.emit()
+
+        def end(self):
+            self._busy = max(0, self._busy - 1)
+            if self._busy == 0:
+                self.busyChanged.emit()
+
+        # ---- folders
+        @pyqtProperty('QVariantList', notify=foldersChanged)
+        def folders(self):
+            out = []
+            for f in self.store.folders(self.cur_account):
+                out.append({'path': f['path'], 'name': f['name'], 'role': f['role'], 'depth': f['depth'],
+                            'selectable': bool(f['selectable']), 'unread': f['unread'],
+                            'count': f['total'] if f['role'] == 'drafts' else f['unread'],
+                            'favorite': f['role'] in ml.ROLE_NAMES})
+            return out
+
+        @pyqtProperty(str, notify=foldersChanged)
+        def currentFolder(self):
+            return self.cur_folder
+
+        @pyqtProperty(str, notify=foldersChanged)
+        def folderName(self):
+            f = self.store.folder(self.cur_account, self.cur_folder)
+            if f:
+                return f['name']
+            return 'Inbox' if self.cur_folder.upper() == 'INBOX' else self.cur_folder
+
+        @pyqtProperty(str, notify=foldersChanged)
+        def folderRole(self):
+            f = self.store.folder(self.cur_account, self.cur_folder)
+            return f['role'] if f else ('inbox' if self.cur_folder.upper() == 'INBOX' else '')
+
+        @pyqtSlot(str, result=str)
+        def rolePath(self, role):
+            return self.store.role_path(self.cur_account, role)
+
+        @pyqtSlot(str)
+        def selectFolder(self, path):
+            self.cur_folder = path
+            self.search_text = ''
+            self.foldersChanged.emit()
+            self.listChanged.emit()
+            f = self.store.folder(self.cur_account, path)
+            if not f or time.time() - (f['synced'] or 0) > 120:
+                self.sync_account(self.cur_account, [path])
+
+        # ---- the list
+        @pyqtProperty(str, notify=listChanged)
+        def listFilter(self):
+            return self._filter
+
+        @pyqtSlot(str)
+        def setFilter(self, f):
+            self._filter = f if f in ('all', 'unread', 'flagged') else 'all'
+            self.listChanged.emit()
+
+        @pyqtSlot(str, bool)
+        def setSearch(self, text, everywhere):
+            self.search_text, self.search_all = text.strip(), bool(everywhere)
+            self.listChanged.emit()
+
+        @pyqtProperty(str, notify=listChanged)
+        def searchText(self):
+            return self.search_text
+
+        def row_dict(self, m, role, now, names_by_folder=None):
+            sent_like = role in ('sent', 'drafts')
+            who = m['sender'] or m['sender_addr']
+            if sent_like:
+                rec = ml.addresses(m['to_addrs'])
+                who = '; '.join(n or a for n, a in rec) or '(No recipients)'
+            d = {'id': m['id'], 'who': who, 'subject': m['subject'] or '(No subject)', 'preview': m['preview'] or '',
+                 'time': ml.list_time(m['date'], now), 'group': ml.group_name(m['date'], now),
+                 'unread': bool(m['unread']), 'flagged': bool(m['flagged']), 'att': bool(m['has_att']),
+                 'draft': bool(m['draft']) or role == 'drafts', 'answered': bool(m['answered']),
+                 'initials': lumia_apps.initials(who) or (who[:1].upper() if who else '')}
+            if names_by_folder is not None:
+                d['folder'] = names_by_folder.get(m['folder'], m['folder'])
+            return d
+
+        @pyqtProperty('QVariantList', notify=listChanged)
+        def messages(self):
+            now = time.time()
+            if not self.cur_account:
+                return []
+            role = self.folderRole
+            if self.search_text:
+                names = {f['path']: f['name'] for f in self.store.folders(self.cur_account)}
+                rows = self.store.search(self.cur_account, None if self.search_all else self.cur_folder,
+                                         self.search_text)
+                return [self.row_dict(m, role, now, names) for m in rows]
+            rows = self.store.messages(self.cur_account, self.cur_folder, self._filter)
+            out, last = [], None
+            for m in rows:
+                d = self.row_dict(m, role, now)
+                d['head'] = d['group'] if d['group'] != last else ''     # the date group's heading goes above
+                last = d['group']
+                out.append(d)
+            return out
+
+        @pyqtProperty(bool, notify=listChanged)
+        def folderSynced(self):
+            f = self.store.folder(self.cur_account, self.cur_folder)
+            return bool(f and f['synced'])
+
+        # ---- sync
+        def sync_all(self):
+            for a in self.accounts_list():
+                self.sync_account(a['id'])
+
+        def tick(self):
+            now = time.time()
+            for a in self.accounts_list():
+                every = int(a.get('sync_every') or 0)
+                inbox = self.store.folder(a['id'], self.store.role_path(a['id'], 'inbox'))
+                last = inbox['synced'] if inbox else 0
+                if every and now - (last or 0) >= every * 60 - 5 and a['id'] not in self.syncing:
+                    self.sync_account(a['id'])
+
+        @pyqtSlot()
+        def sync(self):
+            """Sync, the command bar's button and the list's pull: this account's inbox and the folder shown."""
+            if self.cur_account:
+                self.sync_account(self.cur_account, [self.cur_folder])
+
+        def sync_account(self, aid, paths=()):
+            a = self.account(aid)
+            if not a:
+                return
+            states = {f['path']: self.store.state(aid, f['path']) for f in self.store.folders(aid)}
+            days = int(a.get('sync_days') or 0)
+            queued = time.time()
+            self.syncing[aid] = queued
+            want = [p for p in paths if p]
+            acct = dict(a)
+
+            def job(w):
+                pw = self.password(acct)
+                if pw is None:
+                    raise ml.MailError(NEEDS_PASSWORD)
+
+                def op(c):
+                    rows = ml.arrange_folders(c.list_folders())
+                    counts = {}
+                    for r in rows:
+                        if r['role'] in ml.ROLE_NAMES and r['selectable']:
+                            try:
+                                counts[r['path']] = c.status(r['path'])
+                            except Exception:
+                                pass
+                    known = {r['path'] for r in rows if r['selectable']}
+                    inbox = next((r['path'] for r in rows if r['role'] == 'inbox'), None)
+                    targets = ([inbox] if inbox else []) + [p for p in want if p in known and p != inbox]
+                    results = [ml.sync_folder(c, p, states.get(p, {}), days) for p in targets]
+                    return {'rows': rows, 'counts': counts, 'results': results}
+                return w.imap(acct, pw, op)
+            self.begin()
+            self.worker.submit('sync', {'account': aid, 'queued': queued}, job)
+
+        def apply_sync(self, aid, res, queued):
+            a = self.account(aid)
+            if not a:
+                return
+            self.store.set_folders(aid, res['rows'], res['counts'])
+            fresh_all = []
+            for r in res['results']:
+                first = not (self.store.folder(aid, r['path']) or {}).get('synced')
+                for uid in list(r['flags']):
+                    if self.changed_at.get((aid, r['path'], uid), 0) > queued:
+                        del r['flags'][uid]
+                if any(self.changed_at.get((aid, r['path'], uid), 0) > queued for uid in r['gone']):
+                    r['counts'] = None
+                fresh = self.store.apply_sync(aid, r)
+                if r['path'] == self.store.role_path(aid, 'inbox') and not first:
+                    fresh_all += fresh
+                log('synced %s %s: %d new, %d gone, %d flags%s' % (aid, r['path'], len(r['new']), len(r['gone']),
+                                                                  len(r['flags']), ' (reset)' if r['reset'] else ''))
+            if self.cur_account == aid and not self.store.folder(aid, self.cur_folder):
+                self.cur_folder = self.store.role_path(aid, 'inbox') or self.cur_folder
+            self.notify_new(a, fresh_all)
+
+        def notify_new(self, a, ids):
+            if not ids or not self.pref('notifications') or not a.get('notify', True) or test:
+                return
+            if QGuiApplication.focusWindow() is not None:
+                return
+            for mid in ids[:3]:
+                m = self.store.get(mid)
+                if not m:
+                    continue
+                try:
+                    subprocess.Popen(['notify-send', '-a', 'Mail', '-i', 'mail-unread',
+                                      m['sender'] or m['sender_addr'] or a['address'], m['subject'] or ''],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except OSError:
+                    pass
+            if len(ids) > 3:
+                try:
+                    subprocess.Popen(['notify-send', '-a', 'Mail', '-i', 'mail-unread', a['name'],
+                                      '%d more new messages' % (len(ids) - 3)],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except OSError:
+                    pass
+
+        def write_unread(self):
+            if test:
+                return
+            n = self.store.newest_unread()
+            newest = {'from': n['sender'] or n['sender_addr'], 'subject': n['subject'] or '',
+                      'time': int(n['date'])} if n else None
+            accts = self.accounts_list()
+            try:
+                ml.write_unread(os.path.join(data, 'unread.json'), self.store.inbox_unread(),
+                                accts[0]['address'] if accts else '', newest)
+            except OSError as e:
+                log('unread.json: %s' % e)
+
+        # ---- the worker's results
+        @pyqtSlot(object)
+        def on_job(self, r):
+            kind, tag, err = r['kind'], r['tag'], r['error']
+            if kind == 'sync':
+                aid = tag['account']
+                self.syncing.pop(aid, None)
+                self.end()
+                if err:
+                    log('sync %s failed: %s' % (aid, err))
+                    a = self.account(aid)
+                    self.set_status('%s: %s' % (a['name'], err) if a and len(self.accounts_list()) > 1 else err)
+                else:
+                    if self._status:
+                        self.set_status('')
+                    self.apply_sync(aid, r['result'], tag['queued'])
+                    log('sync %s: %.1f s' % (aid, r['secs']))
+                self.accountsChanged.emit()
+                self.foldersChanged.emit()
+                self.listChanged.emit()
+                self.write_unread()
+            elif kind == 'body':
+                self.end()
+                if err:
+                    self.notice.emit(err)
+                    log('message %d: %s' % (tag, err))
+                else:
+                    self.store.set_body(tag, r['result'])
+                    self.listChanged.emit()
+                self.messageChanged.emit(tag)
+            elif kind == 'op':
+                self.end()
+                if err:
+                    log('%s failed: %s' % (tag['what'], err))
+                    self.notice.emit('%s didn\'t work: %s' % (tag['what'], err))
+                    self.sync_account(tag['account'], [tag['folder']])
+            elif kind == 'setup':
+                self._setup_busy = False
+                self.busyChanged.emit()
+                if err:
+                    log('add account failed: %s' % err)
+                    self.setupDone.emit(False, err)
+                    return
+                a = tag['account']
+                if test:                    # no network in a test run: an empty fake mailbox
+                    self.fake[a['id']] = ml.FakeImap({'INBOX': [], 'Drafts': [], 'Sent': [], 'Trash': []})
+                a['secret'] = self.secrets.set(a['id'], tag['password'])
+                if tag['smtp_password']:
+                    self.secrets.set(a['id'] + '#smtp', tag['smtp_password'])
+                self.acc_store.data['accounts'] = [x for x in self.accounts_list() if x['id'] != a['id']] + [a]
+                log('account added: %s; password in %s' % (a['id'], a['secret']))
+                self.save_accounts()
+                self.cur_account = a['id']
+                self.cur_folder = 'INBOX'
+                self.foldersChanged.emit()
+                self.listChanged.emit()
+                self.setupDone.emit(True, a['address'])
+                self.sync_account(a['id'])
+            elif kind == 'send':
+                self.end()
+                if err:
+                    log('send failed: %s' % err)
+                    self.sendDone.emit(False, err)
+                else:
+                    log('sent (%d recipients)' % r['result'])
+                    self.sendDone.emit(True, '')
+                    self.sync_account(tag, [self.store.role_path(tag, 'sent'), self.store.role_path(tag, 'drafts')])
+            elif kind == 'draft':
+                self.end()
+                if err:
+                    self.notice.emit('The draft wasn\'t saved: ' + err)
+                else:
+                    self.notice.emit('Saved to Drafts')
+                    self.sync_account(tag, [self.store.role_path(tag, 'drafts')])
+
+        # ---- reading
+        @pyqtSlot(int, result='QVariant')
+        def message(self, mid):
+            m = self.store.get(mid)
+            if not m:
+                return {}
+            f = self.store.folder(m['account'], m['folder']) or {}
+            raw = self.store.body(mid) if m['full'] else None
+            to = ml.addresses(m['to_addrs'])
+            cc = ml.addresses(m['cc_addrs'])
+            out = {'id': mid, 'subject': m['subject'] or '(No subject)', 'sender': m['sender'] or m['sender_addr'],
+                   'senderAddr': m['sender_addr'], 'to': '; '.join(n or a for n, a in to),
+                   'cc': '; '.join(n or a for n, a in cc), 'time': ml.full_time(m['date']),
+                   'flagged': bool(m['flagged']), 'unread': bool(m['unread']), 'loaded': raw is not None,
+                   'html': False, 'text': '', 'attachments': [], 'remote': False, 'folderRole': f.get('role', ''),
+                   'draft': bool(m['draft']) or f.get('role') == 'drafts'}
+            if raw is not None:
+                try:
+                    b = ml.parse_body(raw)
+                except Exception as e:
+                    log('message %d: unreadable: %s' % (mid, e))
+                    b = {'text': raw.decode('utf-8', 'replace'), 'html': None, 'attachments': []}
+                out['html'] = bool(b['html'])
+                out['text'] = '' if b['html'] else ml.text_html(b['text'])
+                out['remote'] = bool(b['html']) and ml.has_remote(b['html']) and not self.remote_allowed(mid)
+                out['attachments'] = [{'index': x['index'], 'name': x['name'], 'size': ml.size_text(x['size']),
+                                       'type': x['type']} for x in b['attachments']]
+            return out
+
+        def remote_allowed(self, mid):
+            return bool(self.pref('external')) or mid in self.remote_ok
+
+        @pyqtSlot(int)
+        def openMessage(self, mid):
+            """The reading page opened it: mark it read (unless that is off) and fetch it if we only have its
+            header."""
+            m = self.store.get(mid)
+            if not m:
+                return
+            if m['unread'] and self.pref('markRead'):
+                self.setRead([mid], True)
+            if not m['full']:
+                self.fetch_body(m)
+
+        def fetch_body(self, m):
+            a = self.account(m['account'])
+            if not a:
+                return
+            acct, path, uid, mid = dict(a), m['folder'], m['uid'], m['id']
+
+            def job(w):
+                pw = self.password(acct)
+                if pw is None:
+                    raise ml.MailError(NEEDS_PASSWORD)
+                return w.imap(acct, pw, lambda c: c.fetch_full(path, uid))
+            self.begin()
+            self.worker.submit('body', mid, job)
+
+        @pyqtSlot(int, result='QVariant')
+        def viewHtml(self, mid):
+            raw = self.store.body(mid)
+            if raw is None:
+                return {'html': ''}
+            b = ml.parse_body(raw)
+            page = ml.view_html(b['html'] or '', b['inline'], self.remote_allowed(mid))
+            if len(page) > BIG_HTML:
+                os.makedirs(cache, exist_ok=True)
+                p = os.path.join(cache, 'message.html')
+                with open(p, 'w', encoding='utf-8') as f:
+                    f.write(page)
+                return {'url': 'file://' + p}
+            return {'html': page}
+
+        @pyqtSlot(int)
+        def allowRemote(self, mid):
+            self.remote_ok.add(mid)
+            log('message %d: pictures from the internet allowed' % mid)
+            self.messageChanged.emit(mid)
+
+        def attachment(self, mid, index):
+            m = self.store.get(mid)
+            raw = self.store.body(mid)
+            if not m or raw is None:
+                return None, None
+            for x in ml.parse_body(raw)['attachments']:
+                if x['index'] == index:
+                    return x['name'], ml.attachment_data(raw, index)
+            return None, None
+
+        @pyqtSlot(int, int, result=str)
+        def saveAttachment(self, mid, index):
+            name, blob = self.attachment(mid, index)
+            if blob is None:
+                return ''
+            if test:
+                self.notice.emit('Saved to Downloads: ' + name)
+                return name
+            os.makedirs(DOWNLOADS, exist_ok=True)
+            p = unique_path(DOWNLOADS, name)
+            with open(p, 'wb') as f:
+                f.write(blob)
+            log('attachment saved: %s' % os.path.basename(p))
+            self.notice.emit('Saved to Downloads: ' + os.path.basename(p))
+            return p
+
+        @pyqtSlot(int, int)
+        def openAttachment(self, mid, index):
+            name, blob = self.attachment(mid, index)
+            if blob is None or test:
+                return
+            d = os.path.join(cache, 'attachments', str(mid))
+            os.makedirs(d, exist_ok=True)
+            p = os.path.join(d, os.path.basename(name.replace('\\', '/')) or 'attachment')
+            with open(p, 'wb') as f:
+                f.write(blob)
+            lumia.openExternally(p)
+
+        @pyqtSlot(int, result=int)
+        def nextAfter(self, mid):
+            """The message below MID in the list as shown (auto-open next item), or 0."""
+            ids = [m['id'] for m in self.messages]
+            if mid in ids:
+                i = ids.index(mid)
+                if i + 1 < len(ids):
+                    return ids[i + 1]
+            return 0
+
+        # ---- changes (here at once, then on the server)
+        def server_op(self, ids, what, fn):
+            """Group IDS by folder and run fn(connection, folder, uids) for each, in the background."""
+            groups = {}
+            for mid in ids:
+                m = self.store.get(mid)
+                if m:
+                    groups.setdefault((m['account'], m['folder']), []).append(m['uid'])
+            for (aid, folder), uids in groups.items():
+                a = self.account(aid)
+                if not a:
+                    continue
+                now = time.time()
+                for u in uids:
+                    self.changed_at[(aid, folder, u)] = now
+                acct = dict(a)
+
+                def job(w, acct=acct, folder=folder, uids=uids):
+                    pw = self.password(acct)
+                    if pw is None:
+                        raise ml.MailError(NEEDS_PASSWORD)
+                    return w.imap(acct, pw, lambda c: fn(c, folder, uids))
+                self.begin()
+                self.worker.submit('op', {'what': what, 'account': aid, 'folder': folder}, job)
+
+        def changed(self, ids):
+            self.listChanged.emit()
+            self.foldersChanged.emit()
+            self.accountsChanged.emit()
+            for mid in ids:
+                self.messageChanged.emit(mid)
+            self.write_unread()
+
+        @pyqtSlot('QVariantList', bool)
+        def setRead(self, ids, read):
+            ids = [int(i) for i in ids]
+            self.server_op(ids, 'Marking as read' if read else 'Marking as unread',
+                           lambda c, folder, uids: c.store(folder, uids, '\\Seen', read))
+            self.store.set_flags(ids, unread=not read)
+            self.changed(ids)
+
+        @pyqtSlot('QVariantList', bool)
+        def setFlag(self, ids, on):
+            ids = [int(i) for i in ids]
+            self.server_op(ids, 'Flagging', lambda c, folder, uids: c.store(folder, uids, '\\Flagged', on))
+            self.store.set_flags(ids, flagged=on)
+            self.changed(ids)
+
+        def move_ids(self, ids, dest, what):
+            ids = [int(i) for i in ids]
+            same = [i for i in ids if (self.store.get(i) or {}).get('folder') != dest]
+            if not same:
+                return
+            self.server_op(same, what, lambda c, folder, uids: c.move(folder, uids, dest))
+            self.store.take_out(same)
+            self.changed(same)
+            log('%s: %d messages' % (what, len(same)))
+
+        @pyqtSlot('QVariantList', str)
+        def moveTo(self, ids, path):
+            self.move_ids(ids, path, 'Moving')
+
+        @pyqtSlot('QVariantList', result=str)
+        def archive(self, ids):
+            path = self.store.role_path(self.cur_account, 'archive') or self.store.role_path(self.cur_account, 'all')
+            if not path:
+                return 'This account has no Archive folder.'
+            self.move_ids(ids, path, 'Archiving')
+            return ''
+
+        @pyqtSlot('QVariantList')
+        def junk(self, ids):
+            if self.folderRole == 'junk':
+                self.move_ids(ids, self.store.role_path(self.cur_account, 'inbox') or 'INBOX', 'Moving to Inbox')
+                return
+            path = self.store.role_path(self.cur_account, 'junk')
+            if path:
+                self.move_ids(ids, path, 'Moving to Junk')
+            else:
+                self.notice.emit('This account has no Junk folder.')
+
+        @pyqtSlot('QVariantList')
+        def delete(self, ids):
+            ids = [int(i) for i in ids]
+            byfolder = {}
+            for mid in ids:
+                m = self.store.get(mid)
+                if m:
+                    byfolder.setdefault((m['account'], m['folder']), []).append(mid)
+            for (aid, folder), group in byfolder.items():
+                trash = self.store.role_path(aid, 'trash')
+                f = self.store.folder(aid, folder) or {}
+                if trash and f.get('role') != 'trash':
+                    self.move_ids(group, trash, 'Deleting')
+                else:
+                    self.server_op(group, 'Deleting', lambda c, fo, uids: c.delete_forever(fo, uids))
+                    self.store.take_out(group)
+                    self.changed(group)
+
+        # ---- writing
+        def signature_block(self):
+            if self.pref('signatureOn') and self.pref('signature'):
+                return '\n\n' + self.pref('signature')
+            return ''
+
+        @pyqtSlot(str, int, result='QVariant')
+        def composeFields(self, mode, mid):
+            """The compose page's start: MODE new, reply, replyall, forward or draft."""
+            a = self.account(self.cur_account) or (self.accounts_list() or [{}])[0]
+            base = {'account': a.get('id', ''), 'from': a.get('address', ''), 'to': '', 'cc': '', 'bcc': '',
+                    'subject': '', 'body': self.signature_block() if mode == 'new' else '', 'inReplyTo': '',
+                    'references': '', 'forwardId': 0, 'draftId': 0, 'attachments': []}
+            m = self.store.get(mid) if mid else None
+            if not m:
+                return base
+            raw = self.store.body(mid)
+            acct = self.account(m['account']) or a
+            base['account'], base['from'] = acct.get('id', ''), acct.get('address', '')
+            if mode == 'draft':
+                b = ml.parse_body(raw) if raw else {'text': m['preview'], 'attachments': []}
+                base.update({'to': m['to_addrs'], 'cc': m['cc_addrs'], 'subject': m['subject'], 'body': b['text'],
+                             'draftId': mid})
+                return base
+            r = ml.reply_fields(dict(m, to=m['to_addrs'], cc=m['cc_addrs']), raw, mode, acct.get('address', ''))
+            base.update({'to': r['to'], 'cc': r['cc'], 'subject': r['subject'],
+                         'body': self.signature_block() + r['quote'], 'inReplyTo': r['inReplyTo'],
+                         'references': r['references']})
+            if mode == 'forward' and raw:
+                base['forwardId'] = mid
+                base['attachments'] = [{'name': x['name'], 'size': ml.size_text(x['size']), 'path': ''}
+                                       for x in ml.parse_body(raw)['attachments']]
+            if mode in ('reply', 'replyall') and m['unread']:
+                self.setRead([mid], True)
+            return base
+
+        def build(self, f):
+            a = self.account(f.get('account') or self.cur_account)
+            if not a:
+                return None, None, 'Add an account first.'
+            to, bad1 = ml.split_addresses(f.get('to', ''))
+            cc, bad2 = ml.split_addresses(f.get('cc', ''))
+            bcc, bad3 = ml.split_addresses(f.get('bcc', ''))
+            bad = bad1 + bad2 + bad3
+            if bad:
+                return None, None, 'Check these addresses: ' + ', '.join(bad)
+            atts = []
+            for x in f.get('attachments') or []:
+                if x.get('path'):
+                    try:
+                        with open(x['path'], 'rb') as fh:
+                            atts.append((x['name'], mimetypes.guess_type(x['name'])[0] or 'application/octet-stream',
+                                         fh.read()))
+                    except OSError as e:
+                        return None, None, 'Couldn\'t attach %s: %s' % (x['name'], e.strerror)
+            fid = int(f.get('forwardId') or 0)
+            if fid:
+                raw = self.store.body(fid)
+                if raw:
+                    for x in ml.parse_body(raw)['attachments']:
+                        if any(y.get('name') == x['name'] and not y.get('path') for y in f.get('attachments') or []):
+                            atts.append((x['name'], x['type'], ml.attachment_data(raw, x['index']) or b''))
+            msg = ml.build_message(a, to, cc, bcc, f.get('subject', ''), f.get('body', ''), atts,
+                                   f.get('inReplyTo', ''), f.get('references', ''))
+            return a, msg, ''
+
+        @pyqtSlot('QVariant', result=str)
+        def send(self, f):
+            f = dict(f or {})
+            if not (f.get('to') or f.get('cc') or f.get('bcc') or '').strip():
+                return 'Add at least one recipient.'
+            a, msg, err = self.build(f)
+            if err:
+                return err
+            acct = dict(a)
+            sent = self.store.role_path(a['id'], 'sent')
+            drafts = self.store.role_path(a['id'], 'drafts')
+            draft = self.store.get(int(f.get('draftId') or 0))
+            draft_uid = draft['uid'] if draft else None
+            if draft:
+                self.store.take_out([draft['id']])
+                self.changed([draft['id']])
+            n = len(ml.addresses(', '.join(str(msg.get(h, '')) for h in ('To', 'Cc', 'Bcc'))))
+
+            def job(w):
+                pw = self.password(acct)
+                if pw is None:
+                    raise ml.MailError(NEEDS_PASSWORD)
+                spw = pw if acct.get('smtp_same', True) else self.password(acct, 'smtp')
+                if acct['id'] in self.fake:
+                    self.fake_smtp(acct, spw, msg)
+                else:
+                    ml.send_smtp(acct, spw, msg)
+                if (acct.get('save_sent', True) or acct['id'] in self.fake) and sent:
+                    w.imap(acct, pw, lambda c: c.append(sent, msg.as_bytes()))
+                if draft_uid and drafts:
+                    w.imap(acct, pw, lambda c: c.delete_forever(drafts, [draft_uid]))
+                return n
+            self.begin()
+            self.worker.submit('send', a['id'], job)
+            log('sending to %d recipients' % n)
+            return ''
+
+        @pyqtSlot('QVariant', result=str)
+        def saveDraft(self, f):
+            f = dict(f or {})
+            a, msg, err = self.build(f)
+            if err:
+                return err
+            drafts = self.store.role_path(a['id'], 'drafts')
+            if not drafts:
+                return 'This account has no Drafts folder.'
+            acct = dict(a)
+            old = self.store.get(int(f.get('draftId') or 0))
+            old_uid = old['uid'] if old else None
+            if old:
+                self.store.take_out([old['id']])
+                self.changed([old['id']])
+
+            def job(w):
+                pw = self.password(acct)
+                if pw is None:
+                    raise ml.MailError(NEEDS_PASSWORD)
+                w.imap(acct, pw, lambda c: c.append(drafts, msg.as_bytes(), '(\\Seen \\Draft)'))
+                if old_uid:
+                    w.imap(acct, pw, lambda c: c.delete_forever(drafts, [old_uid]))
+                return True
+            self.begin()
+            self.worker.submit('draft', a['id'], job)
+            return ''
+
+        @pyqtSlot(str, result='QVariantList')
+        def suggestions(self, text):
+            if self.contacts is None:
+                self.contacts = ml.vcard_emails(lumia_apps.VCARD_DIR)
+            last = text.replace(';', ',').split(',')[-1].strip()
+            return [{'name': n, 'address': a} for n, a in ml.suggest(self.contacts, last)]
+
+        @pyqtSlot(str, result='QVariantList')
+        def listDir(self, path):
+            """The attach picker: folders, then files (newest first), of PATH; '' lists the usual places."""
+            home = os.path.expanduser('~')
+            if test and not path:
+                return [{'name': 'Documents', 'path': '/demo/Documents', 'dir': True, 'size': ''},
+                        {'name': 'Pictures', 'path': '/demo/Pictures', 'dir': True, 'size': ''},
+                        {'name': 'Trip notes.txt', 'path': '/demo/Trip notes.txt', 'dir': False, 'size': '2 KB'}]
+            if not path:
+                return [{'name': n, 'path': os.path.join(home, n), 'dir': True, 'size': ''} for n in ATTACH_ROOTS
+                        if os.path.isdir(os.path.join(home, n))] + \
+                       [{'name': 'Home', 'path': home, 'dir': True, 'size': ''}]
+            try:
+                names = os.listdir(path)
+            except OSError:
+                return []
+            dirs, files = [], []
+            for n in names:
+                if n.startswith('.'):
+                    continue
+                p = os.path.join(path, n)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                if os.path.isdir(p):
+                    dirs.append({'name': n, 'path': p, 'dir': True, 'size': ''})
+                else:
+                    files.append(({'name': n, 'path': p, 'dir': False, 'size': ml.size_text(st.st_size)},
+                                  st.st_mtime))
+            dirs.sort(key=lambda d: d['name'].lower())
+            files.sort(key=lambda x: -x[1])
+            return dirs + [f for f, _ in files]
+
+        # ---- a second start: mailto:
+        def on_message(self, text):
+            try:
+                words = json.loads(text)
+            except ValueError:
+                return
+            for w in words or []:
+                self.composeRequested.emit(parse_mailto(w))
+
+        @pyqtSlot(str, result='QVariant')
+        def mailtoFields(self, url):
+            """A mailto: link in a message: the compose page's fields."""
+            return parse_mailto(url)
+
+        @pyqtSlot(result=str)
+        def calendarApp(self):
+            for name in ('lumia-calendar', 'korganizer', 'kalendar'):
+                if shutil.which(name):
+                    return name
+            return ''
+
+        @pyqtSlot(str)
+        def launch(self, name):
+            if test or not name:
+                return
+            try:
+                subprocess.Popen([name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+            except OSError as e:
+                log('launch %s: %s' % (name, e))
+
+        @pyqtSlot(str)
+        def demoSearch(self, text):
+            self.setSearch(text, False)
+
+    mail = Mail()
+
+    def stop():
+        mail.worker.q.put((None, None, None))
+    QGuiApplication.instance().aboutToQuit.connect(stop)
+    return {'mail': mail}
+
+
+def main(argv):
+    if '--selftest' in argv:
+        return selftest()
+    return lumia_apps.run(APP, QML, make_backends, TEST_STEPS, argv, webengine=True, icon='internet-mail')
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

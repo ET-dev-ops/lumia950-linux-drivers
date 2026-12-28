@@ -13,7 +13,7 @@ similar files under `extras/`.
 | `keyboard/` | `lumia-osk`, the on-screen keyboard for the phone, with its boot switch, test log and desktop entries |
 | `tools/emoji-table.py` | Makes the keyboard's emoji list from Unicode's `emoji-test.txt` (run by the build) |
 | `tools/qt-names-check.py` | Checks that every Qt name the keyboard and the apps use exists in the image's PyQt5 (run by the build) |
-| `apps/` | `lumia-browser`, `lumia-phone`, `lumia-messaging`, `lumia-people` and `lumia-glance`: our own apps laid out like the phone's Edge, Phone, Messaging, People and Glance screen; `lumia-start`, the Windows Mobile shell (Start with live tiles, all apps, the navigation bar) |
+| `apps/` | `lumia-browser`, `lumia-phone`, `lumia-messaging`, `lumia-people` and `lumia-glance`: our own apps laid out like the phone's Edge, Phone, Messaging, People and Glance screen; `lumia-start`, the Windows Mobile shell (Start with live tiles, all apps, the navigation bar); Photos, Music, Office, Movies & TV, Mail, Calendar and YouTube |
 | `tools/appx.py` | Lists and unpacks an app package (`.appx`, `.appxbundle`): the main package, en-US and one scale |
 | `tools/pri.py` | Reads an app's resources (`resources.pri`, format `mrm_pri2`): every string in en-US, and the files inside it |
 | `tools/xbf.py` | Reads the string and type tables of compiled XAML (`.xbf` v2): a page's controls, names and styles |
@@ -79,6 +79,12 @@ an FFU had been applied to (`ffu.py` reads those too, read-only; every command b
 are unpacked to `H:\RM-1104-extracted\Apps\` (Microsoft.Windows.Photos, Microsoft.Music,
 Microsoft.Office.Word, .Excel and .PowerPoint). Only facts were taken from them: layouts, sizes, colours and short
 labels. None of their files is used.
+
+Four more came as packages in the user's `winapps` folder (2026-12-28): Groove Music 10.18052.11112.0, Movies & TV
+10.18041.14612.0, Mail and Calendar 16006.10325.20107.0 (appxbundles), and "YouTube Unofficial", which is myTube
+2.3.5.0 by Ryken Studio (an appx). Their ARM packages are unpacked to `H:\winapps-extracted\` (Groove, MoviesTV,
+MailCalendar, myTube; the readers' dumps in `re-*` beside them); nothing in them is run, and the same rule holds:
+facts only. This Groove Music is newer than the FFU's 3.6.13312.0 (2015), so Music now follows it.
 
 ## On-screen keyboard (`keyboard/`)
 
@@ -480,19 +486,26 @@ the battery). There is no Microsoft font, picture or code.
 | Phone | MetroCount | Missed calls since Phone was last opened from Start (`lumia-phone`'s call history) |
 | Messaging | MetroCount, Flip | Unread messages; on medium and wide tiles the newest one slides up now and then |
 | People | People | A mosaic of your contacts' initials, one changing every 3 s |
-| Calendar (KOrganizer, Kalendar, or the clock settings) | Calendar | Today's day and date |
+| Calendar (`lumia-calendar`, KOrganizer, Kalendar, or the clock settings) | Calendar | Today's day and date; on medium and larger tiles, the next event from `lumia-calendar` (its title, place and time) |
+| Mail (`lumia-mail`) | MetroCount, Flip | Unread mail in the inboxes; on medium and wide tiles the newest unread one (sender and subject) slides up now and then |
 | Photos (`lumia-photos`, or Gwenview) | Cycle | The newest pictures in `~/Pictures`, one after another |
 | Browser (`lumia-browser`) | Flip | The last page you visited (title and site) |
 | Desktop | | Shows the Plasma desktop |
 
 - **Default layout.** The first start maps the FFU's layout to the apps here and leaves out what isn't installed:
   - Phone, Messaging, Terminal and Files small;
-  - Calendar, Mail (or Glance), People medium;
+  - Calendar (`lumia-calendar`), Mail (`lumia-mail`, or Glance), People medium;
   - Desktop wide, where Cortana was;
-  - Browser, Photos (`lumia-photos`), Store (pamac), Music (`lumia-music`), Video (Firefox) and Settings medium;
+  - Browser, Photos (`lumia-photos`), Store (pamac), Music (`lumia-music`), Video (`lumia-video`) and Settings
+    medium;
   - Calculator, Documents (`lumia-word`), Kate, Presentations (`lumia-powerpoint`) and Spreadsheets
     (`lumia-excel`) small. Where these apps aren't installed, Okular and Spectacle take the Word and PowerPoint
     places, as before.
+- **New apps take their places once.** When one of our apps for a place in that layout is installed after the
+  layout was saved (Calendar, Mail and Video came on 2026-12-28), the tile that stood in for it becomes that app,
+  keeping its size and place: the clock settings for Calendar, Glance for Mail. It happens once (`tiles.json`
+  keeps an `adopted` list). Nothing is added: a place with no stand-in pinned stays empty (pin Calendar or Movies &
+  TV from All apps), and Firefox, which stood in for Video before, stays Firefox.
 
 **Startup.** Start settings > Startup > "Start screen when the phone starts" (on by default) says whether the phone
 starts on Start or on Plasma's desktop; it takes effect at the next start. With it off, "Start screen" in
@@ -664,8 +677,8 @@ OneDrive, editing, sharing, people tagging and the camera roll's cloud parts.
 
 ## Music (`apps/music/`)
 
-`lumia-music` plays the songs in `~/Music` (MP3, FLAC, Ogg, Opus, M4A, WAV and more), laid out like Windows 10
-Mobile's Groove Music.
+`lumia-music` plays the songs in `~/Music` (MP3, FLAC, Ogg, Opus, M4A, WAV and more). It is laid out like Groove
+Music 10.18 (2018) for Windows 10 Mobile, the newest Groove for the phone; the FFU has 3.6 (2015).
 
 **How it works.**
 - The tags are read with `ffprobe`, once per file, and kept in `~/.local/share/lumia-music/library.json`.
@@ -673,25 +686,43 @@ Mobile's Groove Music.
   falls back to no sound, so the app works before the phone has a sound card.
 - Album art: a `cover.jpg` or `folder.jpg` beside the songs, otherwise the picture inside the file (written out by
   ffmpeg to `~/.cache/lumia-music/art/`).
-- The play queue, shuffle, repeat and the place in the song are kept for the next start.
+- The play queue, shuffle, repeat, the place in the song, the equalizer and the Mode are kept in `state.json`; the
+  playlists in `playlists.json`; Recent plays in `recent.json` (all in `~/.local/share/lumia-music/`).
+- The equalizer is ffmpeg's `equalizer` filter in mpv, one per band (80, 300, 1000, 3500 and 10000 Hz, -6 to +6 dB).
+  The band centres and the presets' gains are ours.
 
 **Pages.**
-- **The menu** (top left) opens the navigation pane: Search, Albums, Artists, Songs, Now playing, and Settings.
-- **Albums, Artists and Songs:**
-  - the sort (A to Z, Date added, Artist, Album) shows under the title; a tap changes it;
-  - Shuffle all;
+- **The menu** (top left, or a swipe in from the left edge) opens the navigation pane: My music, Recent plays, Now
+  playing, then Playlists with a "+" (New playlist) and the playlists under it, and Settings at the bottom.
+  **Search** is the button at the top right.
+- **My music:** Songs, Artists and Albums along the top.
+  - "Sort by:" (A to Z, Date added, Artist, Album; Albums also Release year); a tap changes it;
+  - Shuffle all (N);
   - A to Z lists have letter headings, and a tap on one shows the letters to jump to.
-- **An album:** its art, "by" the artist, Play, Shuffle, Add to Now playing, and its tracks. **An artist:** their
+- **An album:** its art, "by" the artist, Play, Shuffle, Add to, and its tracks. **An artist:** Play, Shuffle, their
   albums and songs.
-- **Now playing:** the album art filling the page, the title, the artist, the seek bar, and Previous, Play/Pause,
-  Next, Repeat (off, all, one) and Shuffle. The chevron slides up the play queue.
-- **The bar at the bottom**, while a song plays, shows its art, title and artist, Play/Pause and Next. A tap opens
-  Now playing.
-- **A long press** on a song: Play, Add to Now playing, See album, See artist.
+- **Recent plays:** the albums, artists and playlists played lately, newest first. A long press: Play, Remove from
+  Recent.
+- **Playlists:** New playlist, then the playlists. **A playlist:** Play, Shuffle, Rename, Delete, and its songs.
+- **Now playing:** the album art behind, darkened, and the art at 240 px in the middle; the title, the artist and
+  album, the seek bar, and Previous, Play/Pause, Next, Shuffle, Repeat (off, all, one) and More (Save as a
+  playlist, Clear Now playing, Show album, Show artist). The chevron shows the list: the art moves to the top left
+  at 78 px and the songs fill the page.
+- **The bar at the bottom**, while a song plays: the title and artist, Previous, Play/Pause, Next and "...", and the
+  song's progress under them. A tap opens Now playing.
+- **A long press** on a song: Play, Play next, Add to (Now playing, New playlist or a playlist; a song already in
+  the playlist asks first), Show album, Show artist; in a playlist also Delete from playlist; in Now playing's list
+  also Remove.
+- **Settings:** Music on this phone (Look again), Playback: Equalizer (Presets: Flat, Treble boost, Bass boost,
+  Headphones, Laptop, Portable speakers, Home stereo, TV, Car, Custom; five sliders, LOW to HIGH), Mode (Light,
+  Dark, Use system setting) and About.
 
-**From the FFU:** Music.UI's compiled XAML gave the pane's items and their order, the list rows, the jump grid, the
-Now playing page and its transport (sizes, colours, the "on" disc of Repeat and Shuffle), the bar's colours, the
-menus and the empty-state texts. Left out: Groove Music Pass, radio, OneDrive, playlists and Store links.
+**From the package:** Groove Music 10.18 (Microsoft.ZuneMusic, ARM) gave, from its compiled XAML, its strings and
+its code: the pane's items and their order (built in code), My music's top nav, the Now playing layouts (the 240 px
+and 78 px art, the transport's order, the More button), the bar, Recent plays, the playlist pages and dialogs, the
+equalizer's presets and bands, the menus, the empty-state texts, colours and sizes. The first version followed
+3.6 from the FFU (Albums, Artists and Songs in the pane, no playlists). Left out: Groove Music Pass, the Store,
+OneDrive, radio, the Spotify link, Downloads, Edit info and the blur (our Qt has none here).
 
 ## Documents, Spreadsheets and Presentations (`apps/office/`)
 
@@ -750,9 +781,241 @@ The app names are plain words; the program names say which file types they open.
 
 - `--selftest` (each program) tests the logic without Qt, and the build runs it:
   - Photos: EXIF dates and orientation, the 2-byte rotate, the justified rows, months, folders, the wastebasket;
-  - Music: tags from ffprobe's output, sorting, albums and artists, the queue with shuffle and repeat;
+  - Music: tags from ffprobe's output, sorting, albums and artists, the queue with shuffle and repeat, playlists,
+    Recent plays and the equalizer's filter;
   - Office: Word, Excel and PowerPoint files made, edited, saved and read back. That covers formulas, shared
     formulas, a sheet rename that updates references, and lists and styles in Word.
 - `--test-run` goes through every page on made-up files in a temporary folder, saving a screenshot of each on an
   `apps.flag` boot: pictures drawn with Qt; songs, which are 8-second tones made by ffmpeg and played silently; and a
   .docx, .xlsx and .pptx. `--demo` opens the same files to try by hand.
+
+## Movies & TV (`apps/video/`)
+
+`lumia-video` plays your own videos (MP4, MKV, MOV, AVI, WMV, WebM, 3GP, MPEG and the other types Movies & TV
+opens), laid out like Windows 10 Mobile's Movies & TV.
+
+**How it works.**
+- It looks in `~/Videos` first, then the camera folders that exist (`~/DCIM`, `~/Pictures/Camera Roll`). Settings,
+  "Choose where we look for videos", adds or removes folders. Videos on a memory card or USB stick (`/run/media/USER/`)
+  show under Removable storage.
+- Each file's length and size are read with `ffprobe` once and kept in `~/.local/share/lumia-video/library.json`.
+  Thumbnails are made by ffmpeg, one at a time, into `~/.cache/lumia-video/thumbs/`.
+- One `mpv` plays the video, driven over its JSON socket. It draws into a window of the app's own, placed over the
+  video's part of the player page (`--wid`). The page's controls sit outside that part, so the video and the controls
+  never cover each other. It tries the GPU first (`--vo=gpu`), then plain X11; there's no hardware decoding.
+  Sound tries PipeWire, then PulseAudio, then ALSA, then none.
+- The place in each video is kept. A video stopped part way asks "Resume" or "Restart" next time; a place under
+  10 s, or in the last 10 s, starts from the top.
+- Delete moves the file to the Trash, where Dolphin can bring it back.
+
+**Pages.**
+- **Personal:** two sections, Videos and Removable storage.
+  - "Sort by:" Date added, A to Z or Most recent (last watched).
+  - The breadcrumb ("All folders" > folder > ...) goes back up. A tap on "All folders" switches to "All videos",
+    every video in one list.
+  - Folders come first, as tiles: up to four of their thumbnails, the name and "N items". Then the videos, two to
+    a row: the thumbnail with the watched part along its bottom, the title and the length.
+  - A long press on a video: Play, Delete.
+- **Search** (top right) finds videos by name.
+- **The player** is full screen. It has the title on top and, at the bottom, the seek bar with the times. Under that:
+  - left: Volume (mute and a slider) and "Subtitles and audio" (the file's subtitle and audio tracks);
+  - centre: Skip back 10 s, Play/Pause, Skip forward 30 s;
+  - right: "..." with Zoom to fill, Repeat and Autoplay (the next video in the list).
+  A tap on the video shows or hides the controls; they hide on their own after 5 s. In landscape the video fills
+  the screen while the controls are hidden.
+
+**From the package** (Movies & TV 10.18041.14612.0, W10M ARM, from `winapps`): its compiled XAML and resource strings
+gave the top navigation (48 px, the 24 px title over a 4 px accent pipe), the Personal sections, the sort names, the
+breadcrumb, the folder and video tiles (collage, grey #626262 name box, 6 px progress bar), and the player's layout:
+control panel at least 120 px with no background, the 30 px seek bar in the accent's lighter shade, the buttons and
+the More options. It also gave the Resume/Restart choice, the error and empty-state texts, and the delete dialog.
+Left out: Explore, Purchased and the Store, downloads, the account, Cast, picture in picture, 360° video, editing,
+media servers and the cloud filter.
+
+## Mail (`apps/mail/`)
+
+`lumia-mail` reads and sends email over IMAP and SMTP, laid out like Windows 10 Mobile's Outlook Mail. It opens
+`mailto:` links (`lumia-mail.desktop` handles `x-scheme-handler/mailto`).
+
+**Accounts.**
+- Add an account offers Outlook.com, Google, Yahoo! Mail, iCloud, Other account and Advanced setup. The first four fill
+  in their servers; Other account guesses `imap.DOMAIN` and `smtp.DOMAIN`. Advanced setup asks for everything: user
+  name, incoming server (`host:port`), outgoing server, whether sending needs a sign-in (the same one or its own),
+  and SSL for each. The app signs in to both servers before it keeps the account, then shows "All done!".
+- Passwords: an app password for Google, Yahoo! and iCloud (their hint says so). Outlook.com may refuse plain
+  passwords now that Microsoft wants OAuth, which this app doesn't do.
+- Where passwords go: the desktop's wallet over the Secret Service (`secret-tool`, which KWallet serves) when its
+  default collection is already unlocked, so nothing pops up. Otherwise `~/.local/share/lumia-mail/secrets.json`,
+  readable only by you (0600). Settings > Manage accounts > the account says which one it used.
+- Each account's settings: its name, the name to send with, a new password, "Change mailbox sync settings"
+  (download new content every 15 or 30 minutes, hourly, every 2 hours or manually; email from the last 3, 7, 14, 30
+  or 90 days or any time; notifications on or off), the servers, and Delete account.
+
+**Syncing.** Mail syncs every account when it opens, when you pull the list down, from the Sync button, and every N
+minutes while it is open. It keeps a copy in `~/.local/share/lumia-mail/cache.db` (SQLite): the list shows at once,
+and messages you've opened read offline. Each folder keeps its newest 200 messages within the sync window. Messages up to 300 KB come whole with the sync; bigger ones come when you
+open them. Changes (read, flag, move, delete) show at once and are then sent to the server; if the server says no,
+the folder syncs again. New mail in an inbox while the window isn't in front shows a notification (`notify-send`).
+
+**Pages.**
+- **The message list:** the menu button, the folder name in bold with the account's name, and All / Unread /
+  Flagged. Messages are grouped by date (Today, Yesterday, the weekday, Last week, ... Older). Each row has the
+  sender's picture or initials, the sender, the time, the subject with paperclip and flag marks, and a line of
+  preview. Unread messages have an accent bar and their subject in the accent colour; drafts say [Draft] in red.
+  - Swipe right to flag and left to delete (Settings > Message list changes both, or turns swiping off).
+  - A long press: Mark as read/unread, Set/Clear flag, Archive, Move, Delete.
+  - The bar: New mail, Select, Sync, Search. "..." adds Mark all as read and Settings. Select puts check boxes on
+    the rows; the bar then has Delete, Archive, Flag and Mark as read, and "..." adds Mark as unread, Clear flag,
+    Move, Move to Junk and Select all.
+  - Search finds the words in the sender, recipients, subject and preview of the folder, or of all
+    folders, among the messages kept on the phone.
+- **The menu pane** slides in from the left: the accounts with their unread counts, New mail, the folders (Inbox,
+  Drafts, Sent Items, Archive, Junk Email, Deleted Items), More for every other folder, and at the bottom Switch to
+  Calendar, People and Settings.
+- **A message:** the subject, the sender's picture, name, time, To and Cc, the attachments (a tap opens one, a
+  long press offers Open and Save to `~/Downloads`), then the message.
+  - The bar: Reply, Reply all, Forward, Delete. "..." adds Archive, Move, Set/Clear flag, Mark as unread, Move to
+    Junk (Not junk in Junk) and Download pictures.
+  - HTML is shown by Qt WebEngine with JavaScript off, plugins off and a content policy that blocks anything from
+    the internet. "Pictures from the internet weren't downloaded" has a Download button; Settings > Reading pane >
+    "Automatically download external images" turns that on for every message (off by default, unlike Windows 10
+    Mail, so senders can't see when you read). Pictures sent inside the message always show. A tap on a link opens
+    the browser; a `mailto:` link opens a new message.
+- **New mail, Reply and Forward:** From (a tap picks another account), To with suggestions from your contacts
+  (People's vCards, `~/.local/share/kpeoplevcard`), "Cc & Bcc", Subject and the text. Replies quote the message under a line with
+  From/Sent/To/Cc/Subject; their subjects start "RE: " or "FW: ". The bar has Attach (a file from Documents,
+  Downloads, Pictures and the like), Discard and Send; "..." adds Save draft. Going back with something written saves
+  it to Drafts. A tap on a draft in the list opens it for writing. Mail is sent as plain text; the default
+  signature is "Sent from my Lumia 950" (Settings > Signature).
+- **Settings:** Manage accounts, Message list (swipe actions, preview text, sender pictures), Reading pane
+  (auto-open the next message after a delete, don't mark as read, external content), Signature, Notifications and
+  About.
+
+Start's Mail tile reads `~/.local/share/lumia-mail/unread.json`:
+`{"unread": N, "account": "first account's address", "newest": {"from", "subject", "time"} or null, "updated": T}`.
+Mail rewrites it after each sync and each change to read state (a temporary file, then a rename).
+
+**From the package:** Mail and Calendar 16006.10325.20107.0 (ARM). Its compiled XAML pages in `resources.pri`
+gave the list header (menu button, bold folder name, account name, the filter), the list rows and date headers
+(their margins), the navigation pane (its parts, its 0.37 s slide-in and 0.167 s slide-out), the folder rows (a
+48 px icon column, a 4 px selection bar), the reading pane's header and attachments, the compose page's addressing
+and Discard/Send, the account pages (the simple and the advanced sign-in, "All done!", account settings, sync
+settings) and the settings pages. Its strings came from `hxoutlookintl.dll`; the splash colour (#0078D7) came
+from the manifest. Left out: Exchange/ActiveSync and Office 365, OAuth sign-in, POP3, Focused/Other, conversations
+(threads), rich-text writing, @mentions, the calendar inside Mail, and the Outlook services.
+
+## Calendar (`apps/calendar/`)
+
+`lumia-calendar` keeps your events, laid out like the Calendar half of Windows 10 Mobile's "Mail and Calendar"
+(the Outlook UAP app, 16006.10325.20107.0, from the winapps packages).
+
+**How it works.**
+- Each calendar on the phone is one `.ics` file in `~/.local/share/lumia-calendar/calendars/`. `cal_lib.py` reads
+  and writes them itself: RFC 5545 events with DTSTART, DTEND or DURATION, all-day dates, time zones (TZID, with
+  Windows zone names mapped), RRULE (FREQ DAILY/WEEKLY/MONTHLY/YEARLY with INTERVAL, COUNT, UNTIL, BYDAY with
+  "the first Monday", BYMONTHDAY, BYMONTH, BYSETPOS), EXDATE, and RECURRENCE-ID for one changed occurrence. Lines it
+  doesn't know are kept as they were.
+- Subscribed calendars come from an iCal address (https or webcal), for example Google Calendar's "Secret address
+  in iCal format" or an Outlook.com calendar published as ICS. They are read-only copies in `subscriptions/`,
+  downloaded when the app opens and every 3 hours while it runs.
+- `calendars.json` keeps each calendar's name, colour and check box. `settings.json` keeps the view, the first day
+  of the week, week numbers, working hours and the reminder new events get.
+- `upcoming.json` holds the next events for Start's Calendar tile:
+  `{"updated": <unix seconds>, "events": [{"title", "location", "start", "end", "allDay", "color"}]}`, the
+  occurrences that end after now and start within 7 days, from checked calendars, at most 8, sorted by start
+  (all-day events start and end at local midnight). It is written (temp file + rename) on every change and at every
+  start and refresh.
+- **Reminders.** `lumia-calendar --remind` shows them with `notify-send` at the reminder time, also when Calendar is
+  closed. It starts at login (`/etc/xdg/autostart/lumia-calendar-remind.desktop`) and from the app when it isn't
+  running; only one runs (a lock file). It also keeps `upcoming.json` current and, while the app is closed,
+  refreshes subscriptions every 12 hours. Fired reminders are kept in `reminders-fired.json`, so none shows twice.
+- Opening an `.ics` file with Calendar shows its events and asks which calendar to add them to.
+
+**Pages.**
+- **The header:** the menu, the month (tap: a small month to pick a day from, with a dot under days with events),
+  back and forward, and the view button: Agenda, Day, 3 days, Week, Month, Year.
+- **Agenda:** each day with events under its name, today always; each event with its time, its length, its
+  calendar's colour bar, its title and place.
+- **Day and 3 days:** the hours, the all-day row, the events as blocks side by side when they overlap, the hours
+  outside working hours shaded, and the time now as a line. A tap on an empty hour starts an event there; a sideways
+  swipe goes on.
+- **Week:** the seven days in two columns, with a small month in the eighth box. **Month:** six weeks with the first
+  events of each day, and the chosen day's list below. **Year:** twelve small months.
+- **The menu** (top left): New event, the calendars with check boxes in their colours (hold one for its colour,
+  Rename, Refresh and Remove), Add calendars, and Mail, People and Settings.
+- **An event:** title, time, how it repeats, place, reminder, calendar and notes; Edit and Delete. A repeating event
+  asks "Just this one" or "The whole series".
+- **New and edit:** Event name, the calendar, Location, Start, End, All day, Repeat (Daily, Every weekday, Weekly
+  on chosen days, Monthly or Yearly on a day or on "the first Monday", until a date or a number of times),
+  Reminder and Notes. Back with changes asks "Discard changes?".
+- Search, Settings, and the keys from the phone's app: Ctrl+N new event, Ctrl+Alt+1 to 4 Day, 3 days, Week, Month,
+  Ctrl+G the small month, Ctrl+E search.
+
+**From the package:** the compiled XAML in its `resources.pri`, read with `tools/pri.py` and `tools/xbf.py`, gave
+the header's parts, the small month and its dots, the agenda's day and event rows, the portrait week with its small
+month, the month grid with week numbers, the year view, the navigation pane with its colour check boxes and the
+calendar menu's colour grid, the event page, the edit page with its repeat section, the settings, the type sizes
+(10, 13, 15, 18, 21, 28) and the keys. The splash colour is the manifest's `#0078D7`. Its strings are kept
+compressed, so the words are ours. Left out: accounts (Outlook, Exchange, Google sync), meeting invitations and
+attendees, the People pivot, sharing, interesting calendars, weather, other calendar systems and printing.
+
+## YouTube (`apps/youtube/`)
+
+`lumia-youtube` shows YouTube laid out like myTube, Ryken Studio's YouTube app for Windows 10 Mobile. The
+videos, lists and player are YouTube's own mobile site (m.youtube.com) in Qt WebEngine. On Start and in the menu it
+is "YouTube", the name myTube's tile had.
+
+**How it works.**
+- One web view with its own profile in `~/.local/share/lumia-youtube/profile` (cache in `~/.cache/lumia-youtube`),
+  so the Google sign-in is kept, as in Browser. It says it is an Android phone, so YouTube sends its mobile site.
+- Links to other sites open in the browser. YouTube links given to `lumia-youtube` (youtube.com, youtu.be,
+  `vnd.youtube:`) open in it; other words are searched. A second start hands them to the running app.
+- **Background play** (Settings > Playback > "Continue playing when you leave the app", on by default): a page script
+  keeps the Page Visibility API at "visible", so YouTube's site does not pause when the app is minimized or the
+  screen goes off.
+- No API key, no YouTube data is fetched by the app itself, and nothing is downloaded.
+
+**Pages.**
+- **The top bar**, in the colour scheme's top bar colour (the accent colour by default): Back (Linux has no back
+  key), Home, the page's title in capitals, Search ("Search away!"), the account picture and "...". On Home the pivot
+  sits in the same band: **Watch this** (YouTube's Home), **Subscriptions** and **Account**.
+- **Account:** Sign in (Google's sign-in page), or Add account and Sign out; then Favorites, Liked, Watch later,
+  Playlists, History and Subscribed to (YouTube's own pages), Settings and About.
+- **"...":** Refresh, Copy link, Add to favorites, Open in browser, Favorites, Settings, About.
+- **Favorites:** videos kept by the app (`favorites.json`); a hold removes one.
+- **Settings:**
+  - General: "Show YouTube's own bars" (off: YouTube's top bar and tab bar are hidden under the app's bar),
+    "Clear cookies and site data" (at the next start);
+  - Theme: Background (System, Light, Dark; YouTube's pages follow from the next start) and myTube's colour schemes
+    (Default, Classic 1.0, Classic 2.0, Classic 2.0 (accent), Monotone, True Black/White);
+  - Playback: background play.
+
+**From the app:** myTube's compiled XAML (in its `resources.pri`) gave the top bar and its buttons, the 48 px header
+row and the 44 px pivot row with their type sizes and opacities, the Account menu's rows, the settings and their
+labels, and every colour scheme's colours. Left out: myTube's own player and quality picker, downloads, upload,
+Rooms, casting, the categories list, live tiles, TV and Xbox mode, and its donation pages. YouTube removed its
+Trending page in 2025, so "Watch this" is YouTube's Home.
+
+**Files and tests (Movies & TV, Mail, Calendar, YouTube).**
+
+| File | Goes to |
+|---|---|
+| `video/lumia-video`, `video/video_lib.py`, `video/qml/` | `/usr/local/lib/lumia-apps/video/`, with `/usr/local/bin/lumia-video` |
+| `mail/lumia-mail`, `mail/mail_lib.py`, `mail/qml/` | `/usr/local/lib/lumia-apps/mail/`, with `/usr/local/bin/lumia-mail` |
+| `calendar/lumia-calendar`, `calendar/cal_lib.py`, `calendar/qml/` | `/usr/local/lib/lumia-apps/calendar/`, with `/usr/local/bin/lumia-calendar` |
+| `youtube/lumia-youtube`, `youtube/qml/` | `/usr/local/lib/lumia-apps/youtube/`, with `/usr/local/bin/lumia-youtube` |
+| `system/lumia-video.desktop`, `lumia-mail.desktop`, `lumia-calendar.desktop`, `lumia-youtube.desktop` | `/usr/local/share/applications/` |
+| `system/lumia-calendar-remind.desktop` | `/etc/xdg/autostart/` (Calendar's reminders and Start's Calendar tile while the app is closed) |
+
+- `--selftest` (each program, run by the build) tests the logic without Qt: Movies & TV's library, sorting and
+  resume places; Mail's providers, message parsing and building, replies, the cache and a sync against a made-up
+  mailbox; Calendar's iCalendar reading and writing, repeats and time zones; YouTube's links, sections and flags.
+- `--test-run` goes through every page offline on an `apps.flag` boot: short clips made by ffmpeg for Movies & TV,
+  a made-up account and mailbox for Mail (no network), sample events for Calendar, and local stand-in pages for
+  YouTube (it loads nothing from YouTube). Nothing is written to the apps' real data in a test run.
+- On the phone (test boot facc6753, 2026-12-28) every test run passed with 0 QML warnings, Music's included.
+- **Accessibility is on for every Qt app** (the keyboard sets `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`), and Qt 5.15
+  then crashes when a control (Button, ItemDelegate...) is deleted while it is still inside a parent and its
+  visibility changes: the bridge asks the half-destroyed control for its role. Music hit it leaving the Equalizer
+  (a ComboBox's delegate model deleting its ItemDelegates in the closed popup; read from the core dump), so the
+  Equalizer's presets list draws plain items. Use plain items for ComboBox delegates in new pages too.

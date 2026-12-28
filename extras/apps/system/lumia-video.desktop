@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Movies & TV
+GenericName=Video Player
+Comment=The videos in ~/Videos and the camera's, laid out like Windows 10 Mobile's Movies & TV (mpv plays them)
+Exec=/usr/local/bin/lumia-video %F
+Icon=video-x-generic
+Terminal=false
+Categories=AudioVideo;Video;Player;Qt;
+MimeType=video/mp4;video/x-m4v;video/quicktime;video/x-matroska;video/webm;video/x-msvideo;video/avi;video/divx;video/x-ms-wmv;video/x-ms-asf;video/3gpp;video/3gpp2;video/mpeg;video/mp2t;
+StartupWMClass=lumia-video
+Keywords=video;videos;movies;tv;player;films;clips;

@@ -1,0 +1,656 @@
+#!/usr/bin/python3
+"""lumia-youtube: YouTube laid out like myTube, the YouTube app for Windows 10 Mobile (extras/apps; our own code).
+
+From myTube 2.3.5.0 by Ryken Studio (its .appx, read with extras/tools/pri.py, xbf.py and an XBF node dumper; the
+tile on the phone says "YouTube", the package's display name, with "myTube" as its description):
+- the top bar in the colour scheme's top bar colour (the accent colour by default): Home, the page's title in
+  capitals, Search ("Search away!"), the account picture; on Home the pivot sits in the same coloured band: Watch
+  this, Subscriptions, Account (15 px semibold, the ones not chosen at half opacity);
+- Account: the account (Sign in, Add account, Sign out), then rows with the icon in the accent colour: Favorites,
+  Liked, Watch later, Playlists, History, Subscribed to; Settings and About;
+- Settings: General, Theme (Background: System, Light or Dark; Color scheme: Default, Classic 1.0, Classic 2.0,
+  Classic 2.0 (accent), Monotone, True Black/White, with their colours) and Playback ("Continue playing when you
+  leave the app");
+- "..." menu items as myTube's video menu has them: Copy link, Watch later (here: Favorites), and the like.
+The videos, lists and player are YouTube's own mobile site (m.youtube.com) in Qt WebEngine, as myTube's "Use the
+official YouTube web player" setting did; no API key, nothing downloaded. Background play: a page script keeps the
+Page Visibility API at "visible" so the site does not pause when the app is minimized or the screen is off.
+
+Data: ~/.local/share/lumia-youtube (settings.json, favorites.json; profile/ is Chromium's cookies and site storage,
+so the Google sign-in is kept), ~/.cache/lumia-youtube (its cache).
+
+Usage: lumia-youtube [YouTube link | words to search]     (a second start opens it in the running app)
+       lumia-youtube --test-run | --selftest
+"""
+
+import faulthandler
+import json
+import os
+import re
+import shutil
+import sys
+import time
+from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for d in ('/usr/local/lib/lumia-apps', os.path.join(HERE, '..')):
+    if os.path.isfile(os.path.join(d, 'lumia_apps.py')):
+        sys.path.insert(0, d)
+        break
+import lumia_apps                       # noqa: E402
+
+APP = 'lumia-youtube'
+QML = os.path.join(HERE, 'qml', 'main.qml')
+if not os.path.isfile(QML):
+    QML = '/usr/local/lib/lumia-apps/youtube/qml/main.qml'
+
+SITE = 'https://m.youtube.com'
+# myTube's lists (MainPage's pivot, AccountMenu's rows) and the m.youtube.com page each one is here.
+SECTIONS = {
+    'home': ('Watch this', '/'),                         # MainPage "Watch this" (its trending list; YouTube's Home)
+    'subscriptions': ('Subscriptions', '/feed/subscriptions'),
+    'liked': ('Liked', '/playlist?list=LL'),
+    'watchlater': ('Watch later', '/playlist?list=WL'),
+    'playlists': ('Playlists', '/feed/library'),
+    'history': ('History', '/feed/history'),
+    'subscribedto': ('Subscribed to', '/feed/channels'),
+}
+# Hosts the app's own view keeps (YouTube, and Google's sign-in and its files); other links go to the browser.
+INSIDE = ('youtube.com', 'youtu.be', 'youtube-nocookie.com', 'ytimg.com', 'googlevideo.com', 'ggpht.com',
+          'gstatic.com', 'googleusercontent.com', 'googleapis.com', 'google.com', 'recaptcha.net')
+# --touch-events=enabled: pages see a touch device (lumia-browser found the phone reported none without it).
+# Background play: hidden pages keep their timers and priority (the page itself is kept "visible" by a script).
+CHROMIUM_FLAGS = ('--enable-features=OverlayScrollbar --enable-smooth-scrolling --touch-events=enabled '
+                  '--disable-background-timer-throttling --disable-renderer-backgrounding')
+FAVORITES_MAX = 500
+
+# Colour schemes, from myTube's ThemeResources.xbf: a Dark and a Light base, then each scheme's own and its Dark or
+# Light dictionary on top. 'accent' stands for the system accent colour. #AARRGGBB; a brush with Opacity 0.85 or
+# 0.9 has it in its alpha here.
+SCHEME_NAMES = [('default', 'Default'), ('classic', 'Classic 1.0'), ('classic2', 'Classic 2.0'),
+                ('classic2accent', 'Classic 2.0 (accent)'), ('monotone', 'Monotone'),
+                ('blackwhite', 'True Black/White')]
+BASE = {
+    'dark': {'accent': 'accent', 'topBar': 'accent', 'topBarFg': '#FFFFFFFF', 'topBarSecondary': '#FFC7C7C7',
+             'topBarBorder': '#00FFFFFF', 'page': '#FF111111', 'fg': '#FFEAEAEA', 'subtle': '#FFA8A8A8',
+             'pane': '#FF303030', 'appBar': '#FF212121', 'appBarFg': '#FFFFFFFF', 'separator': '#0AFFFFFF'},
+    'light': {'accent': 'accent', 'topBar': 'accent', 'topBarFg': '#FFFFFFFF', 'topBarSecondary': '#11000000',
+              'topBarBorder': '#00FFFFFF', 'page': '#FFEEEEEE', 'fg': '#FF252525', 'subtle': '#FF7C7C7C',
+              'pane': '#FFFBFBFB', 'appBar': '#FFF0F0F0', 'appBarFg': '#FF000000', 'separator': '#0A000000'},
+}
+SCHEMES = {
+    'default': {},
+    'classic': {'all': {'topBar': 'accent', 'topBarFg': '#FFFFFFFF'},
+                'light': {'page': '#FFFFFFFF', 'fg': '#FF000000', 'pane': '#FFF0F0F0'},
+                'dark': {'pane': '#FF1F1F1F', 'page': '#FF000000', 'fg': '#FFFFFFFF'}},
+    'classic2': {'dark': {'accent': '#FFF95F5F', 'appBarFg': '#FFF95F5F', 'topBarFg': '#FFF95F5F',
+                          'topBar': '#D9212121', 'topBarBorder': '#D9212121', 'page': '#FF151515',
+                          'fg': '#FFECECEC', 'pane': '#D92B2B2B'},
+                 'light': {'accent': '#FFD62727', 'appBarFg': '#FFD62727', 'topBarFg': '#FFD62727',
+                           'topBar': '#D9FFFFFF', 'topBarBorder': '#D9FFFFFF', 'page': '#FFEAEAEA',
+                           'fg': '#FF383838', 'pane': '#E6FFFFFF'}},
+    'classic2accent': {'base': 'classic2',
+                       'all': {'topBarFg': 'accent', 'appBarFg': 'accent', 'accent': 'accent'}},
+    'monotone': {'dark': {'accent': '#FF616161', 'topBarFg': '#FFD4D4D4', 'topBar': '#FF2B2B2B',
+                          'topBarBorder': '#FF2B2B2B'},
+                 'light': {'accent': '#FF515151', 'topBarFg': '#FF3C3C3C', 'topBar': '#FFE6E6E6',
+                           'topBarBorder': '#FFE6E6E6', 'page': '#FFF7F7F7', 'pane': '#FFE3E3E3'}},
+    'blackwhite': {'dark': {'topBar': '#00FFFFFF', 'topBarFg': '#FFC9C9C9', 'page': '#FF000000',
+                            'appBar': '#FF080808', 'pane': '#FF151515', 'topBarBorder': '#FF272727'},
+                   'light': {'topBar': '#00FFFFFF', 'topBarFg': '#FF5B5B5B', 'page': '#FFFFFFFF',
+                             'appBar': '#FFE2E2E2', 'pane': '#FFE0E0E0', 'topBarBorder': '#FFAEAEAE'}},
+}
+
+TEST_STEPS = [('home', 4000), ('minimize', 6000), ('subscriptions', 2500), ('account', 1500), ('search', 1500),
+              ('section', 2500), ('menu', 1200), ('favorites', 1500), ('settings', 1500),
+              ('settings-theme', 1500), ('settings-playback', 1500), ('scheme', 2000), ('about', 1200),
+              ('main', 1500)]
+
+
+def scheme_colors(name, dark, accent):
+    """The colours of scheme NAME (Dark or Light), with ACCENT ('#rrggbb') for the system accent colour."""
+    mode = 'dark' if dark else 'light'
+    out = dict(BASE[mode])
+    chain, s = [], SCHEMES.get(name, SCHEMES['default'])
+    while s is not None:
+        chain.insert(0, s)
+        s = SCHEMES.get(s['base']) if s.get('base') else None
+    for s in chain:
+        out.update(s.get('all', {}))
+        out.update(s.get(mode, {}))
+    acc = accent if re.fullmatch(r'#[0-9a-fA-F]{6}', accent or '') else '#0078d7'
+    acc = '#FF' + acc[1:].upper()
+    return {k: (acc if v == 'accent' else v) for k, v in out.items()}
+
+
+def host_of(url):
+    try:
+        return (urlsplit(url).hostname or '').lower()
+    except ValueError:
+        return ''
+
+
+def on_host(host, names):
+    return any(host == n or host.endswith('.' + n) for n in names)
+
+
+def is_youtube(url):
+    return on_host(host_of(url), ('youtube.com', 'youtu.be', 'youtube-nocookie.com'))
+
+
+def keep_inside(url):
+    """True if the app's view opens URL itself: YouTube, Google's sign-in (any google.TLD) and the files they use,
+    and the page kinds that have no host (data:, about:, blob:)."""
+    try:
+        s = urlsplit(url)
+    except ValueError:
+        return False
+    if s.scheme in ('data', 'about', 'blob', 'javascript'):
+        return True
+    if s.scheme not in ('http', 'https'):
+        return False
+    h = (s.hostname or '').lower()
+    if on_host(h, INSIDE):
+        return True
+    return bool(re.fullmatch(r'(?:[\w-]+\.)*google\.(?:com?\.)?[a-z]{2,3}', h))   # accounts.google.co.uk
+
+
+def video_id(url):
+    """The video's id in a YouTube watch, short, embed or youtu.be link, else ''."""
+    try:
+        s = urlsplit(url)
+    except ValueError:
+        return ''
+    h = (s.hostname or '').lower()
+    if on_host(h, ('youtu.be',)):
+        m = re.match(r'/([\w-]{6,})', s.path)
+        return m.group(1) if m else ''
+    if on_host(h, ('youtube.com', 'youtube-nocookie.com')):
+        if s.path == '/watch':
+            return dict(parse_qsl(s.query)).get('v', '')
+        m = re.match(r'/(?:shorts|embed|live|v)/([\w-]{6,})', s.path)
+        return m.group(1) if m else ''
+    return ''
+
+
+def open_target(arg):
+    """What a start's argument opens: ('page', m.youtube.com address), ('search', results address), ('external',
+    a link for the browser) or ('', '') for nothing."""
+    t = (arg or '').strip()
+    if not t:
+        return ('', '')
+    m = re.match(r'^vnd\.youtube:(?://)?([\w-]{6,})(?:[?&](.*))?$', t)
+    if m:
+        q = [('v', m.group(1))] + parse_qsl(m.group(2) or '')
+        return ('page', SITE + '/watch?' + urlencode(q))
+    if re.match(r'^[a-zA-Z][\w+.-]*://', t) or re.match(r'^(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/', t):
+        if '://' not in t:
+            t = 'https://' + t
+        try:
+            s = urlsplit(t)
+        except ValueError:
+            return ('search', search_url(t))
+        h = (s.hostname or '').lower()
+        if on_host(h, ('youtu.be',)):
+            vid = video_id(t)
+            q = [('v', vid)] + [kv for kv in parse_qsl(s.query) if kv[0] != 'v']
+            return ('page', SITE + '/watch?' + urlencode(q)) if vid else ('page', SITE + '/')
+        if on_host(h, ('youtube.com', 'youtube-nocookie.com')):
+            path = s.path or '/'
+            m = re.match(r'/embed/([\w-]{6,})', path)
+            if m:
+                q = [('v', m.group(1))] + [kv for kv in parse_qsl(s.query) if kv[0] != 'v']
+                return ('page', SITE + '/watch?' + urlencode(q))
+            return ('page', SITE + path + ('?' + s.query if s.query else '') + ('#' + s.fragment if s.fragment else ''))
+        if s.scheme in ('http', 'https'):
+            return ('external', t)
+    return ('search', search_url(t))
+
+
+def search_url(text):
+    return SITE + '/results?search_query=' + quote_plus((text or '').strip())
+
+
+def section_url(name):
+    return SITE + SECTIONS.get(name, SECTIONS['home'])[1]
+
+
+def page_kind(url):
+    """What the top bar shows for a YouTube page: (section key, '') for one of SECTIONS' pages, else ('', title):
+    Search, Video, Channel, Playlist, or '' (the bar keeps what it had)."""
+    if not is_youtube(url):
+        return ('', '')
+    s = urlsplit(url)
+    path = (s.path or '/').rstrip('/') or '/'
+    q = dict(parse_qsl(s.query))
+    for key, (_, target) in SECTIONS.items():
+        tp, _, tq = target.partition('?')
+        if path == (tp.rstrip('/') or '/') and all(q.get(k) == v for k, v in parse_qsl(tq)):
+            if key == 'home' and path == '/' and q:
+                break
+            return (key, '')
+    if path == '/results':
+        return ('', 'Search')
+    if path == '/watch' or re.match(r'/(?:shorts|live)/', path):
+        return ('', 'Video')
+    if path == '/playlist':
+        return ('', 'Playlist')
+    if re.match(r'/(?:@|channel/|c/|user/)', path):
+        return ('', 'Channel')
+    return ('', '')
+
+
+def page_for(url):
+    """The m.youtube.com page for a saved link (Favorites keep the www.youtube.com form)."""
+    kind, out = open_target(url)
+    return out if kind == 'page' else url
+
+
+def share_url(url):
+    """The link Copy link gives: www.youtube.com (a phone or a computer opens it), the same page."""
+    try:
+        s = urlsplit(url)
+    except ValueError:
+        return url
+    if on_host((s.hostname or '').lower(), ('youtube.com',)):
+        return 'https://www.youtube.com' + (s.path or '/') + ('?' + s.query if s.query else '')
+    return url
+
+
+def sign_in_url():
+    nxt = 'https://www.youtube.com/signin?' + urlencode([('action_handle_signin', 'true'), ('app', 'm'),
+                                                         ('next', SITE + '/')])
+    return 'https://accounts.google.com/ServiceLogin?' + urlencode([('service', 'youtube'), ('passive', 'true'),
+                                                                    ('continue', nxt)])
+
+
+def add_account_url():
+    return 'https://accounts.google.com/AddSession?' + urlencode([('service', 'youtube'), ('continue', sign_in_url())])
+
+
+def sign_out_url():
+    return 'https://accounts.google.com/Logout?' + urlencode([('service', 'youtube'), ('continue', SITE + '/')])
+
+
+def user_agent(default):
+    """Chromium's own user agent as an Android phone's (YouTube sends its mobile site; Google's sign-in accepts it,
+    as in lumia-browser)."""
+    chrome = re.search(r'Chrome/[\d.]+', default or '')
+    chrome = chrome.group(0) if chrome else 'Chrome/87.0.4280.144'
+    webkit = re.search(r'AppleWebKit/[\d.]+ \(KHTML, like Gecko\)', default or '')
+    webkit = webkit.group(0) if webkit else 'AppleWebKit/537.36 (KHTML, like Gecko)'
+    return 'Mozilla/5.0 (Linux; Android 10; Lumia 950) %s %s Mobile Safari/537.36' % (webkit, chrome)
+
+
+def system_dark(kdeglobals):
+    """Whether Plasma's colours are dark, from kdeglobals' text: the colour scheme's name, else the window colour."""
+    m = re.search(r'^ColorScheme\s*=\s*(.+)$', kdeglobals or '', re.M)
+    if m and 'dark' in m.group(1).lower():
+        return True
+    sec = re.search(r'^\[Colors:Window\]\s*$(.*?)(?=^\[|\Z)', kdeglobals or '', re.M | re.S)
+    if sec:
+        bg = re.search(r'^BackgroundNormal\s*=\s*(\d+),(\d+),(\d+)', sec.group(1), re.M)
+        if bg:
+            r, g, b = (int(x) for x in bg.groups())
+            return (max(r, g, b) + min(r, g, b)) / 2 < 128
+    if m:
+        return False
+    return True                         # Breeze Dark is the phone's default
+
+
+def chromium_flags(base, background, kdeglobals):
+    """The Chromium flags for this start: BASE, and --force-dark-mode when the app's background is dark, so
+    YouTube's pages (which follow the device's theme) are dark too. A change takes effect at the next start."""
+    dark = background == 'dark' or (background not in ('dark', 'light') and system_dark(kdeglobals))
+    return base + (' --force-dark-mode' if dark else '')
+
+
+def add_favorite(items, url, title, when=None):
+    """Favorites, newest first: URL (its share form) once, at most FAVORITES_MAX."""
+    url = share_url(url)
+    rest = [f for f in items if f.get('url') != url]
+    title = re.sub(r'\s*-\s*YouTube$', '', (title or '').strip()) or url
+    return ([{'url': url, 'title': title, 'id': video_id(url), 'time': when or time.time()}] + rest)[:FAVORITES_MAX]
+
+
+def selftest():
+    fails = []
+
+    def check(what, got, want):
+        if got != want:
+            fails.append('%s: got %r, want %r' % (what, got, want))
+    check('watch', open_target('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42'),
+          ('page', 'https://m.youtube.com/watch?v=dQw4w9WgXcQ&t=42'))
+    check('youtu.be', open_target('https://youtu.be/dQw4w9WgXcQ?t=42'),
+          ('page', 'https://m.youtube.com/watch?v=dQw4w9WgXcQ&t=42'))
+    check('youtu.be bare', open_target('youtu.be/abcdefghijk'), ('page', 'https://m.youtube.com/watch?v=abcdefghijk'))
+    check('shorts', open_target('https://youtube.com/shorts/abcdefghijk'),
+          ('page', 'https://m.youtube.com/shorts/abcdefghijk'))
+    check('embed', open_target('https://www.youtube-nocookie.com/embed/abcdefghijk?start=3'),
+          ('page', 'https://m.youtube.com/watch?v=abcdefghijk&start=3'))
+    check('channel', open_target('https://m.youtube.com/@kde'), ('page', 'https://m.youtube.com/@kde'))
+    check('vnd', open_target('vnd.youtube:abcdefghijk'), ('page', 'https://m.youtube.com/watch?v=abcdefghijk'))
+    check('vnd slashes', open_target('vnd.youtube://abcdefghijk'),
+          ('page', 'https://m.youtube.com/watch?v=abcdefghijk'))
+    check('external', open_target('https://kde.org/'), ('external', 'https://kde.org/'))
+    check('search', open_target('lumia 950 linux'), ('search', 'https://m.youtube.com/results?search_query=lumia+950+linux'))
+    check('search &', open_target('a&b'), ('search', 'https://m.youtube.com/results?search_query=a%26b'))
+    check('empty', open_target('  '), ('', ''))
+    check('id watch', video_id('https://m.youtube.com/watch?v=abcdefghijk&list=WL'), 'abcdefghijk')
+    check('id short', video_id('https://youtu.be/abcdefghijk'), 'abcdefghijk')
+    check('id none', video_id('https://m.youtube.com/feed/history'), '')
+    check('id other', video_id('https://example.org/watch?v=abcdefghijk'), '')
+    check('inside yt', keep_inside('https://m.youtube.com/feed/history'), True)
+    check('inside google', keep_inside('https://accounts.google.com/ServiceLogin'), True)
+    check('inside google cc', keep_inside('https://accounts.google.co.uk/x'), True)
+    check('inside consent', keep_inside('https://consent.youtube.com/m'), True)
+    check('inside data', keep_inside('data:text/html,x'), True)
+    check('outside', keep_inside('https://www.kde.org/'), False)
+    check('outside lookalike', keep_inside('https://notyoutube.com/'), False)
+    check('outside lookalike google', keep_inside('https://google.com.evil.example/'), False)
+    check('outside mailto', keep_inside('mailto:a@b'), False)
+    check('is yt', is_youtube('https://www.youtube.com/'), True)
+    check('section', section_url('watchlater'), 'https://m.youtube.com/playlist?list=WL')
+    check('section unknown', section_url('nope'), 'https://m.youtube.com/')
+    check('kind home', page_kind('https://m.youtube.com/'), ('home', ''))
+    check('kind home bare', page_kind('https://m.youtube.com'), ('home', ''))
+    check('kind subs', page_kind('https://m.youtube.com/feed/subscriptions'), ('subscriptions', ''))
+    check('kind wl', page_kind('https://m.youtube.com/playlist?list=WL'), ('watchlater', ''))
+    check('kind playlist', page_kind('https://m.youtube.com/playlist?list=PLx'), ('', 'Playlist'))
+    check('kind watch', page_kind('https://m.youtube.com/watch?v=abcdefghijk&list=WL'), ('', 'Video'))
+    check('kind search', page_kind('https://m.youtube.com/results?search_query=a'), ('', 'Search'))
+    check('kind channel', page_kind('https://m.youtube.com/@kde/videos'), ('', 'Channel'))
+    check('kind other', page_kind('https://m.youtube.com/feed/notifications'), ('', ''))
+    check('kind google', page_kind('https://accounts.google.com/x'), ('', ''))
+    check('page for', page_for('https://www.youtube.com/watch?v=abcdefghijk'),
+          'https://m.youtube.com/watch?v=abcdefghijk')
+    check('page for other', page_for('https://kde.org/'), 'https://kde.org/')
+    check('share', share_url('https://m.youtube.com/watch?v=abcdefghijk&t=5'),
+          'https://www.youtube.com/watch?v=abcdefghijk&t=5')
+    check('share other', share_url('https://kde.org/a'), 'https://kde.org/a')
+    si = sign_in_url()
+    check('sign in host', host_of(si), 'accounts.google.com')
+    check('sign in continue', 'continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue' in si,
+          True)
+    check('sign out', sign_out_url(),
+          'https://accounts.google.com/Logout?service=youtube&continue=https%3A%2F%2Fm.youtube.com%2F')
+    check('add account', add_account_url().startswith('https://accounts.google.com/AddSession?service=youtube&'), True)
+    qt = ('Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) QtWebEngine/5.15.12 '
+          'Chrome/87.0.4280.144 Safari/537.36')
+    check('ua', user_agent(qt), 'Mozilla/5.0 (Linux; Android 10; Lumia 950) AppleWebKit/537.36 (KHTML, like Gecko) '
+          'Chrome/87.0.4280.144 Mobile Safari/537.36')
+    d = scheme_colors('default', True, '#0078d7')
+    check('scheme default dark', (d['topBar'], d['page'], d['fg'], d['pane']),
+          ('#FF0078D7', '#FF111111', '#FFEAEAEA', '#FF303030'))
+    d = scheme_colors('default', False, '#e81123')
+    check('scheme default light', (d['topBar'], d['page'], d['appBarFg']), ('#FFE81123', '#FFEEEEEE', '#FF000000'))
+    d = scheme_colors('classic2accent', True, '#0078d7')
+    check('scheme classic2 accent', (d['topBar'], d['topBarFg'], d['accent'], d['page']),
+          ('#D9212121', '#FF0078D7', '#FF0078D7', '#FF151515'))
+    d = scheme_colors('classic2', False, '#0078d7')
+    check('scheme classic2 light', (d['accent'], d['topBar'], d['fg']), ('#FFD62727', '#D9FFFFFF', '#FF383838'))
+    d = scheme_colors('blackwhite', True, 'bad')
+    check('scheme bw', (d['topBar'], d['topBarBorder'], d['page'], d['accent']),
+          ('#00FFFFFF', '#FF272727', '#FF000000', '#FF0078D7'))
+    check('scheme unknown', scheme_colors('nope', True, '#0078d7'), scheme_colors('default', True, '#0078d7'))
+    check('schemes named', sorted(k for k, _ in SCHEME_NAMES), sorted(SCHEMES))
+    check('dark name', system_dark('[General]\nColorScheme=BreezeDark\n'), True)
+    check('light name', system_dark('[General]\nColorScheme=BreezeLight\n'), False)
+    check('dark colour', system_dark('[Colors:Window]\nBackgroundNormal=35,38,41\n[General]\nColorScheme=Mine\n'), True)
+    check('light colour', system_dark('[Colors:Window]\nBackgroundNormal=239,240,241\n'), False)
+    check('no kdeglobals', system_dark(''), True)
+    check('flags dark', chromium_flags('-x', 'dark', ''), '-x --force-dark-mode')
+    check('flags light', chromium_flags('-x', 'light', 'ColorScheme=BreezeDark'), '-x')
+    check('flags system', chromium_flags('-x', 'system', 'ColorScheme=BreezeLight'), '-x')
+    f = add_favorite([], 'https://m.youtube.com/watch?v=abcdefghijk', 'A song - YouTube', 10)
+    f = add_favorite(f, 'https://m.youtube.com/watch?v=bbbbbbbbbbb', 'B', 20)
+    f = add_favorite(f, 'https://www.youtube.com/watch?v=abcdefghijk', 'A song', 30)
+    check('favorites', [(x['id'], x['title']) for x in f], [('abcdefghijk', 'A song'), ('bbbbbbbbbbb', 'B')])
+    for x in fails:
+        print('selftest FAIL ' + x)
+    print('selftest: %d checks failed' % len(fails))
+    return 1 if fails else 0
+
+
+def clear_site_data_if_asked(d):
+    """Settings' "Clear cookies and site data" takes effect here, before Chromium opens them."""
+    mark = os.path.join(d, 'clear-site-data')
+    if os.path.exists(mark):
+        shutil.rmtree(os.path.join(d, 'profile'), ignore_errors=True)
+        try:
+            os.remove(mark)
+        except OSError:
+            pass
+        return True
+    return False
+
+
+def read_text(path):
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            return f.read()
+    except OSError:
+        return ''
+
+
+def make_backends(lumia, log, args):
+    from PyQt5.QtCore import QObject, QTimer, pyqtProperty, pyqtSignal, pyqtSlot
+
+    class YouTube(QObject):
+        favoritesChanged = pyqtSignal()
+        settingsChanged = pyqtSignal()
+        accountChanged = pyqtSignal()
+        openRequested = pyqtSignal(str, str)            # kind ('page', 'search', 'external'), address
+
+        def __init__(self):
+            super().__init__()
+            self.dir = lumia_apps.data_dir(APP)
+            test = lumia.testRun
+            # A test run keeps its settings and favorites in memory: it changes the scheme, and must not leave that.
+            self.settings_ = lumia_apps.JsonStore(None if test else os.path.join(self.dir, 'settings.json'), {})
+            self.fav = lumia_apps.JsonStore(None if test else os.path.join(self.dir, 'favorites.json'), [])
+            self.account_ = {'state': self.settings_.data.get('account', 'unknown'),
+                             'avatar': self.settings_.data.get('avatar', '')}
+            lumia.message.connect(self.on_message)
+            for a in args:
+                QTimer.singleShot(0, lambda a=a: self.open(a))
+
+        def open(self, text):
+            kind, url = open_target(text)
+            log('open: %s' % (kind or 'nothing'))
+            self.openRequested.emit(kind, url)
+
+        def on_message(self, text):
+            try:
+                got = json.loads(text)
+            except ValueError:
+                return
+            for a in got:
+                self.open(a)
+            if not got:
+                self.openRequested.emit('', '')
+
+        # ---- settings (settings.json; memory only in a test run)
+        @pyqtSlot(str, 'QVariant', result='QVariant')
+        def setting(self, key, default):
+            return self.settings_.data.get(key, default)
+
+        @pyqtSlot(str, 'QVariant')
+        def setSetting(self, key, value):
+            if self.settings_.data.get(key) != value:
+                self.settings_.data[key] = value
+                self.settings_.save()
+                log('setting %s: %s' % (key, value))
+                self.settingsChanged.emit()
+
+        @pyqtSlot(str, bool, str, result='QVariantMap')
+        def scheme(self, name, dark, accent):
+            return scheme_colors(name, dark, accent)
+
+        @pyqtProperty('QVariantList', constant=True)
+        def schemes(self):
+            return [{'key': k, 'name': n} for k, n in SCHEME_NAMES]
+
+        # ---- addresses
+        @pyqtSlot(str, result=str)
+        def sectionUrl(self, name):
+            return section_url(name)
+
+        @pyqtSlot(str, result=str)
+        def sectionTitle(self, name):
+            return SECTIONS.get(name, ('', ''))[0]
+
+        @pyqtSlot(str, result=str)
+        def searchUrl(self, text):
+            return search_url(text)
+
+        @pyqtSlot(str, result='QVariantList')
+        def pageKind(self, url):
+            return list(page_kind(url))
+
+        @pyqtSlot(str, result=str)
+        def pageFor(self, url):
+            return page_for(url)
+
+        @pyqtSlot(str, result=bool)
+        def keepInside(self, url):
+            return keep_inside(url)
+
+        @pyqtSlot(str, result=bool)
+        def isYouTube(self, url):
+            return is_youtube(url)
+
+        @pyqtSlot(str, result=str)
+        def shareUrl(self, url):
+            return share_url(url)
+
+        @pyqtSlot(str, result=str)
+        def videoId(self, url):
+            return video_id(url)
+
+        @pyqtSlot(str, result=str)
+        def userAgent(self, default):
+            return user_agent(default)
+
+        @pyqtSlot(str, result=str)
+        def chromiumVersion(self, ua):
+            m = re.search(r'Chrome/([\d.]+)', ua)
+            return m.group(1) if m else ''
+
+        @pyqtProperty(str, constant=True)
+        def signInUrl(self):
+            return sign_in_url()
+
+        @pyqtProperty(str, constant=True)
+        def addAccountUrl(self):
+            return add_account_url()
+
+        @pyqtProperty(str, constant=True)
+        def signOutUrl(self):
+            return sign_out_url()
+
+        # ---- the account, as the pages say (ytcfg LOGGED_IN and the top bar's picture)
+        @pyqtProperty('QVariantMap', notify=accountChanged)
+        def account(self):
+            return dict(self.account_)
+
+        @pyqtSlot(str)
+        def accountProbe(self, text):
+            try:
+                got = json.loads(text or '{}')
+            except ValueError:
+                return
+            if got.get('loggedIn') is None:
+                return
+            state = 'in' if got.get('loggedIn') else 'out'
+            avatar = got.get('avatar') or '' if state == 'in' else ''
+            if not re.match(r'^https://[\w.-]+\.(?:ggpht|googleusercontent|ytimg)\.com/', avatar):
+                avatar = self.account_.get('avatar', '') if state == 'in' else ''
+            if (state, avatar) != (self.account_['state'], self.account_['avatar']):
+                self.account_ = {'state': state, 'avatar': avatar}
+                log('account: signed %s%s' % (state, ', with a picture' if avatar else ''))
+                if not lumia.testRun:
+                    self.settings_.data['account'], self.settings_.data['avatar'] = state, avatar
+                    self.settings_.save()
+                self.accountChanged.emit()
+
+        # ---- favorites (myTube's Favorites list, kept here)
+        @pyqtProperty('QVariantList', notify=favoritesChanged)
+        def favorites(self):
+            out = []
+            for f in self.fav.data:
+                f = dict(f)
+                f['when'] = time.strftime('%d %b %Y', time.localtime(f.get('time', 0))).lstrip('0')
+                out.append(f)
+            return out
+
+        @pyqtSlot(str, result=bool)
+        def isFavorite(self, url):
+            u = share_url(url)
+            return any(f.get('url') == u for f in self.fav.data)
+
+        @pyqtSlot(str, str)
+        def addFavorite(self, url, title):
+            if url:
+                self.fav.data = add_favorite(self.fav.data, url, title)
+                self.fav.save()
+                self.favoritesChanged.emit()
+
+        @pyqtSlot(str)
+        def removeFavorite(self, url):
+            u = share_url(url)
+            self.fav.data = [f for f in self.fav.data if f.get('url') != u]
+            self.fav.save()
+            self.favoritesChanged.emit()
+
+        # ---- profile
+        @pyqtProperty(str, constant=True)
+        def profileDir(self):
+            return os.path.join(self.dir, 'profile')
+
+        @pyqtProperty(str, constant=True)
+        def cacheDir(self):
+            return os.path.expanduser('~/.cache/' + APP)
+
+        @pyqtSlot()
+        def clearSiteData(self):
+            if not lumia.testRun:
+                with open(os.path.join(self.dir, 'clear-site-data'), 'w') as f:
+                    f.write('asked %s\n' % time.ctime())
+            log('cookies and site data: cleared at the next start')
+
+        @pyqtProperty(bool, constant=True)
+        def forcedDark(self):
+            return '--force-dark-mode' in os.environ.get('QTWEBENGINE_CHROMIUM_FLAGS', '')
+
+    return {'youtube': YouTube()}
+
+
+def main(argv):
+    if '--selftest' in argv:
+        return selftest()
+    faulthandler.enable()                   # a crash prints the Python stack to stderr (the journal, the test log)
+    cfg = lumia_apps.config(APP)
+    test = '--test-run' in argv or os.environ.get('LUMIA_APPS_TEST_RUN') == '1'
+    try:
+        saved = {} if test else json.loads(read_text(os.path.join(lumia_apps.data_dir(APP), 'settings.json')) or '{}')
+    except ValueError:
+        saved = {}
+    flags = chromium_flags(CHROMIUM_FLAGS, saved.get('background', 'system'),
+                           read_text(os.path.expanduser('~/.config/kdeglobals')))
+    os.environ.setdefault('QTWEBENGINE_CHROMIUM_FLAGS', cfg.get('chromium_flags', flags))
+    try:            # Chromium's sandbox needs user namespaces (the kernel has them); without, run unsandboxed
+        with open('/proc/sys/user/max_user_namespaces') as f:
+            userns = int(f.read()) > 0
+    except (OSError, ValueError):
+        userns = False
+    if not userns or cfg.get('sandbox', 'on') == 'off':
+        os.environ['QTWEBENGINE_DISABLE_SANDBOX'] = '1'
+        print('%s: Chromium sandbox off (user namespaces: %s)' % (APP, userns), file=sys.stderr)
+    if not test and clear_site_data_if_asked(lumia_apps.data_dir(APP)):
+        print('%s: cookies and site data cleared' % APP, file=sys.stderr)
+    return lumia_apps.run(APP, QML, make_backends, TEST_STEPS, argv, webengine=True, icon='im-youtube')
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

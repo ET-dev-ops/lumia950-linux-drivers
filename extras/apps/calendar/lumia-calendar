@@ -1,0 +1,725 @@
+#!/usr/bin/python3
+"""lumia-calendar: the Calendar app, laid out like Windows 10 Mobile's Calendar (extras/apps; our own code).
+
+From the phone's own app (Mail and Calendar 16006.10325.20107.0, the Outlook UAP package; its compiled XAML read
+with extras/tools/pri.py and xbf.py, RE notes in extras/README.md):
+- the page (SmallCalendarPage): the header (CalendarHeader: the hamburger, the month as a large light label
+  that opens the mini month (MiniCalendar: previous/next month, the days with dots under busy days), the back and
+  forward arrows, the view button) over the view, and the command bar: New event, Today, and "..." for Search,
+  Refresh and Settings; Ctrl+N, Ctrl+Alt+1..4 (Day, 3 days, Week, Month), Ctrl+G and Ctrl+E as on the phone;
+- the views: Agenda (AgendaList: each day's label, then its events with the time column, the calendar's colour
+  bar and the subject), Day and 3 days (the time grid: hours, the all-day row, the current time line),
+  Week (ClassicPortraitWeek: the seven days in two columns and a mini month in the eighth cell), Month (six weeks
+  under the day-of-week header, the chosen day's events below) and Year (twelve mini months);
+- the navigation pane (CalendarListPane): New event, the calendars under their group (AccountHeader) with check
+  boxes in their colours (CalendarListItem), a hold for colours, Rename, Refresh and Remove
+  (CalendarListContextMenu), Add calendars, and Mail, People and Settings at the bottom;
+- an event (SmallItemDetailsView): the subject, the time with its repeat line, the location, the reminder, the
+  calendar; Edit and Delete; for a repeating event "Just this one" or "The whole series";
+- editing (SmallImmersiveItemEditPage, EditableCoreItemProperties, RepeatSection): Event name and the calendar
+  beside it, Location, Start and End date and time, All day, Repeat (Never, Daily, Every weekday, Weekly with its
+  days, Monthly and Yearly on a day or on "the first Monday", until a date), Reminder, Notes; "Discard changes?";
+- settings (CalendarSettings): First day of week, Week numbers, Working hours, the default reminder;
+- an .ics file opened with Calendar (IcsMultiEventDetails): its events and the calendar to add them to.
+The type sizes are the package's own (OfficeTextData: 10, 13, 15, 18, 21, 28); labels are our English for each
+string ID, as the package keeps its strings compressed. Left out: accounts (Outlook, Exchange, Google sync),
+meeting invitations and people, the interesting-calendars catalogue, weather, sharing, printing.
+
+Calendars: on the phone, one .ics file each in ~/.local/share/lumia-calendar/calendars/; subscribed ones (an
+https or webcal iCal address, e.g. Google's "secret address in iCal format" or an Outlook.com published
+calendar) are read-only copies in subscriptions/, refreshed when the app opens and every 3 hours while it runs.
+calendars.json keeps names, colours and check boxes; upcoming.json the next events for Start's Calendar tile.
+Reminders: `lumia-calendar --remind` (started at login by /etc/xdg/autostart/lumia-calendar-remind.desktop, and
+by the app when it isn't running) shows them with notify-send, keeps upcoming.json current while the app is
+closed, and refreshes subscriptions every 12 hours when the app is closed.
+--test-run and --demo use made-up events in memory: the real calendars are never touched.
+
+Usage: lumia-calendar [FILE.ics]
+       lumia-calendar --remind      the reminder runner (one per user; it quits when another is running)
+       lumia-calendar --test-run    open every page, save screenshots, quit (D:\\linux\\apps.flag boot)
+       lumia-calendar --selftest    the logic, without Qt
+"""
+
+import datetime as dt
+import fcntl
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for d in ('/usr/local/lib/lumia-apps', os.path.join(HERE, '..')):
+    if os.path.isfile(os.path.join(d, 'lumia_apps.py')):
+        sys.path.insert(0, d)
+        break
+sys.path.insert(0, HERE)
+import lumia_apps                       # noqa: E402
+import cal_lib as cl                    # noqa: E402
+
+APP = 'lumia-calendar'
+QML = os.path.join(HERE, 'qml', 'main.qml')
+if not os.path.isfile(QML):
+    QML = '/usr/local/lib/lumia-apps/calendar/qml/main.qml'
+
+TEST_STEPS = [('agenda', 2000), ('pane', 1200), ('calendar-menu', 1200), ('day', 1500), ('threeday', 1500),
+              ('week', 1500), ('month', 1500), ('year', 1500), ('minimonth', 1200), ('views', 1200),
+              ('event', 1500), ('scope', 1200), ('edit', 1500), ('repeat', 1200), ('date', 1200), ('time', 1200),
+              ('new', 1500), ('search', 1200), ('add-calendars', 1200), ('settings', 1200), ('import', 1500),
+              ('main', 1000)]
+REFRESH_EVERY_S = 3 * 3600              # subscriptions, while the app runs
+REMIND_REFRESH_S = 12 * 3600            # subscriptions, from the reminder runner while the app is closed
+FETCH_TIMEOUT_S = 30
+FETCH_MAX = 20 * 1024 * 1024
+
+
+# ---------------------------------------------------------------- no Qt: fetching, the reminder runner
+
+def fetch_ics(url):
+    """The text at iCal address URL (webcal:// is https://); raises ValueError with a message for the user."""
+    u = url.strip()
+    if u.lower().startswith('webcal://') or u.lower().startswith('webcals://'):
+        u = 'https://' + u.split('://', 1)[1]
+    if not u.lower().startswith(('https://', 'http://')):
+        raise ValueError('Use an address that starts with https:// or webcal://.')
+    req = urllib.request.Request(u, headers={'User-Agent': 'lumia-calendar/1.0', 'Accept': 'text/calendar, */*'})
+    try:
+        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as r:
+            data = r.read(FETCH_MAX + 1)
+    except urllib.error.HTTPError as e:
+        raise ValueError("The calendar couldn't be downloaded (HTTP %d)." % e.code)
+    except (urllib.error.URLError, OSError) as e:
+        raise ValueError("The calendar couldn't be downloaded (%s)." % getattr(e, 'reason', e))
+    if len(data) > FETCH_MAX:
+        raise ValueError('That calendar is too big (over 20 MB).')
+    for enc in ('utf-8', 'latin-1'):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return data.decode('utf-8', 'replace')
+
+
+def lock_path(root):
+    return os.path.join(root, 'remind.lock')
+
+
+def runner_alive(root):
+    """True when a reminder runner holds its lock."""
+    try:
+        f = open(lock_path(root), 'a')
+    except OSError:
+        return False
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return True
+    fcntl.flock(f, fcntl.LOCK_UN)
+    f.close()
+    return False
+
+
+def app_running():
+    """True when the app itself runs (its single-instance socket answers)."""
+    path = os.path.join(os.environ.get('TMPDIR') or '/tmp', '%s-%d' % (APP, os.getuid()))
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1)
+    try:
+        s.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def clock_text(t):
+    """'9:00 AM' (en_US) or '09:00'."""
+    d = dt.datetime.fromtimestamp(t)
+    lang = os.environ.get('LC_TIME') or os.environ.get('LC_ALL') or os.environ.get('LANG') or ''
+    if lang.startswith(('en_US', 'en_PH', 'en_CA', 'en_AU', 'en_IN')) or not lang or lang.startswith('C'):
+        return d.strftime('%I:%M %p').lstrip('0')
+    return d.strftime('%H:%M')
+
+
+def reminder_body(o, now):
+    """The notification's text: when (today / tomorrow / the date) and where."""
+    day = cl.local_date(o['start'])
+    today = cl.local_date(now)
+    when = 'All day' if o['allDay'] else '%s - %s' % (clock_text(o['start']), clock_text(o['end']))
+    if day != today:
+        when = ('Tomorrow, ' if day == today + cl.DAY else '%s %d, ' % (cl.DAY_NAMES[day.weekday()], day.day)) + when
+    return when + (', ' + o['location'] if o['location'] else '')
+
+
+def notify(o, now, log):
+    try:
+        subprocess.run(['notify-send', '-a', 'Calendar', '-i', 'view-calendar-day', '-u', 'normal',
+                        o['title'], reminder_body(o, now)], timeout=10,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        log('reminder: %s at %s' % (o['title'], time.strftime('%Y-%m-%d %H:%M', time.localtime(o['start']))))
+    except (OSError, subprocess.SubprocessError) as e:
+        log('reminder %s: notify-send failed: %s' % (o['title'], e))
+
+
+def load_fired(path, now):
+    try:
+        with open(path, encoding='utf-8') as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            return {k: v for k, v in d.items() if isinstance(v, (int, float)) and now - v < 3 * 86400}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_fired(path, fired):
+    tmp = path + '.new'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(fired, f)
+    os.replace(tmp, path)
+
+
+def refresh_subscriptions(store, log, older_than=0):
+    """Download each subscribed calendar (older than OLDER_THAN seconds); returns how many changed."""
+    n = 0
+    for c in list(store.calendars):
+        if c['kind'] != 'subscribed' or time.time() - c.get('refreshed', 0) < older_than:
+            continue
+        try:
+            text = fetch_ics(c['url'])
+            store.reload_if_changed()               # another writer (the app) may have changed calendars.json
+            if store.calendar(c['id']) is None:
+                continue
+            k = store.set_subscription_text(c['id'], text)
+            log('subscription %s: %d events' % (c['id'], k))
+            n += 1
+        except ValueError as e:
+            store.reload_if_changed()
+            if store.calendar(c['id']) is not None:
+                store.update_calendar(c['id'], error=str(e))
+            log('subscription %s: %s' % (c['id'], e))
+    return n
+
+
+def remind_main(log):
+    """The reminder runner: fire reminders, keep upcoming.json current, refresh old subscriptions."""
+    root = lumia_apps.data_dir(APP)
+    lockf = open(lock_path(root), 'a')
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log('remind: another runner is running')
+        return 0
+    store = cl.Store(root, log)
+    fired_path = os.path.join(root, 'reminders-fired.json')
+    now = time.time()
+    fired = load_fired(fired_path, now)
+    store.write_upcoming(now, force=True)
+    log('remind: running (%d calendars)' % len(store.calendars))
+    last_sub = 0
+    while True:
+        now = time.time()
+        try:
+            store.reload_if_changed()
+            due = store.due_reminders(now, fired)
+            for fk, o in due:
+                notify(o, now, log)
+                fired[fk] = now
+            if due:
+                fired = {k: v for k, v in fired.items() if now - v < 3 * 86400}
+                save_fired(fired_path, fired)
+            store.write_upcoming(now)
+            if now - last_sub > 3600:
+                last_sub = now
+                if not app_running() and refresh_subscriptions(store, log, REMIND_REFRESH_S):
+                    store.write_upcoming(time.time(), force=True)
+            nxt = store.next_reminder(now)
+        except Exception as e:      # a bad file must not end the runner
+            log('remind: %s: %s' % (type(e).__name__, e))
+            nxt = None
+        wait = 300 if nxt is None else max(5, min(300, nxt - time.time() + 1))
+        time.sleep(wait)
+
+
+def start_runner(log):
+    """Start the reminder runner in the background unless one runs."""
+    root = lumia_apps.data_dir(APP)
+    if runner_alive(root):
+        return False
+    try:
+        subprocess.Popen([sys.executable, os.path.realpath(__file__), '--remind'], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                         close_fds=True)
+        log('remind: runner started')
+        return True
+    except OSError as e:
+        log('remind: runner not started: %s' % e)
+        return False
+
+
+def sample_ics():
+    """A small .ics file's text, for the test run's Import page."""
+    t = cl.local_date(time.time()) + cl.DAY * 3
+    return '\r\n'.join([
+        'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//example//EN',
+        'BEGIN:VEVENT', 'UID:import-1@example', 'SUMMARY:Concert',
+        'DTSTART:%sT190000' % t.strftime('%Y%m%d'), 'DTEND:%sT220000' % t.strftime('%Y%m%d'),
+        'LOCATION:Showgrounds', 'END:VEVENT',
+        'BEGIN:VEVENT', 'UID:import-2@example', 'SUMMARY:Book fair',
+        'DTSTART;VALUE=DATE:%s' % (t + cl.DAY).strftime('%Y%m%d'), 'END:VEVENT',
+        'END:VCALENDAR', ''])
+
+
+def selftest():
+    fails = []
+    n = [0]
+
+    def check(what, ok, detail=None):
+        n[0] += 1
+        if not ok:
+            fails.append('%s%s' % (what, ': %r' % (detail,) if detail is not None else ''))
+    cl.selftest(check)
+    check('webcal address refused when not http', _refused('ftp://x/y.ics'))
+    check('webcal is https', _url_ok('webcal://example.org/a.ics'))
+    o = {'title': 'T', 'start': cl.midnight(cl.local_date(time.time())) + 9 * 3600, 'location': 'Here',
+         'end': cl.midnight(cl.local_date(time.time())) + 10 * 3600, 'allDay': False}
+    body = reminder_body(o, time.time())
+    check('reminder body has the time and place', ' - ' in body and body.endswith(', Here'), body)
+    with tempfile.TemporaryDirectory() as tmp:
+        check('runner not alive without a lock', not runner_alive(tmp))
+        f = open(lock_path(tmp), 'a')
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        check('runner alive while the lock is held', runner_alive(tmp))
+        f.close()
+        save_fired(os.path.join(tmp, 'f.json'), {'a': time.time(), 'old': time.time() - 5 * 86400})
+        check('fired reminders: old ones pruned', list(load_fired(os.path.join(tmp, 'f.json'), time.time())) == ['a'])
+    cal = cl.parse_ics(sample_ics())
+    check('sample .ics parses', [e['summary'] for e in cal['events']] == ['Concert', 'Book fair'])
+    for f in fails:
+        print('FAIL ' + f)
+    print('selftest: %d checks failed (of %d)' % (len(fails), n[0]))
+    return 1 if fails else 0
+
+
+def _url_ok(url):
+    u = url.strip()
+    if u.lower().startswith('webcal://'):
+        u = 'https://' + u.split('://', 1)[1]
+    return u.lower().startswith(('https://', 'http://'))
+
+
+def _refused(url):
+    try:
+        fetch_ics(url)
+    except ValueError:
+        return True
+    return False
+
+
+# ---------------------------------------------------------------- the Qt side
+
+def make_backends(lumia, log, args):
+    from PyQt5.QtCore import QObject, QProcess, QTimer, pyqtProperty, pyqtSignal, pyqtSlot
+
+    test = lumia.testRun
+    demo = lumia.demo
+
+    class Cal(QObject):
+        changed = pyqtSignal()
+        busyChanged = pyqtSignal()
+        settingsChanged = pyqtSignal()
+        message = pyqtSignal(str)
+        importChanged = pyqtSignal()
+        fetched = pyqtSignal(str, str, str, bool)          # calendar id, text or error, url, is error
+
+        def __init__(self):
+            super().__init__()
+            if demo:
+                self.store = cl.sample_store(time.time(), log)
+                self.settings = lumia_apps.JsonStore(None, {})
+            else:
+                root = lumia_apps.data_dir(APP)
+                self.store = cl.Store(root, log)
+                self.settings = lumia_apps.JsonStore(os.path.join(root, 'settings.json'), {})
+            self._version = 0
+            self._busy = 0
+            self._import = {'path': '', 'events': [], 'text': ''}
+            self.fetched.connect(self.on_fetched)
+            if not demo:
+                self.store.write_upcoming(force=True)
+                self.watch = QTimer(self)               # the reminder runner may write calendars.json
+                self.watch.setInterval(60000)
+                self.watch.timeout.connect(self.check_disk)
+                self.watch.start()
+                self.timer = QTimer(self)
+                self.timer.setInterval(REFRESH_EVERY_S * 1000)
+                self.timer.timeout.connect(lambda: self.refresh_all(0))
+                self.timer.start()
+                QTimer.singleShot(1500, lambda: self.refresh_all(900))
+                QTimer.singleShot(3000, lambda: start_runner(log))
+            log('calendars: %s' % ', '.join('%s (%s, %d events)' % (c['name'], c['kind'],
+                                                                    len(self.store.events.get(c['id'], [])))
+                                            for c in self.store.calendars))
+
+        def bump(self, write=True):
+            self._version += 1
+            self.changed.emit()
+            if write and not demo:
+                try:
+                    self.store.write_upcoming(force=True)
+                except OSError as e:
+                    log('upcoming.json: %s' % e)
+
+        def check_disk(self):
+            try:
+                if self.store.reload_if_changed():
+                    log('calendars changed on disk: read again')
+                    self.bump(write=False)
+            except Exception as e:
+                log('reading calendars: %s' % e)
+
+        # ---- properties
+        @pyqtProperty(int, notify=changed)
+        def version(self):
+            return self._version
+
+        @pyqtProperty('QVariantList', notify=changed)
+        def calendars(self):
+            return [dict(c, readOnly=c['kind'] != 'local', events=len(self.store.events.get(c['id'], [])))
+                    for c in self.store.calendars]
+
+        @pyqtProperty(bool, notify=busyChanged)
+        def busy(self):
+            return self._busy > 0
+
+        @pyqtProperty('QVariantList', constant=True)
+        def colors(self):
+            return list(cl.COLORS)
+
+        @pyqtProperty('QVariantList', constant=True)
+        def reminderChoices(self):
+            return [{'minutes': m, 'text': 'None' if m < 0 else cl.reminder_text(m).replace(' before', '')}
+                    for m in cl.REMINDERS]
+
+        @pyqtProperty(bool, constant=True)
+        def demo(self):
+            return demo
+
+        # settings (memory only in test runs)
+        @pyqtSlot(str, 'QVariant', result='QVariant')
+        def setting(self, key, default):
+            return self.settings.data.get(key, default)
+
+        @pyqtSlot(str, 'QVariant')
+        def setSetting(self, key, value):
+            if self.settings.data.get(key) != value:
+                self.settings.data[key] = value
+                try:
+                    self.settings.save()
+                except OSError as e:
+                    log('settings: %s' % e)
+                log('setting %s = %r' % (key, value))
+                self.settingsChanged.emit()
+
+        # ---- views
+        @pyqtSlot(float, int, float, result='QVariantList')
+        def agenda(self, t0, days, today):
+            return self.store.agenda(int(t0), days, int(today))
+
+        @pyqtSlot(float, int, result='QVariantList')
+        def dayColumns(self, t0, n):
+            return self.store.day_columns(int(t0), n)
+
+        @pyqtSlot(int, int, int, result='QVariantList')
+        def monthCells(self, year, month, first_day):
+            return self.store.month_cells(year, month, first_day)
+
+        @pyqtSlot(float, float, result='QVariantList')
+        def busyDays(self, t0, t1):
+            return self.store.busy_days(int(t0), int(t1))
+
+        @pyqtSlot(float, float, result='QVariantList')
+        def occurrences(self, t0, t1):
+            return self.store.occurrences(int(t0), int(t1))
+
+        @pyqtSlot(str, result='QVariantList')
+        def search(self, text):
+            return self.store.search(text, int(time.time()))
+
+        # ---- one event
+        @pyqtSlot(str, result='QVariantMap')
+        def event(self, key):
+            """An occurrence's details for the event page."""
+            f = self.store.event_fields(key, 'one')
+            if not f:
+                return {}
+            c = self.store.calendar(f['calendar']) or {}
+            series = self.store.series_of(key)
+            rule = series.get('rrule') if series else None
+            sd = series['start'] if series else None
+            if sd is not None and isinstance(sd, dt.datetime):
+                sd = sd.astimezone().date()
+            org = ''
+            for e in self.store.events.get(f['calendar'], []):
+                if e['uid'] == key.split('|')[1]:
+                    org = e.get('organizer', '')
+                    break
+            f.update({'calendarName': c.get('name', ''), 'color': c.get('color', cl.COLORS[0]),
+                      'readOnly': c.get('kind') != 'local', 'repeat': cl.rule_text(rule, sd) if rule else '',
+                      'reminderText': cl.reminder_text(f.get('reminder', -1)), 'organizer': org})
+            return f
+
+        @pyqtSlot(str, str, result='QVariantMap')
+        def fields(self, key, scope):
+            return self.store.event_fields(key, scope)
+
+        @pyqtSlot(float, bool, result='QVariantMap')
+        def newFields(self, start, all_day):
+            """Fields for a new event starting at START (Unix seconds; 0: the next half hour)."""
+            cid = next((c['id'] for c in self.store.calendars if c['kind'] == 'local' and c.get('checked', True)),
+                       next(c['id'] for c in self.store.calendars if c['kind'] == 'local'))
+            now = time.time()
+            if not start:
+                start = (int(now) // 1800 + 1) * 1800
+            start = int(start)
+            if all_day:
+                start = cl.midnight(cl.local_date(start))
+            rem = self.settings.data.get('defaultReminder', 15)
+            return {'key': '', 'calendar': cid, 'title': '', 'location': '', 'notes': '', 'start': start,
+                    'end': start + (86400 if all_day else 3600), 'allDay': all_day,
+                    'reminder': 1080 if all_day and rem >= 0 else rem,
+                    'rule': cl.rule_to_fields(None, cl.local_date(start)), 'scope': 'all', 'recurring': False}
+
+        @pyqtSlot('QVariantMap', result=str)
+        def save(self, f):
+            f = dict(f)
+            f['start'] = int(f.get('start', 0))
+            f['end'] = int(f.get('end', 0))
+            f['reminder'] = int(f.get('reminder', -1))
+            r = dict(f.get('rule') or {})
+            if 'days' in r:
+                r['days'] = [int(x) for x in r['days']]
+            for k in ('interval', 'count', 'until'):
+                if k in r:
+                    r[k] = int(r[k] or 0)
+            f['rule'] = r
+            try:
+                key = self.store.save_event(f)
+            except (ValueError, OSError) as e:
+                log('save: %s' % e)
+                self.message.emit(str(e))
+                return ''
+            log('saved %s (%s)' % (f.get('title') or '(no title)', f.get('scope', 'all')))
+            self.bump()
+            return key
+
+        @pyqtSlot(str, str, result=bool)
+        def remove(self, key, scope):
+            try:
+                ok = self.store.delete_event(key, scope)
+            except OSError as e:
+                self.message.emit("Couldn't delete: %s" % e)
+                return False
+            log('deleted %s (%s): %s' % (key.split('|')[1][:12], scope, ok))
+            self.bump()
+            return ok
+
+        @pyqtSlot(int, result=str)
+        def reminderText(self, minutes):
+            return cl.reminder_text(minutes)
+
+        @pyqtSlot(float, result='QVariantList')
+        def nthOfMonth(self, t):
+            n, wd = cl.nth_of_month(cl.local_date(int(t)))
+            return [n, wd]
+
+        # ---- calendars
+        @pyqtSlot(str, bool)
+        def setChecked(self, cid, on):
+            self.store.update_calendar(cid, checked=bool(on))
+            self.bump()
+
+        @pyqtSlot(str, str)
+        def setColor(self, cid, color):
+            self.store.update_calendar(cid, color=color)
+            self.bump()
+
+        @pyqtSlot(str, str)
+        def rename(self, cid, name):
+            if name.strip():
+                self.store.update_calendar(cid, name=name.strip())
+                self.bump()
+
+        @pyqtSlot(str, str, result=str)
+        def addCalendar(self, name, color):
+            c = self.store.add_calendar(name.strip() or 'Calendar', color)
+            log('calendar added: %s' % c['id'])
+            self.bump()
+            return c['id']
+
+        @pyqtSlot(str, result=bool)
+        def removeCalendar(self, cid):
+            ok = self.store.remove_calendar(cid)
+            if not ok:
+                self.message.emit("The last calendar on the phone can't be removed.")
+            self.bump()
+            return ok
+
+        @pyqtSlot(str, str, result=str)
+        def subscribe(self, url, name):
+            """Add a subscribed calendar for iCal address URL and download it; '' or an error."""
+            if not _url_ok(url):
+                return 'Use an address that starts with https:// or webcal://.'
+            for c in self.store.calendars:
+                if c.get('url') == url.strip():
+                    return 'You already subscribe to that calendar.'
+            c = self.store.add_calendar(name.strip() or 'Subscribed calendar', '', 'subscribed', url.strip())
+            self.bump()
+            self.fetch(c['id'], c['url'])
+            return ''
+
+        @pyqtSlot()
+        def refresh(self):
+            self.refresh_all(0)
+
+        @pyqtSlot(str)
+        def refreshCalendar(self, cid):
+            c = self.store.calendar(cid)
+            if c and c['kind'] == 'subscribed':
+                self.fetch(cid, c['url'])
+
+        def refresh_all(self, older_than):
+            for c in self.store.calendars:
+                if c['kind'] == 'subscribed' and time.time() - c.get('refreshed', 0) >= older_than:
+                    self.fetch(c['id'], c['url'])
+
+        def fetch(self, cid, url):
+            if demo:
+                self._busy += 1
+                self.busyChanged.emit()
+                QTimer.singleShot(400, lambda: self.on_fetched(cid, sample_ics(), url, False))
+                return
+            self._busy += 1
+            self.busyChanged.emit()
+
+            def work():
+                try:
+                    self.fetched.emit(cid, fetch_ics(url), url, False)
+                except ValueError as e:
+                    self.fetched.emit(cid, str(e), url, True)
+                except Exception as e:      # noqa: BLE001  (anything else is reported, never fatal)
+                    self.fetched.emit(cid, 'Unexpected error: %s' % e, url, True)
+            threading.Thread(target=work, daemon=True).start()
+
+        @pyqtSlot(str, str, str, bool)
+        def on_fetched(self, cid, text, url, error):
+            self._busy = max(0, self._busy - 1)
+            self.busyChanged.emit()
+            c = self.store.calendar(cid)
+            if c is None:
+                return
+            if error:
+                self.store.update_calendar(cid, error=text)
+                log('subscription %s: %s' % (cid, text))
+                self.message.emit('%s: %s' % (c['name'], text))
+            else:
+                try:
+                    n = self.store.set_subscription_text(cid, text)
+                    log('subscription %s: %d events' % (cid, n))
+                except ValueError as e:
+                    self.store.update_calendar(cid, error=str(e))
+                    self.message.emit('%s: %s' % (c['name'], e))
+            self.bump()
+
+        # ---- .ics files
+        @pyqtProperty('QVariantMap', notify=importChanged)
+        def importing(self):
+            return {'path': self._import['path'], 'events': self._import['events']}
+
+        @pyqtSlot(str, result=bool)
+        def openFile(self, path):
+            """Read an .ics file for the Import page; False when it holds no events."""
+            try:
+                if path == ':sample':
+                    text = sample_ics()
+                else:
+                    if path.startswith('file://'):
+                        from urllib.parse import unquote
+                        path = unquote(path[7:])
+                    with open(path, encoding='utf-8', errors='replace') as f:
+                        text = f.read(FETCH_MAX)
+            except OSError as e:
+                self.message.emit("Couldn't open %s: %s" % (os.path.basename(path), e.strerror or e))
+                return False
+            cal = cl.parse_ics(text)
+            evs = []
+            for e in cal['events']:
+                evs.append({'title': e['summary'] or '(No title)', 'location': e['location'],
+                            'start': cl.epoch(e['start']), 'end': cl.epoch(e['end']), 'allDay': e['allDay'],
+                            'repeat': cl.rule_text(e.get('rrule'), e['start'] if not isinstance(e['start'], dt.datetime)
+                                                   else e['start'].astimezone().date())})
+            self._import = {'path': path, 'events': evs, 'text': text}
+            self.importChanged.emit()
+            log('import: %s, %d events' % (os.path.basename(path), len(evs)))
+            if not evs:
+                self.message.emit('There are no events in %s.' % os.path.basename(path))
+            return bool(evs)
+
+        @pyqtSlot(str, result=int)
+        def importTo(self, cid):
+            try:
+                n = self.store.import_events(self._import['text'], cid)
+            except (ValueError, OSError) as e:
+                self.message.emit(str(e))
+                return 0
+            log('imported %d events into %s' % (n, cid))
+            self._import = {'path': '', 'events': [], 'text': ''}
+            self.importChanged.emit()
+            self.bump()
+            return n
+
+        # ---- other apps
+        @pyqtSlot(str, result=bool)
+        def hasApp(self, name):
+            return os.path.exists('/usr/local/bin/' + name) or os.path.exists('/usr/bin/' + name)
+
+        @pyqtSlot(str, result=bool)
+        def launch(self, name):
+            if test:
+                log('(test run: %s not started)' % name)
+                return True
+            for d in ('/usr/local/bin/', '/usr/bin/'):
+                if os.path.exists(d + name):
+                    ok = QProcess.startDetached(d + name, [])
+                    log('start %s: %s' % (name, ok))
+                    return bool(ok)
+            return False
+
+    cal = Cal()
+    files = [a for a in args if a.lower().endswith('.ics') or a.startswith('file://')]
+    if files:
+        QTimer.singleShot(0, lambda: cal.openFile(files[0]))
+    return {'cal': cal}
+
+
+def main(argv):
+    if '--selftest' in argv:
+        return selftest()
+    if '--remind' in argv:
+        log = lumia_apps.Log(APP + '-remind')
+        try:
+            return remind_main(log)
+        except KeyboardInterrupt:
+            return 0
+    return lumia_apps.run(APP, QML, make_backends, TEST_STEPS, argv, icon='view-calendar')
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

@@ -1,6 +1,6 @@
 // An album (Groove's album page): a header over the album art (darkened: our Qt has no blur here), the art (140 px),
 // the title, "by Artist" (a tap opens the artist), the year, songs and length, a row of commands (Play, Shuffle,
-// Add to Now playing); then its songs with their track numbers.
+// Add to: Now playing, New playlist or a playlist); then its songs with their track numbers.
 import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtQuick.Controls.Universal 2.15
@@ -79,7 +79,7 @@ Item {
                 y: 172
                 Repeater {
                     model: [["media-playback-start", "Play"], ["media-playlist-shuffle", "Shuffle"],
-                            ["list-add", "Add to Now playing"]]
+                            ["list-add", "Add to"]]
                     delegate: Item {
                         width: (lv.width - 8) / 3
                         height: 80
@@ -103,13 +103,10 @@ Item {
                         TapArea {
                             anchors.fill: parent
                             onTapped: {
-                                var paths = library.albumPaths(page.key)
-                                if (index === 0)
-                                    player.playList(paths, 0)
-                                else if (index === 1)
-                                    player.shuffleAll(paths)
+                                if (index === 2)
+                                    win.addTo(library.albumPaths(page.key))
                                 else
-                                    player.playNext(paths)
+                                    win.playAlbum(page.key, index === 1)
                             }
                         }
                     }
@@ -121,7 +118,7 @@ Item {
             song: modelData
             number: modelData.track || index + 1
             showAlbum: false
-            onPlay: player.playList(library.albumPaths(page.key), index)
+            onPlay: win.playSongs(library.albumPaths(page.key), index)
             onMenu: win.songMenu(modelData)
         }
     }

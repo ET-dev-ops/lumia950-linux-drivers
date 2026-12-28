@@ -1,8 +1,8 @@
 // One tile of Start: the app's glyph (white line art) or its own icon on the accent colour, its name bottom left on
 // medium and larger tiles, and for some apps live content (startmenu.dll's TILETEMPLATE*): the count of missed
 // calls or unread messages beside the glyph (MetroCount), the newest unread message or the last web page sliding up
-// over the front now and then (Flip), a mosaic of the people in People, today's date (Calendar), the newest
-// pictures in turn (Cycle). Start's background (Settings > Personalization > Start): with "Tile picture" the tiles
+// over the front now and then (Flip), a mosaic of the people in People, today's date and the next event (Calendar),
+// the newest pictures in turn (Cycle); Mail: the unread count and the newest unread mail flipping up. Start's background (Settings > Personalization > Start): with "Tile picture" the tiles
 // are windows onto the picture (pictureTop: where it is, moved a little by the scrolling), with "Full screen picture"
 // the accent is see-through (shell.tileAlpha, the transparency slider) over the picture behind. While editing: the selected tile has an unpin button top right and a resize button
 // bottom right, and can be dragged to another place; the others shrink a little.
@@ -35,7 +35,7 @@ Item {
     readonly property real dpr: Screen.devicePixelRatio
     readonly property real iconSize: small ? height * 0.5 : Math.min(width, height) * 0.36
     readonly property Component frontFace: {
-        if (kind === "phone" || kind === "messaging")
+        if (kind === "phone" || kind === "messaging" || kind === "mail")
             return countFace
         if (kind === "people" && !small && live.people.length > 0)
             return peopleFace
@@ -50,6 +50,8 @@ Item {
             return null
         if (kind === "messaging" && live.message)
             return messageFace
+        if (kind === "mail" && live.mailNewest)
+            return mailFace
         if (kind === "browser" && live.page)
             return pageFace
         return null
@@ -243,7 +245,8 @@ Item {
         id: countFace
         Item {
             id: cf
-            readonly property int count: tile.kind === "phone" ? live.missed : live.unread
+            readonly property int count: tile.kind === "phone" ? live.missed :
+                                         tile.kind === "mail" ? live.mail : live.unread
             readonly property string countText: count > 99 ? "99+" : String(count)
             Row {
                 anchors.centerIn: parent
@@ -325,6 +328,46 @@ Item {
     }
 
     Component {
+        id: mailFace
+        Item {
+            Column {
+                x: 8
+                y: 6
+                width: parent.width - 16
+                spacing: 2
+                Text {
+                    width: parent.width
+                    text: live.mailNewest ? live.mailNewest.from : ""
+                    color: tile.fg
+                    font.pixelSize: 14
+                    font.weight: Font.DemiBold
+                    elide: Text.ElideRight
+                }
+                Text {
+                    width: parent.width
+                    text: live.mailNewest ? live.mailNewest.subject : ""
+                    color: tile.fg
+                    opacity: 0.9
+                    font.pixelSize: 12
+                    wrapMode: Text.Wrap
+                    maximumLineCount: tile.info.h >= 4 ? 8 : 3
+                    elide: Text.ElideRight
+                }
+            }
+            TileLabel { text: tile.info.name || "" }
+            Text {
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                anchors.rightMargin: 8
+                anchors.bottomMargin: 5
+                text: live.mail > 0 ? String(live.mail) : ""
+                color: tile.fg
+                font.pixelSize: 11
+            }
+        }
+    }
+
+    Component {
         id: pageFace
         Item {
             Column {
@@ -360,11 +403,53 @@ Item {
         Item {
             id: cal
             property date today: new Date()
+            // lumia-calendar's next event (upcoming.json), on medium and larger tiles: its title, place and time
+            readonly property var next: tile.kind === "calendar" && !tile.small && live.events.length > 0 ?
+                                            live.events[0] : null
+            function when(e) {
+                if (e.allDay)
+                    return "All day"
+                var a = new Date(e.start), b = new Date(e.end)
+                var t = Qt.formatTime(a, "h:mm AP") + (tile.wideish ? " - " + Qt.formatTime(b, "h:mm AP") : "")
+                return a.toDateString() === cal.today.toDateString() ? t : Qt.formatDate(a, "ddd") + " " + t
+            }
             Timer {
                 interval: 60000
                 running: true
                 repeat: true
                 onTriggered: cal.today = new Date()
+            }
+            Column {
+                visible: cal.next !== null
+                x: 8
+                y: 6
+                width: parent.width - 16
+                spacing: 1
+                Text {
+                    width: parent.width
+                    text: cal.next ? cal.next.title : ""
+                    color: tile.fg
+                    font.pixelSize: 14
+                    font.weight: Font.DemiBold
+                    elide: Text.ElideRight
+                }
+                Text {
+                    width: parent.width
+                    visible: text !== ""
+                    text: cal.next ? cal.next.location : ""
+                    color: tile.fg
+                    opacity: 0.9
+                    font.pixelSize: 12
+                    elide: Text.ElideRight
+                }
+                Text {
+                    width: parent.width
+                    text: cal.next ? cal.when(cal.next) : ""
+                    color: tile.fg
+                    opacity: 0.9
+                    font.pixelSize: 12
+                    elide: Text.ElideRight
+                }
             }
             Text {
                 visible: tile.small
@@ -381,11 +466,12 @@ Item {
                 anchors.leftMargin: 8
                 anchors.bottomMargin: 4
                 Text {
-                    text: Qt.formatDate(cal.today, "dddd")
+                    text: Qt.formatDate(cal.today, cal.next ? "dddd d" : "dddd")
                     color: tile.fg
                     font.pixelSize: 12
                 }
                 Text {
+                    visible: !cal.next
                     text: Qt.formatDate(cal.today, "d")
                     color: tile.fg
                     font.pixelSize: Math.max(24, tile.height * 0.3)

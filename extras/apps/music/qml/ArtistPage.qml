@@ -68,11 +68,7 @@ Item {
                                 anchors.fill: parent
                                 anchors.margins: -12
                                 onTapped: {
-                                    var paths = library.artistPaths(page.name)
-                                    if (index === 0)
-                                        player.playList(paths, 0)
-                                    else
-                                        player.shuffleAll(paths)
+                                    win.playArtist(page.name, index === 1)
                                 }
                             }
                         }
@@ -138,7 +134,10 @@ Item {
         delegate: SongRow {
             width: lv.width
             song: modelData
-            onPlay: player.playList(library.artistPaths(page.name), index)
+            onPlay: {
+                player.playList(library.artistPaths(page.name), index)
+                recent.note("artist", page.name)
+            }
             onMenu: win.songMenu(modelData)
         }
     }

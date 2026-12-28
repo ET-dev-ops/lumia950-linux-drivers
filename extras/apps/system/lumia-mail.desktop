@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Mail
+GenericName=Email
+Comment=Email over IMAP and SMTP, laid out like Windows 10 Mobile's Outlook Mail
+Exec=/usr/local/bin/lumia-mail %u
+Icon=internet-mail
+Terminal=false
+Categories=Network;Email;Qt;
+MimeType=x-scheme-handler/mailto;
+StartupWMClass=lumia-mail
+Keywords=mail;email;e-mail;imap;smtp;outlook;inbox;

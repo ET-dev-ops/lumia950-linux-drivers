@@ -1,5 +1,5 @@
-// Settings (Groove's settings page, the parts that mean something here): Music on this phone (the folder watched,
-// and looking again), the theme (the desktop's), and About.
+// Settings (Groove 10.18's settings page, the parts that mean something here): Music on this phone (the folder
+// watched, and looking again), Playback (the Equalizer), App: Mode (Light, Dark, Use system setting), and About.
 import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtQuick.Controls.Universal 2.15
@@ -53,17 +53,34 @@ Flickable {
         }
         Text {
             topPadding: 18
-            text: "Background"
+            text: "Playback"
             color: Universal.foreground
             font.pixelSize: 20
         }
         Text {
-            width: parent.width
-            wrapMode: Text.Wrap
-            text: "Light or dark, as the desktop's colour scheme (System Settings, Colours)."
-            color: Universal.foreground
-            opacity: 0.6
+            text: "Equalizer"
+            color: Universal.accent
             font.pixelSize: 15
+            TapArea { anchors.fill: parent; anchors.margins: -10; wash: false; onTapped: win.openEqualizer() }
+        }
+        Text {
+            topPadding: 18
+            text: "App"
+            color: Universal.foreground
+            font.pixelSize: 20
+        }
+        Text {
+            text: "Mode"
+            color: Universal.foreground
+            font.pixelSize: 15
+        }
+        Repeater {
+            model: [["light", "Light"], ["dark", "Dark"], ["system", "Use system setting"]]
+            delegate: RadioButton {
+                text: modelData[1]
+                checked: library.mode === modelData[0]
+                onClicked: library.setMode(modelData[0])
+            }
         }
         Text {
             topPadding: 18
