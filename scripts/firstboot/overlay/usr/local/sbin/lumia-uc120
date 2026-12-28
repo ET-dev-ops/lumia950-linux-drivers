@@ -1,0 +1,44 @@
+#!/bin/bash
+# The USB-C port at boot: binds the UC120 (USB-C / PD controller on BLSP2 SPI10) to its driver, lumia-uc120.ko, so the
+# cable, its orientation and the partner's current show in /sys/class/typec (usb/lumia-uc120.c; tested on the phone
+# 2026-12-27 with lumia-usbc-probe mode uc120: WORKING). lumia-usbnet starts this as the transient unit lumia-uc120 on
+# every boot, except with D:\linux\nouc120.flag, on a usbhost.flag boot, or when a USB-C test flag runs instead.
+# Nothing binds the UC120 by itself (the DT says lattice,ice40-fpga-mgr and that driver is not built), so this checks
+# what lumia-usbc-probe mode uc120 checks: the SPI10 fix DT (talkman-usbc.dtb), spi-qup bound f9966000.spi, spi0.0 is
+# the UC120 node and has no driver; then insmod, the device's driver_override, bind. Messages: journalctl -u lumia-uc120.
+set -u
+K=/usr/local/lib/lumia/lumia-uc120.ko
+D=/sys/bus/spi/devices/spi0.0
+P=/proc/device-tree/soc@0/pinctrl@fd510000/blsp2-spi10-default-state
+U=/soc@0/spi@f9966000/ice5lp2k@0
+say() { echo "lumia-uc120: $*"; }
+[ -e $K ] || { say "$K is not in this overlay: not loaded"; exit 0; }
+if [ -e /proc/device-tree/soc@0/spi@f9966000/dmas ] || [ "$(tr -d '\0' < $P/data-pins/function 2>/dev/null)" != pci_e0 ]; then
+    say "this boot's device tree is not talkman-usbc.dtb (the SPI10 fix): not loaded"; exit 0
+fi
+i=0
+while [ ! -e $D ] && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
+[ -e $D ] || { say "no spi0.0 after 30 s (spi-qup did not bind f9966000.spi): not loaded"; exit 0; }
+n=$(readlink -f $D/of_node 2>/dev/null | sed 's#.*/devicetree/base##; s#.*/device-tree##')
+[ "$n" = $U ] || { say "spi0.0 is not the UC120 node ($n): not loaded"; exit 0; }
+if [ -L $D/driver ] || [ -e $D/driver ]; then
+    drv=$(basename "$(readlink $D/driver)")
+    [ "$drv" = lumia-uc120 ] && say "spi0.0 is already bound to lumia-uc120" || say "spi0.0 already has driver $drv: not bound"
+    exit 0
+fi
+if ! lsmod | grep -q '^lumia_uc120 '; then
+    insmod $K || { say "insmod failed"; exit 0; }
+fi
+echo lumia-uc120 > $D/driver_override && echo spi0.0 > /sys/bus/spi/drivers/lumia-uc120/bind || say "bind returned an error"
+sleep 1
+drv=$(readlink $D/driver 2>/dev/null)
+PT=$(ls -d /sys/class/typec/port[0-9]* 2>/dev/null | grep -v -- -partner | head -n 1)
+if [ "${drv##*/}" != lumia-uc120 ]; then
+    say "NOT BOUND (journalctl -k | grep lumia-uc120)"
+elif [ -z "$PT" ]; then
+    say "bound, but no port in /sys/class/typec"
+else
+    i=$(grep lumia-uc120 /proc/interrupts | tr -s ' ')
+    say "bound: ${PT##*/}, partner $([ -e $PT-partner ] && echo yes || echo no), orientation $(cat $PT/orientation 2>/dev/null), current $(cat $PT/power_operation_mode 2>/dev/null); interrupt: ${i:-none}"
+fi
+exit 0

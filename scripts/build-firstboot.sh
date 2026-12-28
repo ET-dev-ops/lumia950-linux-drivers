@@ -190,6 +190,12 @@ install -m 644 $OUT/lumia-pmi8994-battery.ko usr/local/lib/lumia/lumia-pmi8994-b
 [ -f $OUT/lumia-usbc-init.ko ] && install -m 644 $OUT/lumia-usbc-init.ko usr/local/lib/lumia/lumia-usbc-init.ko
 # USB-C pins-and-clock test (scripts/build-usbcpinclk.sh): lumia-usbc-probe loads it in mode pinclk (usbcpinclk.flag).
 [ -f $OUT/lumia-usbc-pinclk.ko ] && install -m 644 $OUT/lumia-usbc-pinclk.ko usr/local/lib/lumia/lumia-usbc-pinclk.ko
+# USB-C cable watch (scripts/build-usbccable.sh): lumia-usbc-probe loads it in mode cable (usbccable.flag).
+[ -f $OUT/lumia-usbc-cable.ko ] && install -m 644 $OUT/lumia-usbc-cable.ko usr/local/lib/lumia/lumia-usbc-cable.ko
+# USB-C VBUS-mirror test (scripts/build-usbcvbus.sh): lumia-usbc-probe loads it in mode vbus (usbcvbus.flag).
+[ -f $OUT/lumia-usbc-vbus.ko ] && install -m 644 $OUT/lumia-usbc-vbus.ko usr/local/lib/lumia/lumia-usbc-vbus.ko
+# The UC120 driver core (lumia-usbc-probe mode uc120, usbcdrv.flag; scripts/build-uc120.sh).
+[ -f $OUT/lumia-uc120.ko ] && install -m 644 $OUT/lumia-uc120.ko usr/local/lib/lumia/lumia-uc120.ko
 # CPU cluster clocks (scripts/build-cpufreq.sh; CPU frequency scaling steps 1-2): lumia-display loads it on the GPU
 # desktop (talkman-cpufreq.dtb, the default), lumia-cpufreq-test on the CPU frequency test boot. Optional: without
 # it the CPU clocks stay at the UEFI's (and that test stops before any switch).

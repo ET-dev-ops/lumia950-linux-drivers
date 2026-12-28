@@ -25,6 +25,10 @@
 # D:\linux\nousbserial.flag (stays until removed): network only, no serial port (as before overlay 33).
 # D:\linux\usbcprobe.flag (one boot; deleted first): starts the read-only USB-C probe, lumia-usbc-probe.
 # D:\linux\usbcspi.flag (one boot; deleted first): binds the UC120's SPI controller without DMA (lumia-usbc-probe spi).
+# The USB-C port, every boot: lumia-uc120 (the script) binds the UC120 to its driver, lumia-uc120.ko, as the transient
+# unit lumia-uc120, so the cable, its orientation and the partner's current show in /sys/class/typec. Not on a
+# usbhost.flag boot, and not while a USB-C test flag below (or usbcdt.flag's check) runs instead.
+# D:\linux\nouc120.flag (stays until removed): don't bind it (no /sys/class/typec port, as before 2026-12-27).
 set -eu
 B=/mnt/lumiaboot/linux
 K=/usr/local/lib/lumia/lumia-usb-hsphy.ko
@@ -49,7 +53,9 @@ fi
 # D:\linux\usbcdt.flag (one boot): GRUB boots talkman-usbc.dtb (SPI10 fixed in the DT) while it exists. Deleted here
 # first, whatever else is set, so the next boot has the usual DTB again; then lumia-usbc-probe in mode dt (read-only:
 # the boot-time SPI10 bind and UC120 registers 1, 2, 5, 7; USBC-DESIGN.md); log D:\linux\logs\usbcdt-*.txt.
+USBC_DT=0
 if [ -f $B/usbcdt.flag ]; then
+    USBC_DT=1
     rm -f $B/usbcdt.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B || true
     systemd-run --unit=lumia-usbc-dt --no-block /usr/local/sbin/lumia-usbc-probe $B/logs dt ||
         echo "USB-C DT check NOT started: systemd-run failed"
@@ -86,6 +92,35 @@ elif [ -f $B/usbcpinclk.flag ]; then
     rm -f $B/usbcpinclk.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B || true
     systemd-run --unit=lumia-usbc-pinclk --no-block /usr/local/sbin/lumia-usbc-probe $B/logs pinclk ||
         echo "USB-C pins-and-clock test NOT started: systemd-run failed"
+# D:\linux\usbccable.flag (one boot; deleted first; waits while one of the five above runs): lumia-usbc-probe in
+# mode cable: read-only watch of the UC120's registers, TLMM 95 and the usb supply for up to 15 minutes while the
+# user unplugs, replugs upside down and tries a wall charger, ending a minute after the cable is back
+# (USBC-DESIGN.md "UC120 driver plan"); log
+# D:\linux\logs\usbccable-*.txt.
+elif [ -f $B/usbccable.flag ]; then
+    rm -f $B/usbccable.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B || true
+    systemd-run --unit=lumia-usbc-cable --no-block /usr/local/sbin/lumia-usbc-probe $B/logs cable ||
+        echo "USB-C cable watch NOT started: systemd-run failed"
+# D:\linux\usbcvbus.flag (one boot; deleted first): lumia-usbc-probe in mode vbus: the cable watch plus Windows' two
+# normal-use UC120 writes (VBUS bit from the usb supply, event clear), up to 15 minutes, ending a minute after the
+# cable is back (USBC-DESIGN.md "UC120 driver plan"); log D:\linux\logs\usbcvbus-*.txt.
+elif [ -f $B/usbcvbus.flag ]; then
+    rm -f $B/usbcvbus.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B || true
+    systemd-run --unit=lumia-usbc-vbus --no-block /usr/local/sbin/lumia-usbc-probe $B/logs vbus ||
+        echo "USB-C VBUS test NOT started: systemd-run failed"
+# D:\linux\usbcdrv.flag (one boot; deleted first): lumia-usbc-probe in mode uc120: the UC120 driver core (lumia-uc120)
+# bound to spi0.0 and /sys/class/typec watched for up to 15 minutes while the cable moves (USBC-DESIGN.md "Driver core
+# design"); the driver stays bound until the next boot; log D:\linux\logs\usbcdrv-*.txt.
+elif [ -f $B/usbcdrv.flag ]; then
+    rm -f $B/usbcdrv.flag && sync && python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))' $B || true
+    systemd-run --unit=lumia-usbc-drv --no-block /usr/local/sbin/lumia-usbc-probe $B/logs uc120 ||
+        echo "USB-C driver test NOT started: systemd-run failed"
+# The USB-C port, every boot (see the top): only when none of the tests above runs.
+elif [ -f $B/nouc120.flag ]; then
+    echo "USB-C driver not bound: $B/nouc120.flag"
+elif [ $HOST = 0 ] && [ $USBC_DT = 0 ]; then
+    systemd-run --unit=lumia-uc120 --no-block /usr/local/sbin/lumia-uc120 ||
+        echo "USB-C driver NOT started: systemd-run failed"
 fi
 load_phy() {
     local s

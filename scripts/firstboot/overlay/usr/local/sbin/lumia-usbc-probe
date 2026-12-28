@@ -32,17 +32,34 @@
 # Checks that this boot's DT is the SPI10 fix (no dmas on spi@f9966000, the data-pins state), that spi-qup bound
 # f9966000.spi at boot (lumia-usbc-spi is not loaded), then lumia-usbc-read.ko as in mode read (pins on function 2,
 # UC120 registers 1, 2, 5, 7). RESULT: BOUND AT BOOT; <lumia-usbc-read's result> / NOT BOUND AT BOOT / NOT THE FIX DT.
-# Usage: lumia-usbc-probe DIR [spi|read|init|pinclk|dt]
+# Mode cable (armed by D:\linux\usbccable.flag; log usbccable-*.txt): read-only, needs SPI10 bound at boot (the default
+# talkman-usbc.dtb). lumia-usbc-cable.ko watches UC120 registers 1, 2, 3, 4, 5, 7, 0x0D, TLMM 95 and the "usb" power
+# supply for up to 900 s while the user unplugs, replugs upside down and tries a wall charger, and ends 60 s after
+# the second unplug's replug (back on the PC); this script logs the UDC state, the usb supply's online and usb0's
+# carrier every second meanwhile, and stops when the module says done. RESULT: CHANGES SEEN / NO CHANGES / ...
+# Mode vbus (armed by D:\linux\usbcvbus.flag; log usbcvbus-*.txt): as mode cable with lumia-usbc-vbus.ko, which also
+# makes Windows' two normal-use UC120 writes: register 5 bit 6 (VBUS) from the usb supply's online, and register 2's
+# event bits cleared (write 1 to clear) after logging them. RESULT: EVENTS / NO EVENTS / ... (a reboot resets the UC120)
+# Mode uc120 (armed by D:\linux\usbcdrv.flag; log usbcdrv-*.txt): the driver core, needs SPI10 bound at boot. Loads
+# lumia-uc120.ko and binds spi0.0 to it (driver_override, then bind; it stays bound until the next boot; on this boot
+# lumia-usbnet does not start the every-boot bind, lumia-uc120), then logs
+# every second what /sys/class/typec shows (partner, orientation, current, roles) with the usb supply's online, for up
+# to 900 s while the user unplugs, replugs upside down, tries a wall charger and goes back to the PC; ends 60 s after
+# the third unplug's replug. RESULT: WORKING / BOUND, NO CABLE CHANGES / BOUND, NOT ALL SEEN / NOT BOUND / NOT RUN
+# Usage: lumia-usbc-probe DIR [spi|read|init|pinclk|dt|cable|vbus|uc120]
 set -u
 DIR=$1
 MODE=${2:-probe}
-case "$MODE" in probe|spi|read|init|pinclk|dt) ;; *) echo "lumia-usbc-probe: unknown mode $MODE" >&2; exit 2;; esac
+case "$MODE" in probe|spi|read|init|pinclk|dt|cable|vbus|uc120) ;; *) echo "lumia-usbc-probe: unknown mode $MODE" >&2; exit 2;; esac
 case "$MODE" in
     spi) OUT=$DIR/usbcspi-$(date +%Y%m%d-%H%M%S).txt;;
     read) OUT=$DIR/usbcread-$(date +%Y%m%d-%H%M%S).txt;;
     init) OUT=$DIR/usbcinit-$(date +%Y%m%d-%H%M%S).txt;;
     pinclk) OUT=$DIR/usbcpinclk-$(date +%Y%m%d-%H%M%S).txt;;
     dt) OUT=$DIR/usbcdt-$(date +%Y%m%d-%H%M%S).txt;;
+    cable) OUT=$DIR/usbccable-$(date +%Y%m%d-%H%M%S).txt;;
+    vbus) OUT=$DIR/usbcvbus-$(date +%Y%m%d-%H%M%S).txt;;
+    uc120) OUT=$DIR/usbcdrv-$(date +%Y%m%d-%H%M%S).txt;;
     *) OUT=$DIR/usbcprobe-$(date +%Y%m%d-%H%M%S).txt;;
 esac
 # Create the log before tee runs, so the first flush finds it.
@@ -53,8 +70,57 @@ KS=/usr/local/lib/lumia/lumia-usbc-spi.ko
 KR=/usr/local/lib/lumia/lumia-usbc-read.ko
 KI=/usr/local/lib/lumia/lumia-usbc-init.ko
 KC=/usr/local/lib/lumia/lumia-usbc-pinclk.ko
+KCB=/usr/local/lib/lumia/lumia-usbc-cable.ko
+KV=/usr/local/lib/lumia/lumia-usbc-vbus.ko
+KU=/usr/local/lib/lumia/lumia-uc120.ko
+CABLE_S=900
+UNPLUGS=3
+SETTLE_S=60
 up() { cut -d' ' -f1 /proc/uptime; }
 flush() { sync "$OUT"; }
+# Mode cable: every second for up to $1 s, log changes in the UDC state, the usb supply's online and usb0's carrier;
+# stop once the module ($2) has logged its result.
+sysfs_watch() {
+    local i=0 now last=
+    while [ $i -lt $1 ]; do
+        if [ $((i % 5)) = 4 ] && dmesg | grep -q "$2: done: result"; then echo "  [$(up) s] the module is done"; break; fi
+        now="udc $(cat /sys/class/udc/*/state 2>/dev/null | tr '\n' ' ')usb online $(cat /sys/class/power_supply/usb/online 2>/dev/null || echo -), usb0 carrier $(cat /sys/class/net/usb0/carrier 2>/dev/null || echo -)"
+        if [ "$now" != "$last" ]; then echo "  [$(up) s] $now"; flush; last=$now; fi
+        i=$((i + 1))
+        sleep 1
+    done
+}
+# Mode uc120: every second for up to $1 s, log changes in what the Type-C class shows for port $2 and the usb supply;
+# count attaches (not the partner already there at the start), detaches and unplugs; stop $SETTLE_S s after the
+# $UNPLUGS-th unplug's replug. Sets TW_* for the result.
+typec_watch() {
+    local i=0 now last= on lon=- pa lpa= ori cur since=-1
+    TW_A=0 TW_D=0 TW_U=0 TW_ORI= TW_CUR= TW_START=
+    while [ $i -lt $1 ]; do
+        on=$(cat /sys/class/power_supply/usb/online 2>/dev/null || echo -)
+        if [ -e $2-partner ]; then pa=yes; else pa=no; fi
+        ori=$(cat $2/orientation 2>/dev/null || echo -)
+        cur=$(cat $2/power_operation_mode 2>/dev/null || echo -)
+        [ -z "$TW_START" ] && TW_START=$pa
+        [ "$lpa" = no ] && [ $pa = yes ] && TW_A=$((TW_A + 1))
+        [ "$lpa" = yes ] && [ $pa = no ] && TW_D=$((TW_D + 1))
+        [ "$lon" = 1 ] && [ "$on" = 0 ] && TW_U=$((TW_U + 1))
+        if [ $pa = yes ]; then
+            case " $TW_ORI " in *" $ori "*) ;; *) TW_ORI="${TW_ORI:+$TW_ORI }$ori";; esac
+            case " $TW_CUR " in *" $cur "*) ;; *) TW_CUR="${TW_CUR:+$TW_CUR }$cur";; esac
+        fi
+        now="usb online $on, partner $pa, orientation $ori, current $cur, roles $(cat $2/power_role 2>/dev/null || echo -)/$(cat $2/data_role 2>/dev/null || echo -), udc $(cat /sys/class/udc/*/state 2>/dev/null | tr '\n' ' ')usb0 carrier $(cat /sys/class/net/usb0/carrier 2>/dev/null || echo -)"
+        if [ "$now" != "$last" ]; then echo "  [$(up) s] $now"; flush; last=$now; fi
+        if [ "$on" = 1 ] && [ "$lon" != 1 ]; then since=$i; fi
+        [ "$on" != 1 ] && since=-1
+        if [ $TW_U -ge $UNPLUGS ] && [ $since -ge 0 ] && [ $((i - since)) -ge $SETTLE_S ]; then
+            echo "  [$(up) s] $UNPLUGS unplugs and $SETTLE_S s back on: done"; break
+        fi
+        lon=$on lpa=$pa
+        i=$((i + 1))
+        sleep 1
+    done
+}
 dt() { [ -e "$1" ] && tr '\0' ' ' < "$1" || echo '-'; }
 dthex() { [ -e "$1" ] && od -An -tx1 -v "$1" | tr -s ' \n' ' ' || echo '-'; }
 spi_state() {
@@ -114,6 +180,12 @@ if [ "$MODE" != probe ]; then
               PART="UC120 answer test with gpio53/54 on function 2 and DIV_CLK_3 on, all put back";;
         dt) KT=$KR; KN=lumia_usbc_read; KP=lumia-usbc-read; KA=
             PART="UC120 registers 1, 2, 5, 7 over SPI10 as the boot DT set it up; read-only";;
+        cable) KT=$KCB; KN=lumia_usbc_cable; KP=lumia-usbc-cable; KA=duration_s=$CABLE_S
+            PART="UC120 cable watch, up to $CABLE_S s, ends 60 s after the steps: unplug, replug upside down, wall charger, back; read-only";;
+        vbus) KT=$KV; KN=lumia_usbc_vbus; KP=lumia-usbc-vbus; KA=duration_s=$CABLE_S
+            PART="UC120 cable watch with Windows' VBUS write (reg5 bit 6) and event clear (reg2), up to $CABLE_S s, ends 60 s after the steps";;
+        uc120) KT=$KU; KN=lumia_uc120; KP=lumia-uc120; KA=
+            PART="the UC120 driver core bound to spi0.0, /sys/class/typec watched for up to $CABLE_S s, ends $SETTLE_S s after the steps: unplug, replug upside down, wall charger, back";;
         *) KT=;;
     esac
     for m in $KS $KT; do
@@ -123,7 +195,7 @@ if [ "$MODE" != probe ]; then
             exit 0
         fi
     done
-    if [ "$MODE" = dt ]; then
+    if [ "$MODE" = dt ] || [ "$MODE" = cable ] || [ "$MODE" = vbus ] || [ "$MODE" = uc120 ]; then
         P=/proc/device-tree/soc@0/pinctrl@fd510000/blsp2-spi10-default-state
         echo "== part dt (SPI10 as the boot DT set it up; nothing loaded or bound) at $(up) s"
         echo "DT: spi@f9966000 dmas: $([ -e /proc/device-tree/soc@0/spi@f9966000/dmas ] && echo present || echo absent); data-pins: $(tr '\0' ' ' < $P/data-pins/pins 2>/dev/null) function $(tr -d '\0' < $P/data-pins/function 2>/dev/null); default-pins: $(tr '\0' ' ' < $P/default-pins/pins 2>/dev/null)"
@@ -173,7 +245,7 @@ if [ "$MODE" != probe ]; then
     fi
     if [ -z "$drv" ]; then
         echo "== result at $(up) s"
-        [ "$MODE" = dt ] && echo "RESULT: NOT BOUND AT BOOT (the fix DT booted but spi-qup did not bind f9966000.spi; see the kernel log lines above; nothing read)" ||
+        { [ "$MODE" = dt ] || [ "$MODE" = cable ] || [ "$MODE" = vbus ] || [ "$MODE" = uc120 ]; } && echo "RESULT: NOT BOUND AT BOOT (the fix DT booted but spi-qup did not bind f9966000.spi; see the kernel log lines above; nothing read)" ||
         echo "RESULT: NOT BOUND (see the lumia-usbc-spi lines above; nothing read)"
         flush
         exit 0
@@ -182,8 +254,65 @@ if [ "$MODE" != probe ]; then
     flush
     n=$(dmesg | wc -l)
     t0=$(date '+%Y-%m-%d %H:%M:%S')
+    if [ "$MODE" = uc120 ]; then
+        D=/sys/bus/spi/devices/spi0.0
+        r=
+        if [ ! -e $D ]; then
+            r="NOT BOUND (no spi0.0)"
+        elif [ "$(readlink -f $D/of_node 2>/dev/null | sed 's#.*/devicetree/base##; s#.*/device-tree##')" != /soc@0/spi@f9966000/ice5lp2k@0 ]; then
+            r="NOT BOUND (spi0.0 is not the UC120 node: $(readlink -f $D/of_node 2>/dev/null))"
+        elif [ -L $D/driver ] || [ -e $D/driver ]; then
+            r="NOT BOUND (spi0.0 already has driver $(basename "$(readlink $D/driver)"))"
+        elif ! insmod $KT; then
+            r="NOT BOUND (insmod failed)"
+            dmesg | tail -n +$((n + 1)) | tail -n 10 | sed 's/^/  /'
+        else
+            echo lumia-uc120 > $D/driver_override && echo spi0.0 > /sys/bus/spi/drivers/lumia-uc120/bind ||
+                echo "  bind returned an error"
+            sleep 2
+            drv=$(readlink $D/driver 2>/dev/null)
+            PT=$(ls -d /sys/class/typec/port[0-9]* 2>/dev/null | grep -v -- -partner | head -n 1)
+            if [ "${drv##*/}" != lumia-uc120 ]; then
+                r="NOT BOUND (see the lumia-uc120 lines)"
+            elif [ -z "$PT" ]; then
+                r="NOT BOUND (bound, but no port in /sys/class/typec)"
+            fi
+        fi
+        if [ -z "$r" ]; then
+            echo "  bound; Type-C port ${PT##*/}: type $(cat $PT/port_type 2>/dev/null), revision $(cat $PT/usb_typec_revision 2>/dev/null), orientation $(cat $PT/orientation 2>/dev/null); interrupt: $(i=$(grep lumia-uc120 /proc/interrupts | tr -s ' '); echo "${i:-none}")"
+            echo "  watching for up to $CABLE_S s from $(up) s (/sys/class/typec, usb online):"
+            flush
+            typec_watch $CABLE_S $PT
+            irq=$(grep lumia-uc120 /proc/interrupts | awk '{s = 0; for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+$/) s += $i; else break; print s}')
+        fi
+        L=$(journalctl -k -b 0 --since "$t0" --no-pager -o short-monotonic | grep -E "$KP|spi_qup|f9966000")
+        echo "$L" | sed 's/^\[[ 0-9.]*\] /  /'
+        flush
+        echo "== result at $(up) s"
+        if [ -z "$r" ]; then
+            d="partner at the start: $TW_START; $TW_A attaches and $TW_D detaches in /sys/class/typec, orientation seen: ${TW_ORI:-none}, current seen: ${TW_CUR:-none}, $TW_U unplugs, ${irq:-no} interrupts (stays bound until reboot)"
+            echo "$L" | grep -q -E 'did not take|no more clears|was not registered' && d="$d; a write or a registration did not take"
+            if [ $TW_A -ge 1 ] && [ $TW_D -ge 1 ]; then r="WORKING: $d"
+            elif [ $TW_U = 0 ]; then r="BOUND, NO CABLE CHANGES: $d"
+            else r="BOUND, NOT ALL SEEN: $d"; fi
+        fi
+        echo "RESULT: $r"
+        flush
+        exit 0
+    fi
     if insmod $KT $KA; then
-        sleep 1
+        if [ "$MODE" = cable ] || [ "$MODE" = vbus ]; then
+            sleep 1
+            if dmesg | tail -n +$((n + 1)) | grep -q "$KP: done: result: SKIPPED"; then
+                echo "  the module skipped: nothing to watch"
+            else
+                echo "  watching for up to $CABLE_S s from $(up) s (UDC state, usb online, usb0 carrier changes):"
+                flush
+                sysfs_watch $((CABLE_S + 5)) $KP
+            fi
+        else
+            sleep 1
+        fi
         L=$(dmesg | tail -n +$((n + 1)) | grep -E "$KP:|spi_qup|f9966000")
         echo "$L" | grep -q "$KP: done" ||
             L=$(journalctl -k -b 0 --since "$t0" --no-pager -o short-monotonic | grep -E "$KP:|spi_qup|f9966000")
