@@ -10,8 +10,8 @@
  * charger as qpnp-smbcharger and the msm USB driver do: 1500 mA for a wall charger (DCP, "other") or charging port
  * (CDP), 900 mA for a PC port (SDP, see input_limit), 500 mA for an undetected source and after removal. The USB
  * source-detect interrupt makes the change at once (a PC port must not get the higher limit); the 10 s poll checks
- * it again. AICL, the charge
- * enable and the temperature limits stay as they are.
+ * it again. The charge enable and the temperature limits stay as they are; AICL is set up as the vendor does
+ * (see "AICL" below).
  *
  * The fuel gauge's memory interface (FG_MEMIF: access request, control, address) is written to read the battery's
  * voltage, current and temperature from the gauge's memory every 30 s, as qpnp-fg.c does (sram=0 turns that off).
@@ -20,11 +20,44 @@
  * charger state are logged every input_log seconds (default 30, 0 = off), with the battery current: reads only,
  * of the registers the probe-time input line already reads. Added 2026-12-19 when a PC port stopped charging.
  *
+ * Also reads only (2026-12-23, after charging stopped about a minute into two warm boots with every fault flag
+ * clear and stayed off until a power cycle): the input lines carry the MISC interrupt status (bit 2: the vendor
+ * DT's safety-timeout interrupt), the charger watchdog setting the UEFI leaves on (MISC 0xf1, 0x41 in every
+ * survey; Windows pets it, Linux never has) and the latched interrupt status of CHGR, BAT_IF and MISC (interrupts
+ * that fired since they were last cleared, which Linux never does for these three); and a charge cycle that ends
+ * or starts again while the input stays the same gets a full input line, so a stop is logged within one poll.
+ *
+ * The charger watchdog (2026-12-26, approved by the user): that logging named the stop on 2026-12-25. The UEFI leaves
+ * the watchdog on; booted with the battery at about 8 % or less it sets WD_CFG 0x47 (0x41 otherwise), and then the
+ * watchdog expired 49-57 s into each boot (MISC RT_STS bit 2) and charging stopped until a power cycle, battery cool.
+ * With 0x41 RT_STS bit 2 never set. Windows pets it (qcpmic8994.sys PET_WDOG), Linux never had. The driver now pets
+ * it at probe and at every poll, as Windows does (wdog_pet; wdog=0 turns it off, independent of charger=), and
+ * restarts charging once if it finds a stop the watchdog caused anyway (wdog_check). It is not turned off: it still
+ * stops charging if Linux hangs.
+ *
  * Register meanings from the Nexus 5X (bullhead, MSM8992 + PMI8994) vendor drivers qpnp-smbcharger.c and
  * qpnp-fg.c; the status logic follows theirs (get_prop_batt_status, is_usb_present, is_dc_present, the FG's
  * capacity scaling). Peripherals come from the device tree node (one "reg" per peripheral, by name), and each
  * one's type and subtype is checked at probe: reading a PMIC address with no peripheral behind it reset the
  * phone (battery survey 1), so nothing outside the listed peripherals is ever read.
+ *
+ * USB Power Delivery (2026-12-28, USBC-DESIGN.md "The PD contract's 2 A to the charger"): on a PD test boot the
+ * USB-C driver lumia-uc120 registers the power supply "lumia-uc120-source" with supplied_to "usb". Each change it
+ * makes runs the poll at once (usb_external_power_changed), and input_limit raises the limit to the contract's
+ * current (the largest ilim_ma step not above it; 2000 mA, the table's top, for the dock's 5 V 2 A) while the
+ * source is online with USB type PD, once the BC1.2 detection has a result. That is how Windows charges on a
+ * contract (tyc.dll reports it to UcmCx; qcbattmngr8994.sys caps it only by a thermal IusbMax, unset on the
+ * Talkman). Without that supply or a contract nothing changes; removal still drops to 500 mA; AICL stays on.
+ *
+ * AICL (2026-12-29, USBC-DESIGN.md "Why it does not charge faster"): the charger charged only on boots where its
+ * AICL had finished (ICL_STS_2 bits 5:4 = 0, high-current mode); on the rest the input stayed near the USB 500 mA
+ * level whatever IL_CFG said. qpnp-smbcharger's hw_init hands the USB mode to the CMD_IL bits (CHGPTH_CFG bits 2:1
+ * = 0), which this driver never did; the UEFI leaves them set (CHGPTH_CFG 0x0f). The driver now clears those two
+ * bits as the vendor does and reruns AICL after each input-limit change (smbchg_rerun_aicl: USB_AICL_CFG bit 2 off,
+ * 50 ms, on), logging the AICL state around it (aicl_update). Test boot 2026-12-29 on the dock: high-current mode at
+ * once, AICL done within 1 s of each rerun, the battery +330 mA at 900 mA and +980 mA on the 2 A contract (baseline
+ * boot -97 mA). On by default since; aicl=0 (lumia-battery: noaicl.flag) leaves CHGPTH_CFG and AICL alone. The
+ * input line logs CHGPTH_CFG, USBIN_CHGR_CFG and FV_STS (reads).
  *
  * Linux 7.3.8 has no PMI8994 charger or fuel gauge driver (upstream has PM8941 SMBB and PMI8998 SMB2 only).
  */
@@ -45,8 +78,11 @@
 #define PERPH_TYPE		0x04
 #define PERPH_SUBTYPE		0x05
 #define RT_STS			0x10
+#define INT_LATCHED_STS		0x18		/* interrupts that fired since the last INT_LATCHED_CLR (0x14) */
 
 /* CHGR */
+#define FV_STS			0x0c
+#define  AICL_INPUT_STS		BIT(6)		/* the input is limited by AICL (qpnp-smbcharger) */
 #define CHGR_STS		0x0e
 #define  CHGR_STS_HOLD_OFF	BIT(3)
 #define  CHGR_STS_TYPE		GENMASK(2, 1)
@@ -83,7 +119,9 @@
 /* USB_CHGPTH */
 #define ICL_STS_1		0x07
 #define  ICL_STS_MASK		GENMASK(4, 0)
+#define  AICL_STS		BIT(5)		/* AICL done (qpnp-smbcharger smbchg_is_aicl_complete) */
 #define ICL_STS_2		0x09
+#define  ICL_MODE		GENMASK(5, 4)	/* 0: high-current mode, AICL runs; else USB 100/500 mA ("AICL not enabled") */
 #define  USBIN_ACTIVE_PWR_SRC	BIT(1)
 #define INPUT_STS		0x0d
 #define  USBIN_9V		BIT(5)
@@ -100,7 +138,12 @@
 #define  IL_500MA		4
 #define  IL_900MA		9
 #define  IL_1500MA		16
-#define USB_AICL_CFG		0xf3		/* bit 2: AICL on (bootloader: 0x0c) */
+#define USBIN_CHGR_CFG		0xf1		/* adapter allowance (read only) */
+#define USB_AICL_CFG		0xf3		/* bit 2: AICL on (bootloader: 0x0c); secured */
+#define  AICL_EN		BIT(2)
+#define CHGPTH_CFG		0xf4		/* secured; qpnp-smbcharger hw_init clears bits 2:1 */
+#define  USB51_COMMAND_POL	BIT(2)		/* the 100/500 mA polarity of CMD_IL bit 1 */
+#define  USB51AC_CTRL		BIT(1)		/* 1: the USB mode is not taken from the CMD_IL bits (vendor: 0) */
 
 /* DC_CHGPTH (the wireless charging input) */
 #define  DC_RT_UV		BIT(0)		/* in RT_STS */
@@ -108,6 +151,11 @@
 
 /* MISC */
 #define IDEV_STS		0x08		/* automatic power source detection result, bits 7:4 */
+#define  MISC_RT_WDOG		BIT(2)		/* in RT_STS: charger watchdog expired (vendor DT: safety-timeout) */
+#define WDOG_PET		0x40		/* secured; bit 7 pets the charger watchdog (Windows PET_WDOG); reads 00 */
+#define  WDOG_PET_BIT		BIT(7)
+#define WD_CFG			0xf1		/* charger watchdog: bit 0 on, bits 6:5 timeout (Windows driver); read only */
+#define  WD_EN			BIT(0)
 
 /* FG_SOC */
 #define SOC_MONOTONIC_SOC	0x09
@@ -142,6 +190,14 @@ static unsigned int input_log = 30;
 module_param(input_log, uint, 0444);
 MODULE_PARM_DESC(input_log, "seconds between input-limit log lines while a charger or PC port is connected (0 = off)");
 
+static bool aicl = true;
+module_param(aicl, bool, 0444);
+MODULE_PARM_DESC(aicl, "USB mode by the CMD_IL bits as qpnp-smbcharger, AICL rerun after each input-limit change (default on; needs charger)");
+
+static bool wdog = true;
+module_param(wdog, bool, 0444);
+MODULE_PARM_DESC(wdog, "pet the charger watchdog the UEFI leaves on, as Windows does, and restart charging once after it expires (default on)");
+
 enum { CHGR, BAT_IF, USB_CHGPTH, DC_CHGPTH, MISC, FG_SOC, FG_MEMIF, NUM_PERPH };
 
 static const struct {
@@ -171,7 +227,11 @@ struct lumia_batt {
 	u16 base[NUM_PERPH];
 	struct power_supply *batt, *usb, *dc;
 	struct delayed_work poll;
+	bool poll_ready;	/* usb_external_power_changed may queue the poll (set at the end of probe) */
+	bool aicl_cfg_done;	/* aicl: CHGPTH_CFG checked (first poll) */
+	bool aicl_rerun;	/* aicl: rerun AICL at the next poll with a detected source */
 	int last_status, last_capacity, last_usb, last_dc, last_type;
+	bool last_cycle;	/* a charge cycle was running at the last poll (CHGR_STS charge type not none) */
 	unsigned int detect_polls;	/* 1 s polls spent waiting for the charger detection */
 	int full_design_uah, full_design_uwh;	/* monitored-battery, read once (each lookup allocates) */
 	/* from the fuel gauge's memory, updated by the poll work every SRAM_PERIOD_MS */
@@ -182,6 +242,15 @@ struct lumia_batt {
 	unsigned long sram_next;
 	unsigned int sram_errors;
 	unsigned long input_next;	/* next periodic input-limit line (input_log) */
+	/* charger watchdog (wdog_pet, wdog_check) */
+	u8 wd_cfg;		/* WD_CFG at the last pet */
+	bool wd_logged;		/* the first pet, or the watchdog being off, was logged */
+	unsigned int wd_errors;	/* failed pets */
+	bool wd_expired;	/* MISC RT_STS bit 2 at the last poll */
+	bool wd_stuck;		/* input present, no charge cycle, watchdog expired: since wd_stuck_at */
+	bool wd_restarted;	/* charging was restarted once in this stop, at wd_restart_at */
+	bool wd_reported;	/* the restart's outcome was logged */
+	unsigned long wd_stuck_at, wd_restart_at;
 };
 
 static int rd(struct lumia_batt *lb, int p, u8 off, u8 *val)
@@ -568,6 +637,15 @@ static const struct power_supply_desc batt_desc = {
 	.get_property = batt_get,
 };
 
+/* lumia-uc120-source (supplied_to "usb") changed: a contract came or went; run the poll now (input limit first) */
+static void usb_external_power_changed(struct power_supply *psy)
+{
+	struct lumia_batt *lb = power_supply_get_drvdata(psy);
+
+	if (lb && READ_ONCE(lb->poll_ready))
+		mod_delayed_work(system_wq, &lb->poll, 0);
+}
+
 static const struct power_supply_desc usb_desc = {
 	.name = "usb",
 	.type = POWER_SUPPLY_TYPE_USB,
@@ -576,6 +654,7 @@ static const struct power_supply_desc usb_desc = {
 	.properties = usb_props,
 	.num_properties = ARRAY_SIZE(usb_props),
 	.get_property = usb_get,
+	.external_power_changed = usb_external_power_changed,
 };
 
 static const struct power_supply_desc dc_desc = {
@@ -629,23 +708,108 @@ static void charge_enable(struct lumia_batt *lb)
  * its reset value 1. The UEFI's charging setup leaves it 0 (CMD_IL 0x05), and every boot with that state (charger
  * tests 1-3, 2026-12-15) never enabled charging on insertion, while every boot with it set did.
  */
+/*
+ * The PD contract's limit as an ilim_ma index, or -1: lumia-uc120-source (supplied_to "usb") online with USB type PD,
+ * the largest step not above its current_max (2000 mA, the table's top, for the dock's 2 A).
+ */
+static int pd_limit(struct lumia_batt *lb)
+{
+	union power_supply_propval on = {}, type = {}, ua = {};
+	int i;
+
+	if (power_supply_get_property_from_supplier(lb->usb, POWER_SUPPLY_PROP_ONLINE, &on) || !on.intval ||
+	    power_supply_get_property_from_supplier(lb->usb, POWER_SUPPLY_PROP_USB_TYPE, &type) ||
+	    type.intval != POWER_SUPPLY_USB_TYPE_PD ||
+	    power_supply_get_property_from_supplier(lb->usb, POWER_SUPPLY_PROP_CURRENT_MAX, &ua))
+		return -1;
+	for (i = ARRAY_SIZE(ilim_ma) - 1; i >= 0 && ilim_ma[i] * 1000 > ua.intval; i--)
+		;
+	return i;
+}
+
 static void input_limit(struct lumia_batt *lb, int type)
 {
 	u8 want = (type == POWER_SUPPLY_USB_TYPE_DCP || type == POWER_SUPPLY_USB_TYPE_CDP) ? IL_1500MA :
 		  type == POWER_SUPPLY_USB_TYPE_SDP ? IL_900MA : IL_500MA;
 	const u8 mode = USBIN_HC_MODE | USB51_500MA;
+	int pd = type == POWER_SUPPLY_USB_TYPE_UNKNOWN ? -1 : pd_limit(lb);	/* removed or not detected yet: no PD */
 	u8 il, cmd;
 
+	if (pd > want)
+		want = pd;
 	if (rd(lb, USB_CHGPTH, IL_CFG, &il) || rd(lb, USB_CHGPTH, CMD_IL, &cmd))
 		return;
 	if ((il & IL_MASK) != want) {
 		if (sec_write(lb, USB_CHGPTH, IL_CFG, IL_MASK, want))
 			return;
-		dev_info(lb->dev, "USB input limit %d mA -> %d mA (type %d)\n", ilim_ua(il & IL_MASK) / 1000,
-			 ilim_ua(want) / 1000, type);
+		dev_info(lb->dev, "USB input limit %d mA -> %d mA (type %d%s)\n", ilim_ua(il & IL_MASK) / 1000,
+			 ilim_ua(want) / 1000, type, pd == want ? ", PD contract" : "");
+		lb->aicl_rerun = true;
 	}
-	if ((cmd & mode) != mode && !regmap_update_bits(lb->map, lb->base[USB_CHGPTH] + CMD_IL, mode, mode))
+	if ((cmd & mode) != mode && !regmap_update_bits(lb->map, lb->base[USB_CHGPTH] + CMD_IL, mode, mode)) {
 		dev_info(lb->dev, "USB input mode (CMD_IL) 0x%02x -> 0x%02x\n", cmd, (u8)(cmd | mode));
+		lb->aicl_rerun = true;
+	}
+}
+
+/* The AICL state (reads only): ICL_STS_1 bit 5 done, ICL_STS_2 bits 5:4 the mode, RT_STS bit 5, FV_STS bit 6 */
+static void aicl_state(struct lumia_batt *lb, char *buf, size_t len)
+{
+	u8 c1, c2, rt, fv, cfg;
+
+	if (rd(lb, USB_CHGPTH, ICL_STS_1, &c1) || rd(lb, USB_CHGPTH, ICL_STS_2, &c2) ||
+	    rd(lb, USB_CHGPTH, RT_STS, &rt) || rd(lb, CHGR, FV_STS, &fv) || rd(lb, USB_CHGPTH, CHGPTH_CFG, &cfg)) {
+		scnprintf(buf, len, "read failed");
+		return;
+	}
+	scnprintf(buf, len, "icl1 %02x icl2 %02x usb_rt %02x fv_sts %02x chgpth_cfg %02x (%s, AICL %s, limit in effect %d mA)",
+		  c1, c2, rt, fv, cfg, FIELD_GET(ICL_MODE, c2) ? "not high-current" : "high-current",
+		  (c1 & AICL_STS) ? "done" : "not done", ilim_ua(c1 & ICL_STS_MASK) / 1000);
+}
+
+/*
+ * aicl (default on): at the first poll, after the input limit is set, hand the USB mode to the CMD_IL bits as
+ * qpnp-smbcharger's hw_init does ("control USB suspend via command bits and set correct 100/500mA polarity":
+ * CHGPTH_CFG USB51_COMMAND_POL | USB51AC_CTRL = 0); then, with a detected source, after each input-limit change,
+ * rerun AICL as smbchg_rerun_aicl does (USB_AICL_CFG bit 2 off, 50 ms, on), logging the state before and 1 s after.
+ */
+static void aicl_update(struct lumia_batt *lb)
+{
+	char before[200], after[200];
+	u8 cfg;
+	int ret;
+
+	if (!aicl)
+		return;
+	if (!lb->aicl_cfg_done) {
+		lb->aicl_cfg_done = true;
+		lb->aicl_rerun = true;
+		if (rd(lb, USB_CHGPTH, CHGPTH_CFG, &cfg)) {
+			dev_info(lb->dev, "AICL: CHGPTH_CFG not read\n");
+		} else if (cfg & (USB51_COMMAND_POL | USB51AC_CTRL)) {
+			ret = sec_write(lb, USB_CHGPTH, CHGPTH_CFG, USB51_COMMAND_POL | USB51AC_CTRL, 0);
+			dev_info(lb->dev, "AICL: CHGPTH_CFG 0x%02x -> 0x%02x (%d): USB mode by the CMD_IL bits, as qpnp-smbcharger\n",
+				 cfg, (u8)(cfg & ~(USB51_COMMAND_POL | USB51AC_CTRL)), ret);
+		} else {
+			dev_info(lb->dev, "AICL: CHGPTH_CFG 0x%02x: the CMD_IL bits already set the USB mode\n", cfg);
+		}
+	}
+	if (!lb->aicl_rerun || !usb_present(lb) || usb_type(lb) == POWER_SUPPLY_USB_TYPE_UNKNOWN)
+		return;
+	lb->aicl_rerun = false;
+	aicl_state(lb, before, sizeof(before));
+	ret = sec_write(lb, USB_CHGPTH, USB_AICL_CFG, AICL_EN, 0);
+	if (ret) {
+		dev_info(lb->dev, "AICL: off failed (%d), no rerun\n", ret);
+		return;
+	}
+	msleep(50);
+	ret = sec_write(lb, USB_CHGPTH, USB_AICL_CFG, AICL_EN, AICL_EN);
+	if (ret)	/* AICL must not stay off */
+		ret = sec_write(lb, USB_CHGPTH, USB_AICL_CFG, AICL_EN, AICL_EN);
+	msleep(1000);
+	aicl_state(lb, after, sizeof(after));
+	dev_info(lb->dev, "AICL rerun (on again: %d): before: %s; 1 s after: %s\n", ret, before, after);
 }
 
 /*
@@ -659,11 +823,15 @@ static void log_input(struct lumia_batt *lb)
 		{ USB_CHGPTH, ICL_STS_1, "icl1" }, { USB_CHGPTH, ICL_STS_2, "icl2" },
 		{ USB_CHGPTH, USBIN_HVDCP_STS, "hvdcp" }, { USB_CHGPTH, CMD_IL, "cmd_il" },
 		{ USB_CHGPTH, IL_CFG, "il_cfg" }, { USB_CHGPTH, USB_AICL_CFG, "aicl_cfg" },
+		{ USB_CHGPTH, CHGPTH_CFG, "chgpth_cfg" }, { USB_CHGPTH, USBIN_CHGR_CFG, "usbin_cfg" },
+		{ CHGR, FV_STS, "fv_sts" },
 		{ CHGR, CHGR_STS, "chgr_sts" }, { CHGR, RT_STS, "chgr_rt" }, { CHGR, CHGR_CFG2, "cfg2" },
 		{ CHGR, SFT_CFG, "sft" }, { CHGR, VFLOAT_CFG, "vfloat" }, { CHGR, FCC_CFG, "fcc" },
 		{ BAT_IF, CMD_CHG, "cmd_chg" }, { BAT_IF, RT_STS, "bat_rt" },
+		{ MISC, RT_STS, "misc_rt" }, { MISC, WD_CFG, "wd_cfg" }, { CHGR, INT_LATCHED_STS, "chgr_lat" },
+		{ BAT_IF, INT_LATCHED_STS, "bat_lat" }, { MISC, INT_LATCHED_STS, "misc_lat" },
 	};
-	char buf[320];
+	char buf[400];
 	int i, n = 0;
 	u8 v;
 
@@ -677,22 +845,153 @@ static void log_input(struct lumia_batt *lb)
  * Periodic input check (reads only, input_log seconds): the input current limit in effect after AICL (ICL_STS_1
  * bits 4:0, an ilim_ma index; AICL lowers it when the source's voltage sags), the configured limit (IL_CFG), and
  * the charger state, with the fuel gauge's last battery current. icl2 = ICL_STS_2 (bit 1: USB is the active source).
+ * bat_rt, misc_rt and wd (MISC WD_CFG) as in log_input; the battery temperature with the current.
  */
 static void log_input_now(struct lumia_batt *lb)
 {
-	u8 icl1, icl2, in, il, chg, chg_rt;
+	u8 icl1, icl2, in, il, chg, chg_rt, bat_rt, misc_rt, wd;
 
 	if (rd(lb, USB_CHGPTH, ICL_STS_1, &icl1) || rd(lb, USB_CHGPTH, ICL_STS_2, &icl2) ||
 	    rd(lb, USB_CHGPTH, INPUT_STS, &in) || rd(lb, USB_CHGPTH, IL_CFG, &il) ||
-	    rd(lb, CHGR, CHGR_STS, &chg) || rd(lb, CHGR, RT_STS, &chg_rt))
+	    rd(lb, CHGR, CHGR_STS, &chg) || rd(lb, CHGR, RT_STS, &chg_rt) || rd(lb, BAT_IF, RT_STS, &bat_rt) ||
+	    rd(lb, MISC, RT_STS, &misc_rt) || rd(lb, MISC, WD_CFG, &wd))
 		return;
 	if (lb->sram_ok)
-		dev_info(lb->dev, "input now: limit in effect %d mA (icl1 %02x, icl2 %02x), set %d mA, input %02x, chgr_sts %02x, chgr_rt %02x; battery %d mA, %d mV\n",
+		dev_info(lb->dev, "input now: limit in effect %d mA (icl1 %02x, icl2 %02x), set %d mA, input %02x, chgr_sts %02x, chgr_rt %02x, bat_rt %02x, misc_rt %02x, wd %02x; battery %d mA, %d mV, %d.%d C\n",
 			 ilim_ua(icl1 & ICL_STS_MASK) / 1000, icl1, icl2, ilim_ua(il & IL_MASK) / 1000, in, chg, chg_rt,
-			 lb->current_ua / 1000, lb->voltage_uv / 1000);
+			 bat_rt, misc_rt, wd, lb->current_ua / 1000, lb->voltage_uv / 1000, lb->temp_dc / 10,
+			 abs(lb->temp_dc % 10));
 	else
-		dev_info(lb->dev, "input now: limit in effect %d mA (icl1 %02x, icl2 %02x), set %d mA, input %02x, chgr_sts %02x, chgr_rt %02x\n",
-			 ilim_ua(icl1 & ICL_STS_MASK) / 1000, icl1, icl2, ilim_ua(il & IL_MASK) / 1000, in, chg, chg_rt);
+		dev_info(lb->dev, "input now: limit in effect %d mA (icl1 %02x, icl2 %02x), set %d mA, input %02x, chgr_sts %02x, chgr_rt %02x, bat_rt %02x, misc_rt %02x, wd %02x\n",
+			 ilim_ua(icl1 & ICL_STS_MASK) / 1000, icl1, icl2, ilim_ua(il & IL_MASK) / 1000, in, chg, chg_rt,
+			 bat_rt, misc_rt, wd);
+}
+
+/* A charge cycle is running: CHGR_STS charge type pre, fast or taper (taper stays after a full charge ends) */
+static bool charge_cycle(struct lumia_batt *lb)
+{
+	u8 sts;
+
+	return !rd(lb, CHGR, CHGR_STS, &sts) && FIELD_GET(CHGR_STS_TYPE, sts) != CHG_TYPE_NONE;
+}
+
+/*
+ * Pet the charger watchdog when it is on (WD_CFG bit 0), as Windows does (qcpmic8994.sys PET_WDOG): unlock the MISC
+ * peripheral (SEC_ACCESS 0xa5), then bit 7 of MISC 0x40, written even if it reads back set (regmap_write_bits; a
+ * skipped write would leave the unlock armed). At probe and at every poll (10 s, 1 s while the charger detection
+ * runs); the watchdog expired about 50 s into the boots that did not pet it.
+ */
+static void wdog_pet(struct lumia_batt *lb)
+{
+	u8 cfg;
+	int ret;
+
+	if (!wdog || rd(lb, MISC, WD_CFG, &cfg))
+		return;
+	if (!(cfg & WD_EN)) {
+		if (!lb->wd_logged || cfg != lb->wd_cfg)
+			dev_info(lb->dev, "charger watchdog off (WD_CFG 0x%02x): not petted\n", cfg);
+		lb->wd_logged = true;
+		lb->wd_cfg = cfg;
+		return;
+	}
+	ret = regmap_write(lb->map, lb->base[MISC] + SEC_ACCESS, SEC_ACCESS_VALUE) ?:
+	      regmap_write_bits(lb->map, lb->base[MISC] + WDOG_PET, WDOG_PET_BIT, WDOG_PET_BIT);
+	if (ret) {
+		if (!lb->wd_errors++)
+			dev_warn(lb->dev, "charger watchdog: pet failed (%d)\n", ret);
+		return;
+	}
+	if (!lb->wd_logged || cfg != lb->wd_cfg)
+		dev_info(lb->dev, "charger watchdog on (WD_CFG 0x%02x): petted at every poll (MISC 0x40 bit 7)\n", cfg);
+	lb->wd_logged = true;
+	lb->wd_cfg = cfg;
+}
+
+/*
+ * Charge enable off for 200 ms and on again (BAT_IF CMD_CHG, polarity from CHGR_CFG2 as in charge_enable; charger
+ * test 3 did the same). charge_enable puts it back at the next poll if the second write fails.
+ */
+static int charge_restart(struct lumia_batt *lb)
+{
+	u8 cfg2, on;
+	int ret;
+
+	ret = rd(lb, CHGR, CHGR_CFG2, &cfg2);
+	if (ret)
+		return ret;
+	if (cfg2 & CHG_EN_SRC_PIN)
+		return -EPERM;
+	on = (cfg2 & CHG_EN_ACTIVE_LOW) ? 0 : EN_BAT_CHG;
+	ret = regmap_update_bits(lb->map, lb->base[BAT_IF] + CMD_CHG, EN_BAT_CHG, on ^ EN_BAT_CHG);
+	if (ret)
+		return ret;
+	msleep(200);
+	return regmap_update_bits(lb->map, lb->base[BAT_IF] + CMD_CHG, EN_BAT_CHG, on);
+}
+
+#define WDOG_RESTART_MS		15000
+
+/*
+ * After the poll's pet: log the watchdog's expired status (MISC RT_STS bit 2) when it changes. A stop it caused
+ * anyway (input present, no charge cycle, bit 2 set; on 2026-12-23 and 25 such a stop lasted through re-plugs until
+ * a power cycle) gets one charging restart 15 s later if the pets have not brought charging back, only with no
+ * battery temperature or voltage fault, no termination and no inhibit (and charger=1); its outcome is logged 15 s
+ * after that. Once per stop: a new stop needs a charge cycle or the input's removal first.
+ */
+static void wdog_check(struct lumia_batt *lb, bool input, bool cycle)
+{
+	u8 misc_rt, chgr_rt, bat_rt, cfg = 0;
+	bool expired;
+	int ret;
+
+	if (rd(lb, MISC, RT_STS, &misc_rt))
+		return;
+	expired = misc_rt & MISC_RT_WDOG;
+	if (expired != lb->wd_expired)
+		dev_info(lb->dev, rd(lb, MISC, WD_CFG, &cfg) ? "charger watchdog %s (misc_rt 0x%02x)\n" :
+			 "charger watchdog %s (misc_rt 0x%02x, WD_CFG 0x%02x)\n",
+			 expired ? "expired" : "no longer expired", misc_rt, cfg);
+	lb->wd_expired = expired;
+
+	if (!input || cycle) {
+		if (lb->wd_restarted && !lb->wd_reported)
+			dev_info(lb->dev, "charger watchdog: charging %s after the restart\n",
+				 cycle ? "running again" : "input removed");
+		lb->wd_stuck = lb->wd_restarted = lb->wd_reported = false;
+		return;
+	}
+	if (!expired && !lb->wd_stuck)
+		return;
+	if (!lb->wd_stuck) {
+		lb->wd_stuck = true;
+		lb->wd_stuck_at = jiffies;
+		return;
+	}
+	if (!lb->wd_restarted) {
+		if (!wdog || !charger || time_before(jiffies, lb->wd_stuck_at + msecs_to_jiffies(WDOG_RESTART_MS)))
+			return;
+		if (rd(lb, CHGR, RT_STS, &chgr_rt) || rd(lb, BAT_IF, RT_STS, &bat_rt))
+			return;
+		lb->wd_restarted = true;
+		lb->wd_restart_at = jiffies;
+		if ((bat_rt & (BAT_RT_HOT_HARD | BAT_RT_HOT_SOFT | BAT_RT_COLD_HARD | BAT_RT_COLD_SOFT | BAT_RT_OV)) ||
+		    (chgr_rt & (CHGR_RT_TCC_REACHED | CHGR_RT_INHIBIT))) {
+			lb->wd_reported = true;
+			dev_info(lb->dev, "charger watchdog: charging stopped, not restarted (chgr_rt 0x%02x, bat_rt 0x%02x)\n",
+				 chgr_rt, bat_rt);
+			return;
+		}
+		ret = charge_restart(lb);
+		dev_info(lb->dev, "charger watchdog: charging stopped for %u s with the input present: charge enable cycled (%d)\n",
+			 jiffies_to_msecs(jiffies - lb->wd_stuck_at) / 1000, ret);
+		return;
+	}
+	if (!lb->wd_reported && time_after_eq(jiffies, lb->wd_restart_at + msecs_to_jiffies(WDOG_RESTART_MS))) {
+		lb->wd_reported = true;
+		dev_warn(lb->dev, "charger watchdog: charging did not start again after the restart\n");
+		log_input(lb);
+	}
 }
 
 /*
@@ -704,9 +1003,12 @@ static void lumia_batt_poll(struct work_struct *work)
 	struct lumia_batt *lb = container_of(to_delayed_work(work), struct lumia_batt, poll);
 	int status, usb = usb_present(lb), dc = dc_present(lb), type = usb_type(lb), cap = -1;
 	unsigned long next = msecs_to_jiffies(POLL_MS);
+	bool cycle;
 
+	wdog_pet(lb);
 	if (charger) {
 		input_limit(lb, type);
+		aicl_update(lb);
 		charger_config(lb);
 		charge_enable(lb);
 		if (usb && type == POWER_SUPPLY_USB_TYPE_UNKNOWN && lb->detect_polls++ < 10)
@@ -731,6 +1033,28 @@ static void lumia_batt_poll(struct work_struct *work)
 		log_input_now(lb);
 		lb->input_next = jiffies + msecs_to_jiffies(input_log * 1000);
 	}
+	/*
+	 * A charge cycle ending or starting again while the input stays the same (an input change is logged above):
+	 * every register of the input line at that moment (reads only). 2026-12-23: two boots stopped charging this
+	 * way about a minute in, and a full line was only logged at the next input change, too late to see why.
+	 */
+	cycle = (usb || dc) && charge_cycle(lb);
+	if ((usb || dc) && cycle != lb->last_cycle && usb == lb->last_usb && dc == lb->last_dc &&
+	    type == lb->last_type) {
+		int pct = -1;
+
+		capacity(lb, &pct);
+		if (lb->sram_ok)
+			dev_info(lb->dev, "charge cycle %s, input unchanged: capacity %d%%, battery %d mA, %d mV, %d.%d C\n",
+				 cycle ? "running again" : "ended", pct, lb->current_ua / 1000, lb->voltage_uv / 1000,
+				 lb->temp_dc / 10, abs(lb->temp_dc % 10));
+		else
+			dev_info(lb->dev, "charge cycle %s, input unchanged: capacity %d%%\n",
+				 cycle ? "running again" : "ended", pct);
+		log_input(lb);
+	}
+	wdog_check(lb, usb || dc, cycle);
+	lb->last_cycle = cycle;
 	status = batt_status(lb);
 	capacity(lb, &cap);
 	if (usb != lb->last_usb)
@@ -762,7 +1086,7 @@ static void lumia_batt_stop(void *data)
 {
 	struct lumia_batt *lb = data;
 
-	cancel_delayed_work_sync(&lb->poll);
+	disable_delayed_work_sync(&lb->poll);	/* not cancel: a late usb_external_power_changed queues nothing */
 	if (charger)	/* whatever is plugged in next must start at 500 mA */
 		input_limit(lb, POWER_SUPPLY_USB_TYPE_UNKNOWN);
 }
@@ -799,6 +1123,8 @@ static int lumia_batt_probe(struct platform_device *pdev)
 					     perph[i].name, base, t, s, perph[i].type, perph[i].subtype);
 	}
 
+	wdog_pet(lb);	/* first, before the watchdog can expire (about 50 s into the boot when nothing petted it) */
+
 	cfg.drv_data = lb;
 	lb->batt = devm_power_supply_register(dev, &batt_desc, &cfg);
 	if (IS_ERR(lb->batt))
@@ -820,6 +1146,7 @@ static int lumia_batt_probe(struct platform_device *pdev)
 	lb->last_capacity = cap;
 	lb->last_usb = usb_present(lb);
 	lb->last_dc = dc_present(lb);
+	lb->last_cycle = (lb->last_usb || lb->last_dc) && charge_cycle(lb);
 	INIT_DELAYED_WORK(&lb->poll, lumia_batt_poll);
 	lb->last_type = usb_type(lb);
 	ret = devm_add_action_or_reset(dev, lumia_batt_stop, lb);
@@ -838,6 +1165,7 @@ static int lumia_batt_probe(struct platform_device *pdev)
 	lb->sram_next = jiffies;
 	lb->input_next = jiffies + msecs_to_jiffies(input_log * 1000);	/* 0 would read as "in the future" for 5 min */
 	log_input(lb);
+	WRITE_ONCE(lb->poll_ready, true);	/* every field the poll uses is set */
 	schedule_delayed_work(&lb->poll, msecs_to_jiffies(2000));	/* the first memory read off the probe path */
 
 	dev_info(dev, "PMI8994 charger and fuel gauge: status %d, capacity %d%%, usb %d, wireless %d, "

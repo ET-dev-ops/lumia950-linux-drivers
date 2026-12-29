@@ -15,9 +15,10 @@
 # dr_mode) also the DFP header after an accepted DR_Swap (uc->pd_dfp) with the same control and power messages and
 # exactly Windows' Discover Identity request, the data role written only by uc120_pd_set_role (register 5 bit 2) after
 # the Accept's GoodCRC or at a Hard Reset; no other register write (no writel: TLMM is only read), no
-# GPIO request, direction or set call, no pinctrl, DT, regmap or power-supply write, and the state-changing symbols are
-# exactly the expected set (SPI transfer, TLMM CFG page map, the IRQ request on TLMM 95, the Type-C class, the power
-# supply notifier, the SPI driver registration). The headers come from the cached package in /root/lumia-cache.
+# GPIO request, direction or set call, no pinctrl, DT, regmap or power-supply write (the one power supply it registers,
+# lumia-uc120-source, only with pd_log >= 2, is read-only: no set_property; changed only by uc120_src_set), and the
+# state-changing symbols are exactly the expected set (SPI transfer, TLMM CFG page map, the IRQ request on TLMM 95, the
+# Type-C class, the power supply notifier and lumia-uc120-source, the SPI driver registration). The headers come from the cached package in /root/lumia-cache.
 set -eu
 export LC_ALL=C
 S=/tmp/lumia-uc120build
@@ -45,7 +46,7 @@ F=lumia-uc120.c
 fail() { echo "CHECK FAILED: $*" >&2; exit 1; }
 has() { grep -q -x -F -- "$1" $F || fail "line changed or missing: $1"; }
 T="$(printf '\t')"
-if grep -n -E '\b(writel[a-z_]*|writeq|writew|writeb|iowrite[0-9]*|__raw_write[bwlq]|regmap_[a-z_]*|gpiod_set_[a-z_]*|gpiod_direction_[a-z_]*|gpio_request|gpiod_get|devm_gpiod_get|gpiochip_request_own_desc|pinctrl_[a-z_]*|spi_sync[a-z_]*|spi_async|spi_write|spi_read|spi_w8r8|spi_w8r16[a-z]*|spi_setup|spi_new_device|spi_add_device|of_add_property|of_update_property|of_remove_property|of_overlay_[a-z_]*|device_attach|device_release_driver|device_reprobe|device_driver_attach|driver_override|clk_[a-z_]*|pm_runtime_[a-z_]*|qcom_scm_[a-z_]*|power_supply_set_[a-z_]*|power_supply_changed|power_supply_register)\b' $F |
+if grep -n -E '\b(writel[a-z_]*|writeq|writew|writeb|iowrite[0-9]*|__raw_write[bwlq]|regmap_[a-z_]*|gpiod_set_[a-z_]*|gpiod_direction_[a-z_]*|gpio_request|gpiod_get|devm_gpiod_get|gpiochip_request_own_desc|pinctrl_[a-z_]*|spi_sync[a-z_]*|spi_async|spi_write|spi_read|spi_w8r8|spi_w8r16[a-z]*|spi_setup|spi_new_device|spi_add_device|of_add_property|of_update_property|of_remove_property|of_overlay_[a-z_]*|device_attach|device_release_driver|device_reprobe|device_driver_attach|driver_override|clk_[a-z_]*|pm_runtime_[a-z_]*|qcom_scm_[a-z_]*|power_supply_set_[a-z_]*|set_property|property_is_writeable)\b' $F |
     grep -v -E 'gpiod_get_raw_value|gpiod_to_irq'; then
     fail "write, request, transfer or other state change in the source"
 fi
@@ -144,6 +145,18 @@ has "#define VDM_DP_MODE 0x00001446${T}${T}${T}/* DFP_D (DP source), DP 1.3 sign
 # uc120_pd_vdm: requests only, with a contract, SOP (code 0) only; the NAK keeps the request but the type
 has "${T}if (!(vdm & VDM_STRUCTURED) || ((vdm >> 6) & 3) || cmd < VDM_DISCOVER_IDENTITY || cmd > VDM_EXIT_MODE)"
 has "${T}if (!uc->pd_contract) {"
+# lumia-uc120-source (the PD contract to the charger): registered once, only with pd_log >= 2, read-only; changed only
+# in uc120_src_set; unregistered in the probe's error path and in remove
+[ "$(grep -c 'power_supply_register(' $F)" = 1 ] || fail "power_supply_register must appear once (lumia-uc120-source)"
+has "${T}if (pd_log >= 2) {${T}/* only where a contract can happen; no fwnode: nothing of the DT node is its */"
+has "${T}${T}uc->src_psy = power_supply_register(dev, &uc120_src_desc, &pcfg);"
+[ "$(grep -c 'power_supply_changed(' $F)" = 1 ] || fail "power_supply_changed must appear once (uc120_src_set)"
+has "${T}${T}power_supply_changed(uc->src_psy);"
+[ "$(grep -c 'power_supply_unregister(' $F)" = 2 ] || fail "power_supply_unregister: the probe's error path and remove"
+has "static char *uc120_src_supplied_to[] = { \"usb\" };"
+has "${T}.name = \"lumia-uc120-source\","
+[ "$(grep -c 'uc->pd_contract = ' $F)" = 1 ] || fail "pd_contract is written only by uc120_pd_contract"
+has "${T}uc->pd_contract = ma != 0;"
 has "${T}${T}obj[0] = (vdm & ~0xe0u) | VDM_TYPE_NAK << 6;"
 has "${T}${T}if (code == 0)${T}/* code 7 is not known to be SOP: no VDM answers to it */"
 [ "$(grep -o 'uc120_pd_vdm([^)]*)' $F | sort | tr '\n' ' ')" = "uc120_pd_vdm(struct uc120 *uc, u32 vdm) uc120_pd_vdm(uc, pd_le32(m + 2) " ] ||
@@ -214,9 +227,9 @@ for s in $(aarch64-linux-gnu-nm -u lumia-uc120.ko | awk '{print $2}'); do
 done
 [ $missing = 0 ] || exit 1
 echo "all $(aarch64-linux-gnu-nm -u lumia-uc120.ko | wc -l) undefined symbols resolve: $(aarch64-linux-gnu-nm -u lumia-uc120.ko | awk '{print $2}' | tr '\n' ' ')"
-changes=$(aarch64-linux-gnu-nm -u lumia-uc120.ko | awk '{print $2}' | grep -v -x -E '_printk|_dev_info|__fentry__|of_find_node_opts_by_path|of_property_read_string|of_find_compatible_node|of_address_to_resource|of_node_put|of_fwnode_ops|gpio_device_find_by_fwnode|gpio_device_put|gpio_device_get_desc|gpiod_to_irq|strcmp|arm64_use_ng_mappings|alt_cb_patch_nops|__stack_chk_fail|__stack_chk_guard|power_supply_get_by_name|power_supply_get_property|power_supply_put|devm_kmalloc|__mutex_init|mutex_init_generic|timer_init_key|mutex_lock|mutex_unlock|dev_err_probe|init_timer_key|delayed_work_timer_fn|queue_work_on|queue_delayed_work_on|cancel_work_sync|cancel_delayed_work_sync|system_wq|system_percpu_wq|msecs_to_jiffies|__msecs_to_jiffies|kmalloc_caches|kmalloc_trace_noprof|__kmalloc_cache_noprof|memset|kfree|memcpy|memcmp|jiffies|param_ops_uint|usleep_range_state' | sort | tr '\n' ' ')
+changes=$(aarch64-linux-gnu-nm -u lumia-uc120.ko | awk '{print $2}' | grep -v -x -E '_printk|_dev_info|__fentry__|of_find_node_opts_by_path|of_property_read_string|of_find_compatible_node|of_address_to_resource|of_node_put|of_fwnode_ops|gpio_device_find_by_fwnode|gpio_device_put|gpio_device_get_desc|gpiod_to_irq|strcmp|arm64_use_ng_mappings|alt_cb_patch_nops|__stack_chk_fail|__stack_chk_guard|power_supply_get_by_name|power_supply_get_property|power_supply_get_drvdata|power_supply_put|devm_kmalloc|__mutex_init|mutex_init_generic|timer_init_key|mutex_lock|mutex_unlock|dev_err_probe|init_timer_key|delayed_work_timer_fn|queue_work_on|queue_delayed_work_on|cancel_work_sync|cancel_delayed_work_sync|system_wq|system_percpu_wq|msecs_to_jiffies|__msecs_to_jiffies|kmalloc_caches|kmalloc_trace_noprof|__kmalloc_cache_noprof|memset|kfree|memcpy|memcmp|jiffies|param_ops_uint|usleep_range_state' | sort | tr '\n' ' ')
 echo "state-changing calls: $changes"
-want="__ioremap_prot __spi_register_driver driver_unregister free_irq iounmap power_supply_reg_notifier power_supply_unreg_notifier request_threaded_irq spi_write_then_read typec_register_partner typec_register_port typec_set_data_role typec_set_orientation typec_set_pwr_opmode typec_set_pwr_role typec_unregister_partner typec_unregister_port "
+want="__ioremap_prot __spi_register_driver driver_unregister free_irq iounmap power_supply_changed power_supply_reg_notifier power_supply_register power_supply_unreg_notifier power_supply_unregister request_threaded_irq spi_write_then_read typec_register_partner typec_register_port typec_set_data_role typec_set_orientation typec_set_pwr_opmode typec_set_pwr_role typec_unregister_partner typec_unregister_port "
 [ "$changes" = "$want" ] || { echo "UNEXPECTED CALLS (expected exactly: $want)" >&2; exit 1; }
 cp lumia-uc120.ko $OUT/
 ls -l $OUT/lumia-uc120.ko

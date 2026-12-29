@@ -61,6 +61,11 @@
  * detach: UFP again. The power role never changes (sink): nothing here drives VBUS, the dock powers the port.
  * pd_log >= 2: stage B at probe when nothing is attached (else at the first detach, the probe's attach included), so
  * the first plug-in is answered (dock runs 3 and 4: every stage-A attach was unreadable).
+ * pd_log >= 2 also registers the power supply "lumia-uc120-source" (USBC-DESIGN.md "The PD contract's 2 A to the
+ * charger"), as TCPM's tcpm-source-psy: online while a partner is attached, USB type PD with the contract's current
+ * as current_max (C and 0 without a contract), 5 V; supplied_to "usb", so the battery driver (lumia-pmi8994-battery)
+ * hears each change and sets the charger's input limit from the contract, as Windows charges at the contract's
+ * current (tyc.dll ReportPDContract -> UcmCx). Read-only; only on those test boots.
  */
 #include <linux/bits.h>
 #include <linux/delay.h>
@@ -197,6 +202,10 @@ struct uc120 {
 	/* pd_log=3 (dock test 2b) */
 	bool pd_dfp;				/* we are the DFP (USB host) after an accepted DR_Swap */
 	u8 rx_skip;				/* uc120_pd_read: bytes before the data (1 at 4.8 MHz, 2 at 9.6) */
+	/* pd_log >= 2: lumia-uc120-source, read by the battery driver (lockless: READ_ONCE/WRITE_ONCE) */
+	struct power_supply *src_psy;
+	bool src_online;			/* a partner is attached */
+	unsigned int src_ma;			/* the contract's current, 0 without one */
 };
 
 static unsigned int pd_log;
@@ -538,6 +547,26 @@ static void uc120_pd_on(struct uc120 *uc, bool on, const char *why)
 		uc->pd_stop = true;
 }
 
+/*
+ * lumia-uc120-source (pd_log >= 2): what it says changed, so the battery driver (supplied_to "usb") is told.
+ * uc120_pd_contract is the only writer of pd_contract: ma = the contract's current, 0 = no contract.
+ */
+static void uc120_src_set(struct uc120 *uc, bool online, unsigned int ma)
+{
+	if (READ_ONCE(uc->src_online) == online && READ_ONCE(uc->src_ma) == ma)
+		return;
+	WRITE_ONCE(uc->src_online, online);
+	WRITE_ONCE(uc->src_ma, ma);
+	if (uc->src_psy)
+		power_supply_changed(uc->src_psy);
+}
+
+static void uc120_pd_contract(struct uc120 *uc, unsigned int ma)
+{
+	uc->pd_contract = ma != 0;
+	uc120_src_set(uc, READ_ONCE(uc->src_online), ma);
+}
+
 /* pd_log=2, at each attach: message IDs from 0, PD on (only with the interrupt: answers must go within 24 ms). */
 static void uc120_pd_attach(struct uc120 *uc)
 {
@@ -545,7 +574,7 @@ static void uc120_pd_attach(struct uc120 *uc)
 	uc->pd_rx_id = 0xff;
 	uc->pd_requests = 0;
 	uc->pd_requested = false;
-	uc->pd_contract = false;
+	uc120_pd_contract(uc, 0);
 	uc->pd_dfp = false;
 	if (uc->pd_stop || !uc->pd_stage)
 		return;
@@ -720,10 +749,11 @@ static void uc120_pd_answer(struct uc120 *uc, const u8 *m, unsigned int len, uns
 		break;
 	case PD_CTRL_PS_RDY:
 		if (uc->pd_requested) {
-			uc->pd_contract = true;
+			uc120_pd_contract(uc, uc->pd_req_ma);
 			typec_set_pwr_opmode(uc->port, TYPEC_PWR_MODE_PD);
-			dev_info(uc->dev, "PD: contract: 5 V, %u mA (%u ms after attach)\n", uc->pd_req_ma,
-				 jiffies_to_msecs(jiffies - uc->pd_attach_jiffies));
+			dev_info(uc->dev, "PD: contract: 5 V, %u mA (%u ms after attach)%s\n", uc->pd_req_ma,
+				 jiffies_to_msecs(jiffies - uc->pd_attach_jiffies),
+				 uc->src_psy ? "; lumia-uc120-source tells the charger" : "");
 		}
 		uc->pd_requested = false;
 		break;
@@ -745,7 +775,7 @@ static void uc120_pd_answer(struct uc120 *uc, const u8 *m, unsigned int len, uns
 	case PD_CTRL_SOFT_RESET:
 		uc->pd_tx_id = 0;
 		uc->pd_requested = false;
-		uc->pd_contract = false;
+		uc120_pd_contract(uc, 0);
 		out[0] |= PD_CTRL_ACCEPT;
 		uc120_pd_send(uc, out, 2, "Accept (Soft_Reset)");
 		break;
@@ -780,7 +810,7 @@ static void uc120_pd_hard_reset(struct uc120 *uc)
 	uc->pd_tx_id = 0;
 	uc->pd_rx_id = 0xff;
 	uc->pd_requested = false;
-	uc->pd_contract = false;
+	uc120_pd_contract(uc, 0);
 	if (uc->pd_dfp && uc->n_hard_resets < PD_HARD_RESETS_MAX && !uc->pd_stop) {
 		uc120_pd_set_role(uc, false, "Hard Reset");
 	} else if (uc->pd_dfp) {	/* PD goes off (register 5 bit 2 stays off) or is off already */
@@ -924,7 +954,7 @@ static void uc120_pd_stage_b(struct uc120 *uc)
 static void uc120_pd_detach(struct uc120 *uc)
 {
 	uc->pd_requested = false;
-	uc->pd_contract = false;
+	uc120_pd_contract(uc, 0);
 	if (uc->pd_dfp) {
 		uc->pd_dfp = false;
 		typec_set_data_role(uc->port, TYPEC_DEVICE);
@@ -990,6 +1020,7 @@ static void uc120_detach(struct uc120 *uc, const char *why)
 	uc->partner = NULL;
 	typec_set_orientation(uc->port, TYPEC_ORIENTATION_NONE);
 	typec_set_pwr_opmode(uc->port, TYPEC_PWR_MODE_USB);
+	uc120_src_set(uc, false, 0);	/* offline with no current at once (uc120_pd_detach clears the contract) */
 	uc->n_detach++;
 	dev_info(uc->dev, "detach (%s): VBUS gone; %lu attaches, %lu detaches, %lu interrupts, %lu VBUS writes, %lu event clears\n",
 		 why, uc->n_attach, uc->n_detach, uc->n_irq, uc->n_vbus_writes, uc->n_clears);
@@ -1013,6 +1044,7 @@ static void uc120_attach(struct uc120 *uc, u8 cc, const char *why)
 		return;
 	}
 	uc->partner = p;
+	uc120_src_set(uc, true, 0);
 	uc->n_attach++;
 	uc->pd_attach_jiffies = jiffies;
 	if (pd_log && strcmp(why, "probe"))
@@ -1116,6 +1148,48 @@ static void uc120_sync(struct uc120 *uc, const char *why)
 }
 
 /* ---- glue: probe, interrupt, notifier, works ---- */
+
+/* lumia-uc120-source (pd_log >= 2): read-only, from the fields uc120_src_set writes */
+static const enum power_supply_property uc120_src_props[] = {
+	POWER_SUPPLY_PROP_ONLINE, POWER_SUPPLY_PROP_USB_TYPE, POWER_SUPPLY_PROP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_VOLTAGE_MAX,
+};
+
+static int uc120_src_get(struct power_supply *psy, enum power_supply_property psp, union power_supply_propval *val)
+{
+	struct uc120 *uc = power_supply_get_drvdata(psy);
+	bool online = READ_ONCE(uc->src_online);
+	unsigned int ma = online ? READ_ONCE(uc->src_ma) : 0;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_ONLINE:
+		val->intval = online;
+		break;
+	case POWER_SUPPLY_PROP_USB_TYPE:
+		val->intval = ma ? POWER_SUPPLY_USB_TYPE_PD : POWER_SUPPLY_USB_TYPE_C;
+		break;
+	case POWER_SUPPLY_PROP_CURRENT_MAX:
+		val->intval = ma * 1000;
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
+		val->intval = online ? 5000000 : 0;	/* the only voltage it ever requests */
+		break;
+	default:
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static char *uc120_src_supplied_to[] = { "usb" };
+
+static const struct power_supply_desc uc120_src_desc = {
+	.name = "lumia-uc120-source",
+	.type = POWER_SUPPLY_TYPE_USB,
+	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_C) | BIT(POWER_SUPPLY_USB_TYPE_PD),
+	.properties = uc120_src_props,
+	.num_properties = ARRAY_SIZE(uc120_src_props),
+	.get_property = uc120_src_get,
+};
 
 /* The 1 s poll runs while external power is present (or its state is unknown); on battery it stops. */
 static void uc120_poll_if_powered(struct uc120 *uc)
@@ -1328,6 +1402,17 @@ static int uc120_probe(struct spi_device *spi)
 		dev_info(dev, "typec port not registered (%d)\n", ret);
 		goto put_psy;
 	}
+	if (pd_log >= 2) {	/* only where a contract can happen; no fwnode: nothing of the DT node is its */
+		struct power_supply_config pcfg = { .drv_data = uc, .supplied_to = uc120_src_supplied_to,
+						    .num_supplicants = ARRAY_SIZE(uc120_src_supplied_to) };
+
+		uc->src_psy = power_supply_register(dev, &uc120_src_desc, &pcfg);
+		if (IS_ERR(uc->src_psy)) {
+			dev_info(dev, "lumia-uc120-source not registered (%ld): the charger keeps its own input limit\n",
+				 PTR_ERR(uc->src_psy));
+			uc->src_psy = NULL;
+		}
+	}
 	spi_set_drvdata(spi, uc);
 	uc->psy_nb.notifier_call = uc120_psy_notify;
 	ret = power_supply_reg_notifier(&uc->psy_nb);
@@ -1349,6 +1434,8 @@ static int uc120_probe(struct spi_device *spi)
 	return 0;
 
 unreg_port:
+	if (uc->src_psy)
+		power_supply_unregister(uc->src_psy);
 	typec_unregister_port(uc->port);
 put_psy:
 	power_supply_put(uc->usb_psy);
@@ -1367,6 +1454,9 @@ static void uc120_remove(struct spi_device *spi)
 	/* nothing answers once the driver is gone, so the UC120 must not GoodCRC either */
 	if (pd_log >= 2 && uc->pd_touched)
 		uc120_pd_on(uc, false, "remove");
+	/* the battery driver's 10 s poll then finds no supplier: back to its own limit */
+	if (uc->src_psy)
+		power_supply_unregister(uc->src_psy);
 	if (uc->partner)
 		typec_unregister_partner(uc->partner);
 	typec_unregister_port(uc->port);

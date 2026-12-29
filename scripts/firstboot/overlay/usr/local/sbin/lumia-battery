@@ -4,6 +4,8 @@
 # the device tree has its node (talkman-gpu.dtb). D:\linux\nobattery.flag keeps it unloaded; D:\linux\nobattsram.flag
 # loads it without the fuel gauge memory reads (voltage, current, temperature); D:\linux\nocharger.flag loads it
 # without changing charger settings (float voltage, charge current, USB input limit). The flags stay until removed.
+# D:\linux\noaicl.flag (also stays) loads it with aicl=0: the USB mode and AICL left as the UEFI set them (the driver
+# otherwise hands the mode to its command bits and reruns AICL, as qpnp-smbcharger; USBC-DESIGN.md "AICL test run").
 # Logs to D:\linux\logs\batt-*.txt: the load, the power supplies, UPower's view 2 minutes later, and (charger
 # survey) the power supplies every 30 s for 10 minutes, with the driver's input lines (detection, input limit).
 # Usage: lumia-battery [check LOG | watch LOG]
@@ -26,7 +28,7 @@ if [ "${1:-}" = watch ]; then
             [ -e /sys/class/power_supply/$p/uevent ] &&
                 echo "  $p: $(grep -E 'STATUS|ONLINE|VOLTAGE_NOW|CURRENT_NOW|POWER_NOW|CAPACITY=|TEMP|INPUT_CURRENT|USB_TYPE' /sys/class/power_supply/$p/uevent | sed 's/POWER_SUPPLY_//' | tr '\n' ' ')"
         done
-        dmesg | grep -E 'pmi8994-battery.*(input|fuel gauge|status|float|fast-charge|interrupt|charging)' | awk -v t="${T:-0}" '{ s = substr($0, 2, index($0, "]") - 2) + 0; if (s > t) print }'
+        dmesg | grep -E 'pmi8994-battery.*(input|fuel gauge|status|float|fast-charge|interrupt|charging|AICL)' | awk -v t="${T:-0}" '{ s = substr($0, 2, index($0, "]") - 2) + 0; if (s > t) print }'
         grep -i -E 'lumia-battery' /proc/interrupts | tr -s ' ' | sed 's/^/  irq:/'
         T=$(cut -d' ' -f1 /proc/uptime)
         sync "$2"
@@ -52,6 +54,7 @@ if [ ! -d $N ]; then echo "no battery node in this device tree ($N): driver not 
 OPT=
 [ -f $B/nobattsram.flag ] && { OPT=sram=0; echo "nobattsram.flag: no fuel gauge memory reads"; }
 [ -f $B/nocharger.flag ] && { OPT="$OPT charger=0"; echo "nocharger.flag: charger settings left alone"; }
+[ -f $B/noaicl.flag ] && { OPT="$OPT aicl=0"; echo "noaicl.flag: charger USB mode and AICL left alone"; }
 lsmod | grep -q '^lumia_pmi8994_battery ' || { insmod $K $OPT; echo "insmod $OPT rc=$?"; }
 sleep 3	# the first fuel gauge memory read runs 2 s after probe
 dmesg | grep -i 'pmi8994-battery\|lumia-pmi8994' | tail -n 10
